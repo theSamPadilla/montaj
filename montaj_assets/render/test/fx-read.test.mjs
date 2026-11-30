@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, rmSync, renameSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fxReadable, readFxRange, FX_READ_MAX } from '../fx-read.js'
@@ -24,6 +25,16 @@ test('a page reads byte ranges of its scene\'s frames file, in the project\'s mo
       assert.deepEqual(Buffer.from(await readFxRange(f, 10, 20, P.boundary), 'base64'), P.bytes.subarray(10, 30))
     }
     assert.equal(Buffer.from(await readFxRange(join(P.bake, `${K}.fx`), 990, 50, P.boundary), 'base64').length, 10, 'a read past the end is short')
+    // the props carry it as a file:// href (bundle.js rewritePathsToFileUrls)
+    const href = pathToFileURL(join(P.bake, `${K}.fx`)).href
+    assert.equal(fxReadable(href, P.boundary), true)
+    assert.deepEqual(Buffer.from(await readFxRange(href, 0, 4, P.boundary), 'base64'), P.bytes.subarray(0, 4))
+    // a page's handle keeps the file it opened: replaced under the same name mid-render, it still reads the first
+    const handles = new Map(), f = join(P.bake, `${K}.fx`)
+    await readFxRange(f, 0, 4, P.boundary, handles)
+    writeFileSync(f + '.tmp', Buffer.alloc(1000, 7)); renameSync(f + '.tmp', f)
+    assert.deepEqual(Buffer.from(await readFxRange(f, 10, 4, P.boundary, handles), 'base64'), P.bytes.subarray(10, 14))
+    for (const h of handles.values()) await (await h).close()
   } finally { rmSync(P.dir, { recursive: true, force: true }) }
 })
 

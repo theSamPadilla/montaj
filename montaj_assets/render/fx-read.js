@@ -13,14 +13,23 @@
 import { open } from 'node:fs/promises'
 import { realpathSync, lstatSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
+import { fromFileHref } from './file-url.js'
 
 const FX_PATH = /[\\/]models[\\/](?:scenes[\\/][a-z0-9-]+[\\/])?bake[\\/][0-9a-f]{32}\.fx$/
 /** The most one read returns (a batch of a big fire's frames is a few megabytes). */
 export const FX_READ_MAX = 64 * 1024 * 1024
 const same = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b)
 
+/** The page's path as a filesystem path: the props rewrite every absolute path to a file:// href (bundle.js rewritePathsToFileUrls). */
+export function fxPathOf(path) {
+  if (typeof path !== 'string') return null
+  if (/^file:\/\//i.test(path)) { try { return fromFileHref(path) } catch { return null } }
+  return path
+}
+
 /** Whether a page may read `path`: a models bake .fx, linked nowhere, inside `boundary`. */
 export function fxReadable(path, boundary) {
+  path = fxPathOf(path)
   if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0') || path.split(/[\\/]/).includes('..')) return false
   if (!FX_PATH.test(path)) return false
   let real
@@ -31,12 +40,15 @@ export function fxReadable(path, boundary) {
 }
 
 /** `length` bytes of `path` from `offset`, as base64; throws for a path the page may not read or a bad range. */
-export async function readFxRange(path, offset, length, boundary) {
+export async function readFxRange(path, offset, length, boundary, handles = null) {
   if (!fxReadable(path, boundary)) throw new Error(`[montaj] not a frames file this page may read: ${path}`)
+  path = fxPathOf(path)
   if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || length > FX_READ_MAX) {
     throw new Error(`[montaj] a frames file read out of range: ${offset}+${length}`)
   }
-  const fh = await open(path, 'r')
+  // one handle a path for the page's life (handles): the file it opened first is the one it reads, even if the app prunes the bake or
+  // writes a new one under the same name while the chunk renders
+  const own = !handles, fh = own ? await open(path, 'r') : await (handles.get(path) || handles.set(path, open(path, 'r')).get(path))
   try {
     const buf = Buffer.alloc(length)
     let got = 0
@@ -47,12 +59,14 @@ export async function readFxRange(path, offset, length, boundary) {
     }
     return buf.subarray(0, got).toString('base64')
   } finally {
-    await fh.close()
+    if (own) await fh.close()
   }
 }
 
 /** Expose the read to `page` (before it loads). */
 export async function installFxRead(page, { boundary }) {
   if (!page || typeof page.exposeFunction !== 'function') return // a test's page double
-  await page.exposeFunction('__montajReadRange', (path, offset, length) => readFxRange(path, offset, length, boundary))
+  const handles = new Map()
+  await page.exposeFunction('__montajReadRange', (path, offset, length) => readFxRange(path, offset, length, boundary, handles))
+  if (typeof page.once === 'function') page.once('close', () => { for (const p of handles.values()) p.then((fh) => fh.close()).catch(() => {}); handles.clear() })
 }
