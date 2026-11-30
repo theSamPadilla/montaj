@@ -39,6 +39,7 @@ import { createInterface } from 'readline'
 
 import { bundleComponent, cleanupBundle, resolveFilePath } from './bundle.js'
 import { overlayPageLaunchOptions, installPageGuard, prefetchPropsUrls } from './page-guard.js'
+import { installFxRead } from './fx-read.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
 import { stageWarningOf } from './stage-warnings.js'
 import { threeFrameRetry, isThreeFrameBlank } from './three-frame.js'
@@ -847,6 +848,7 @@ async function openOverlayPage({ componentPath, props, fps, effectiveDuration, w
 
     // Before the page loads: what it may read, and that it sends nothing out.
     const guard = await installPageGuard(page, { boundary, propsCache, needsGoogleFonts })
+    await installFxRead(page, { boundary }) // a 3D scene's frames file, a byte range at a time (fx-read.js)
 
     // Capture page errors so we can surface them on failure. Chromium's console
     // line for a request the guard blocked is not one: the guard logs the block,
@@ -2595,7 +2597,7 @@ function buildFrameCacheKey(projectPath, project, atSeconds, sdrCurve = null, pr
 }
 
 /**
- * 3D39: the physics bakes materializeScene3d put on the 3D items (`physicsBake`), as one digest; none adds nothing, so
+ * 3D39: the physics bakes materializeScene3d put on the 3D items (`physicsBake`, and §814's frames files, `physicsFx`), as one digest; none adds nothing, so
  * the key of a frame with no bake is what it was. The app writes a bake after the scene's save, so neither project.json
  * nor the scene file moves when it lands: without this, a frame sampled before it would be served for a day.
  */
@@ -2605,6 +2607,8 @@ function physicsBakeCacheComponent(project) {
     for (const item of track ?? []) {
       const b = item?.props?.physicsBake
       if (typeof b === 'string' && b.length > 0) bakes.push(createHash('sha256').update(b).digest('hex'))
+      const fx = item?.props?.physicsFx // §814: the scene's frames file (its fires), by its digest
+      if (fx && typeof fx.digest === 'string') bakes.push(`fx-${fx.digest}`)
     }
   }
   return bakes.length ? [`bake-${createHash('sha256').update(bakes.sort().join(',')).digest('hex')}`] : []

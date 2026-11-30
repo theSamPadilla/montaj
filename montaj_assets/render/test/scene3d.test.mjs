@@ -658,3 +658,59 @@ test('T1.9: the overlay\'s chunks re-render when its bake lands or changes and r
     assert.notEqual(key(overlayItem({})), baked)
   } finally { rmSync(w.dir, { recursive: true, force: true }) }
 })
+
+// §814: the scene's frames file (the app's bake/<key>.fx, its fires) rides as props.physicsFx { path, digest }; the page reads it in
+// byte ranges through the host (fx-read.js), so the props never hold its bytes
+import { fxFileOf } from '../scene3d.js'
+import { fxFootprint } from '../memory.js'
+import { realpathSync } from 'node:fs'
+const FX = Buffer.concat([Buffer.from('MFX2'), Buffer.alloc(4)])
+const fxDigestOf = (b) => createHash('sha256').update(b).digest('hex').slice(0, 16)
+
+test('§814: the frames file rides as props.physicsFx (its real path and a digest); a carried one is dropped; a link is not read', () => {
+  const w = world({ scenes: ['hands', 'feet'] })
+  try {
+    const file = join(w.project, 'models', 'scenes', 'hands', 'active.json'), key = sceneBakeKey(SCENE_JSON)
+    assert.equal('physicsFx' in propsOf(w, 'hands'), false, 'none: no prop')
+    mkdirSync(join(dirname(file), 'bake'), { recursive: true }); writeFileSync(fxFileOf(file, key), FX)
+    const props = propsOf(w, 'hands')
+    assert.deepEqual(props.physicsFx, { path: realpathSync(fxFileOf(file, key)), digest: fxDigestOf(FX) })
+    assert.equal('physicsBake' in props, false, 'the frames file needs no physics bake beside it')
+    writeFileSync(fxFileOf(file, key), Buffer.concat([FX, Buffer.from('more')]))
+    assert.notEqual(propsOf(w, 'hands').physicsFx.digest, props.physicsFx.digest, 'rewritten: a new digest, so the chunk renders again')
+    const p = projectOf(scene({ scene: 'feet', physicsFx: { path: '/elsewhere/x.fx', digest: 'stale' } }))
+    materializeScene3d(p, w.project, { env: w.env })
+    assert.equal('physicsFx' in p.tracks[0][0].props, false, 'a carried one is dropped')
+    const feet = join(w.project, 'models', 'scenes', 'feet', 'active.json'), outside = join(w.dir, 'out.fx'); writeFileSync(outside, FX)
+    mkdirSync(join(dirname(feet), 'bake'), { recursive: true }); symlinkSync(outside, fxFileOf(feet, key))
+    const logs = []
+    assert.equal('physicsFx' in propsOf(w, 'feet', { log: (l) => logs.push(l) }), false)
+    assert.match(logs.join('\n'), /frames file is a link/)
+  } finally { rmSync(w.dir, { recursive: true, force: true }) }
+})
+
+test('§814: the template overlay takes models/active.json\'s frames file too', () => {
+  const w = overlayWorld()
+  try {
+    mkdirSync(join(w.project, 'models', 'bake'), { recursive: true }); writeFileSync(fxFileOf(w.scene, sceneBakeKey(readFileSync(w.scene, 'utf8'))), FX)
+    const r = materialized(w, overlayItem({ keep: 1 }))
+    assert.deepEqual(r.item.props, { keep: 1, physicsFx: { path: realpathSync(fxFileOf(w.scene, sceneBakeKey(readFileSync(w.scene, 'utf8')))), digest: fxDigestOf(FX) } })
+  } finally { rmSync(w.dir, { recursive: true, force: true }) }
+})
+
+test('§814: a worker\'s memory estimate holds each fire\'s kept frames (two bytes a cell); a sampled frame\'s key moves with the frames file', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'montaj-fx-mem-'))
+  try {
+    const hdr = Buffer.from(JSON.stringify({ v: 2, fps: 30, start: 0, frames: 2, sections: [{ type: 'fire', meta: { dims: [10, 20, 10] } }, { type: 'liquid', meta: {} }] }))
+    const pre = Buffer.alloc(8); pre.write('MFX2', 0, 'latin1'); pre.writeUInt32LE(hdr.length, 4)
+    const f = join(dir, 'x.fx'); writeFileSync(f, Buffer.concat([pre, hdr]))
+    assert.deepEqual(fxFootprint({ path: f }), { fxBytes: 2000 * 2 * 32, bytes: 2000 * 2 * 32 })
+    assert.deepEqual(fxFootprint({ path: join(dir, 'none.fx') }), { fxBytes: 0, bytes: 0 })
+    assert.deepEqual(fxFootprint(null), { fxBytes: 0, bytes: 0 })
+    const proj = (fx) => projectOf({ ...scene({}), src: '/stage.jsx', props: { sceneJson: SCENE_JSON, ...(fx ? { physicsFx: fx } : {}) } })
+    const k0 = buildFrameCacheKey('/nowhere/project.json', proj(null), 1), k1 = buildFrameCacheKey('/nowhere/project.json', proj({ path: f, digest: 'aaaa' }), 1)
+    assert.notEqual(k0, k1, 'frames that landed after the frame was sampled miss')
+    assert.equal(buildFrameCacheKey('/nowhere/project.json', proj({ path: f, digest: 'aaaa' }), 1), k1)
+    assert.notEqual(buildFrameCacheKey('/nowhere/project.json', proj({ path: f, digest: 'bbbb' }), 1), k1)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

@@ -29,7 +29,7 @@
  * to the overlay's file), and takes that file's bake the same way (overlayBakeScene).
  */
 import { createHash } from 'crypto'
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, statSync } from 'fs'
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'fs'
 import { dirname, join, resolve, sep } from 'path'
 import { trackItems } from './project-tracks.js'
 
@@ -374,6 +374,37 @@ function physicsBakeOf(sceneFile, key, { exists, readBytes, log }) {
   return b64
 }
 
+/** Where a scene file's frames file is: `bake/<key>.fx` beside its bake (the Montaj app's; its fires). */
+export const fxFileOf = (sceneFile, key) => join(dirname(sceneFile), 'bake', `${key}.fx`)
+const fxDigests = new Map() // a frames file's real path -> { stamp, digest }
+
+/**
+ * §814: the scene's frames file as `{ path, digest }`, or null when there is none. The page reads it a byte range at a
+ * time through the host (fx-read.js), so the props carry only its real path and a digest (the first 16 hex of its
+ * sha256), which puts it in the segment cache key and a sampled frame's. A link (the file or the bake folder) is not read.
+ */
+function physicsFxOf(sceneFile, key, { exists, log }) {
+  const dir = join(dirname(sceneFile), 'bake'), file = fxFileOf(sceneFile, key)
+  if (!exists(file)) return null
+  const link = (path) => { try { return lstatSync(path).isSymbolicLink() } catch { return false } }
+  if (link(dir) || link(file)) { log(`[montaj] a 3D's frames file is a link, not read: ${file}`); return null }
+  let real
+  try { real = realpathSync(file) } catch { return null }
+  const stamp = sceneStamp(real), known = fxDigests.get(real)
+  if (known && stamp !== null && known.stamp === stamp) return { path: real, digest: known.digest }
+  let digest
+  try {
+    const h = createHash('sha256'), fd = openSync(real, 'r'), buf = Buffer.alloc(1 << 20)
+    try { for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(buf.subarray(0, n)) } finally { closeSync(fd) }
+    digest = h.digest('hex').slice(0, 16)
+  } catch (e) {
+    log(`[montaj] a 3D's frames file cannot be read (${e && e.code ? e.code : e}): ${file}`)
+    return null
+  }
+  if (stamp !== null) fxDigests.set(real, { stamp, digest })
+  return { path: real, digest }
+}
+
 function sceneStamp(sceneFile) {
   try {
     const st = statSync(sceneFile)
@@ -422,7 +453,7 @@ export function materializeScene3d(project, projectDir, { env = process.env, exi
       if (typeof projectDir !== 'string' || projectDir.length === 0) {
         throw new Scene3dError('scene3d_invalid', `${label} needs the project's folder to find its 3D.`)
       }
-      const { physicsBake: _stale, ...props } = item.props && typeof item.props === 'object' && !Array.isArray(item.props) ? item.props : {}
+      const { physicsBake: _stale, physicsFx: _staleFx, ...props } = item.props && typeof item.props === 'object' && !Array.isArray(item.props) ? item.props : {}
       const name = props.scene
       if (name !== undefined && (typeof name !== 'string' || !SCENE_NAME.test(name))) {
         throw new Scene3dError('scene3d_invalid', `${label}: its 3D must be named with lowercase letters, digits and - (got ${JSON.stringify(name)}).`)
@@ -445,8 +476,8 @@ export function materializeScene3d(project, projectDir, { env = process.env, exi
       const stamp = read === readText && !closeUp ? sceneStamp(sceneFile) : null
       const known = stamp !== null ? sceneTexts.get(sceneFile) : undefined
       const withBake = (key) => {
-        const physicsBake = physicsBakeOf(sceneFile, key, { exists, readBytes, log })
-        return physicsBake === null ? {} : { physicsBake }
+        const physicsBake = physicsBakeOf(sceneFile, key, { exists, readBytes, log }), physicsFx = physicsFxOf(sceneFile, key, { exists, log })
+        return { ...(physicsBake === null ? {} : { physicsBake }), ...(physicsFx === null ? {} : { physicsFx }) }
       }
       if (known && known.stamp === stamp && known.pack === pack) {
         item.src = stage
@@ -505,7 +536,7 @@ function bakeOverlay(item, projectDir, { exists, readBytes, log }) {
   const sceneFile = overlayBakeScene(resolve(projectDir, item.src))
   if (sceneFile === null) return
   const props = isObj(item.props) ? item.props : {}
-  const { physicsBake: _stale, ...rest } = props
+  const { physicsBake: _stale, physicsFx: _staleFx, ...rest } = props
   item.props = rest
   if (!sceneFile.startsWith(join(resolve(projectDir), 'models') + sep) || !exists(sceneFile)) return
   const stamp = readBytes === readBytesDefault ? sceneStamp(sceneFile) : null
@@ -520,8 +551,8 @@ function bakeOverlay(item, projectDir, { exists, readBytes, log }) {
     }
     if (stamp !== null) overlayKeys.set(sceneFile, { stamp, key })
   }
-  const physicsBake = physicsBakeOf(sceneFile, key, { exists, readBytes, log })
-  if (physicsBake !== null) item.props = { ...rest, physicsBake }
+  const physicsBake = physicsBakeOf(sceneFile, key, { exists, readBytes, log }), physicsFx = physicsFxOf(sceneFile, key, { exists, log })
+  if (physicsBake !== null || physicsFx !== null) item.props = { ...rest, ...(physicsBake === null ? {} : { physicsBake }), ...(physicsFx === null ? {} : { physicsFx }) }
 }
 
 /**

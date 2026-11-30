@@ -24,7 +24,7 @@
  * Every budget is here, with what it is calibrated against.
  */
 import os from 'os'
-import { readFileSync, statSync } from 'fs'
+import { closeSync, openSync, readFileSync, readSync, statSync } from 'fs'
 import { spawnSync } from 'child_process'
 
 const GB = 1e9
@@ -393,6 +393,32 @@ export function scene3dFootprint(sceneJson) {
   return { bytes, textBytes, textures, textureBytes, ...(unpacked !== null ? { packedBytes: text.length } : {}) }
 }
 
+/**
+ * §814: what a 3D worker holds for a scene's frames file (`physicsFx`, { path }: the app's bake/<key>.fx, its fires), read a byte range at a
+ * time: each fire's last FX_KEEP frames inflated (two bytes a cell) plus a batch in flight. From the file's header; 0 when unreadable.
+ */
+export const FX_KEEP = 24, FX_BATCH = 8
+export function fxFootprint(physicsFx) {
+  if (!physicsFx || typeof physicsFx.path !== 'string') return { fxBytes: 0, bytes: 0 }
+  let fd = null
+  try {
+    fd = openSync(physicsFx.path, 'r')
+    const pre = Buffer.alloc(8)
+    if (readSync(fd, pre, 0, 8, 0) < 8 || pre.toString('latin1', 0, 4) !== 'MFX2') return { fxBytes: 0, bytes: 0 }
+    const hl = pre.readUInt32LE(4), hb = Buffer.alloc(hl)
+    readSync(fd, hb, 0, hl, 8)
+    const H = JSON.parse(hb.toString('utf8'))
+    let cells = 0
+    for (const sec of H.sections || []) if (sec.type === 'fire' && Array.isArray(sec.meta?.dims)) cells += sec.meta.dims.reduce((a, b) => a * b, 1)
+    const bytes = cells * 2 * (FX_KEEP + FX_BATCH)
+    return { fxBytes: bytes, bytes }
+  } catch {
+    return { fxBytes: 0, bytes: 0 }
+  } finally {
+    if (fd !== null) try { closeSync(fd) } catch { /* already closed */ }
+  }
+}
+
 /** What a 3D worker holds for a scene's physics bake (`physicsBake`, base64): its bytes and those bytes in the worker. */
 export function bakeFootprint(physicsBake) {
   if (typeof physicsBake !== 'string' || physicsBake.length === 0) return { bakeBytes: 0, bytes: 0 }
@@ -471,7 +497,8 @@ export function bundleFootprint(componentPath, { stat = statSync } = {}) {
  * budget (its captions and titles run on the same workers, and a 3D page is
  * a 2D page with WebGL besides); `kind` is then '3d', `id` that scene's
  * segment and `scene` its footprint. 3D39: a segment's physics bake
- * (`physicsBake`) adds bakeFootprint's bytes, and `scene.bakeBytes` says so.
+ * (`physicsBake`) adds bakeFootprint's bytes, and `scene.bakeBytes` says so;
+ * §814: its frames file (`physicsFx`) adds fxFootprint's, and `scene.fxBytes` says so.
  *
  * @param {Array<{ id?: string, scene3d?: boolean, componentPath?: string, props?: object }>} segments
  * @returns {{ bytes: number, kind: '2d'|'3d', id: string|null, has3d: boolean, scene?: object }}
@@ -486,8 +513,9 @@ export function workerFootprint(segments) {
     const json = seg.props?.sceneJson
     const key = typeof json === 'string' ? json : `bundle:${seg.componentPath ?? ''}`
     if (!scenes.has(key)) scenes.set(key, typeof json === 'string' ? { ...scene3dFootprint(json), from: 'sceneJson' } : bundleFootprint(seg.componentPath))
-    const bake = bakeFootprint(seg.props?.physicsBake)
-    const scene = bake.bytes > 0 ? { ...scenes.get(key), bytes: scenes.get(key).bytes + bake.bytes, bakeBytes: bake.bakeBytes } : scenes.get(key)
+    const bake = bakeFootprint(seg.props?.physicsBake), fx = fxFootprint(seg.props?.physicsFx)
+    let scene = bake.bytes > 0 ? { ...scenes.get(key), bytes: scenes.get(key).bytes + bake.bytes, bakeBytes: bake.bakeBytes } : scenes.get(key)
+    if (fx.bytes > 0) scene = { ...scene, bytes: scene.bytes + fx.bytes, fxBytes: fx.fxBytes }
     if (!largest || scene.bytes > largest.scene.bytes) largest = { id: seg.id ?? null, scene }
   }
   if (!largest) return { bytes: twoD, kind: '2d', id: null, has3d: false }

@@ -24,6 +24,7 @@ import { toFileHref } from './file-url.js'
 import { frameTimes, shutterOf, cameraCutFrames, SHUTTER_3D, motionBlurFilter, subframesOf } from './motion-blur.js'
 import { geometryAt } from '@bycrux/timeline-core'
 import { overlayPageLaunchOptions, installPageGuard } from './page-guard.js'
+import { installFxRead } from './fx-read.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
 import { stageWarningOf, STAGE_WARNING_PREFIX } from './stage-warnings.js'
 import { captureWithThree, isThreeBlurUnsupported } from './three-frame.js'
@@ -1389,6 +1390,8 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
     // capture is mapped into the project's colour space at composite time
     // (encode-segment.js, hdr-graphics.js), so an <img> is converted with the CSS
     // around it, once.
+    // A 3D scene's frames file (its fires) is read a byte range at a time through the host (fx-read.js).
+    await installFxRead(page, { boundary: job.boundary })
     const guard = await installPageGuard(page, {
       boundary:         job.boundary,
       propsCache:       job.propsCache,
