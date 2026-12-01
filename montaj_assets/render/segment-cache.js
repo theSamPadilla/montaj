@@ -72,6 +72,7 @@ import { isScene3dSegment } from './memory.js'
 import { shutterOf } from './motion-blur.js'
 import { SCENE3D_STAGE_ENV } from './scene3d.js'
 import { softwareAllowed } from './gpu-3d.js'
+import { keyProps } from './fx-read.js'
 import { FFMPEG } from './ffmpeg-bin.js'
 import { assertSegmentHasVideo, probeSegmentStreams } from './segment-check.js'
 import { captureOptionsFor, chunkLabel } from './renderer.js'
@@ -212,7 +213,8 @@ function sourceDigest(path) {
 const propsMemo = new WeakMap()
 function propsDigest(props) {
   if (props === null || typeof props !== 'object') return sha256Of(canonicalJson(props ?? {}))
-  if (!propsMemo.has(props)) propsMemo.set(props, sha256Of(canonicalJson(props)))
+  // §814 T3.4: a scene's frames file by its digest, not its path (fx-read.js keyProps)
+  if (!propsMemo.has(props)) propsMemo.set(props, sha256Of(canonicalJson(keyProps(props))))
   return propsMemo.get(props)
 }
 

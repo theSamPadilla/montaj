@@ -39,7 +39,7 @@ import { createInterface } from 'readline'
 
 import { bundleComponent, cleanupBundle, resolveFilePath } from './bundle.js'
 import { overlayPageLaunchOptions, installPageGuard, prefetchPropsUrls } from './page-guard.js'
-import { installFxRead } from './fx-read.js'
+import { installFxRead, keyProps } from './fx-read.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
 import { stageWarningOf } from './stage-warnings.js'
 import { threeFrameRetry, isThreeFrameBlank } from './three-frame.js'
@@ -2495,7 +2495,7 @@ function buildOverlayCacheKey(componentPath, props, frame, width, height, google
   try { mtime = String(statSync(componentPath).mtimeMs) } catch {}
   const raw = [
     `${componentPath}:${mtime}`,
-    JSON.stringify(props),
+    JSON.stringify(keyProps(props)), // §814 T3.4: a frames file by its digest, not its path
     String(frame),
     String(width),
     String(height),

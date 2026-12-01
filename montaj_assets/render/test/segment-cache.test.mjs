@@ -501,3 +501,13 @@ test('a file that changed while its chunk rendered keeps the chunk out', () => {
   assert.match(sealReads(rec.reads(), job()).why, /changed while it rendered/)
   assert.equal(checkReads({ files: [], props: [], blocked: [] }, job()), null, 'an empty read set is unchanged')
 })
+
+// §814 T3.4: a scene's frames file is in the key by its digest: a fire change renders again; the same bytes under a new name (the app
+// copies a bake when an edit leaves the fires alone) do not
+test('a frames file is keyed by its digest, not its path: new fires miss, the same file under a new bake name hits', () => {
+  const fx = (path, digest) => job({ props: { ...job().props, physicsFx: { path, digest } } })
+  const a = keyOfJob(fx('/p/models/bake/aaaa.fx', '0123456789abcdef'))
+  assert.equal(keyOfJob(fx('/p/models/bake/bbbb.fx', '0123456789abcdef')), a, 'copied under a new key, same bytes')
+  assert.notEqual(keyOfJob(fx('/p/models/bake/aaaa.fx', 'fedcba9876543210')), a, 'new fires')
+  assert.notEqual(keyOfJob(job()), a, 'fires or none')
+})

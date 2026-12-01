@@ -18,6 +18,19 @@ import { fromFileHref } from './file-url.js'
 const FX_PATH = /[\\/]models[\\/](?:scenes[\\/][a-z0-9-]+[\\/])?bake[\\/][0-9a-f]{32}\.fx$/
 /** The most one read returns (a batch of a big fire's frames is a few megabytes). */
 export const FX_READ_MAX = 64 * 1024 * 1024
+
+/**
+ * §814 T3.4: the props as a cache key sees them. A scene's frames file (`physicsFx`, { path, digest }) is keyed by its digest alone: the
+ * app re-keys a bake by the scene file's bytes, so an edit that leaves the fires alone (a camera move: the bake key leaves the camera
+ * out) copies the same frames file under a new name, and its path would miss every cached chunk and sample over a file whose bytes did
+ * not change. The page still gets the path; only the keys leave it out. Other props pass through as they are.
+ */
+export function keyProps(props) {
+  if (!props || typeof props !== 'object' || Array.isArray(props)) return props
+  const fx = props.physicsFx
+  if (!fx || typeof fx !== 'object' || typeof fx.digest !== 'string') return props
+  return { ...props, physicsFx: { digest: fx.digest } }
+}
 const same = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b)
 
 /** The page's path as a filesystem path: the props rewrite every absolute path to a file:// href (bundle.js rewritePathsToFileUrls). */
