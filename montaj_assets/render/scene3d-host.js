@@ -22,9 +22,14 @@
  *   export async function captureChunk({ page, job, cuts, frameTimes, write, onFrame, log }): Promise<void>
  *       `onFrame(info?)` once per frame written. A frame the host rendered just now passes
  *       `{ frame, ms }`: its render time, without the chunk's one-off setup. That is what
- *       the 2-frame test (render.js --cinematic-test) multiplies out. A job marked
+ *       the 2-frame test (render.js --cinematic-test) prices the export from. A job marked
  *       `cinematicTest` is such a test: the host keeps nothing of it but the shot's own
  *       one-off state (a metered exposure, say), so a later render reuses that and nothing else.
+ *       §845: a test job may list `testFrames` (spec frames) and a `testScale` (of each side): the
+ *       host then renders those frames in one run at that scale, writes only the chunk's own frame,
+ *       and calls onFrame once per test frame, after all are drawn. Its info may also say where the
+ *       time went (FRAME_COST_KEYS, FRAME_SIZE_KEYS and `chunk`, reportCinematicFrame); the test
+ *       prices the whole export from them, and falls back to frames x ms without them.
  *   export function estimateKey(job): string | null   (optional, §845)
  *       What changes how long the host takes to draw a frame of this shot, and not which of its frames are drawn: the
  *       scene, its bake, the samples, the renderer and this computer. The 2-frame test remembers the frames it timed
@@ -55,9 +60,15 @@ export class CinematicUnavailableError extends Error {
 
 // Per-frame render times the host reports (onFrame's `{ frame, ms, peakBytes?, gpuBytes?, gpuLimitBytes? }`: the renderer's
 // peak memory so far, its GPU allocations at their peak and the GPU memory the process may keep), for --cinematic-test.
+// §845: and where the time went, when the host says: the frame's own terms (FRAME_COST_KEYS, ms), the size it was drawn at
+// and the export's with its samples and sub-frames (FRAME_SIZE_KEYS), and `chunk`, its chunk's one-off times (ms: package,
+// package per page step, renderer load, a meter or plant scan made now) and the motion filter's radius.
 const frameListeners = new Set()
+export const FRAME_COST_KEYS = Object.freeze(['renderMs', 'denoiseMs', 'splitMs', 'cardsMs', 'writeMs', 'updateMs'])
+export const FRAME_SIZE_KEYS = Object.freeze(['width', 'height', 'fullWidth', 'fullHeight', 'samples', 'subframes'])
+const CHUNK_KEYS = ['packageMs', 'sampleMs', 'packageSamples', 'loadMs', 'parseMs', 'buildMs', 'firstUpdateMs', 'meterMs', 'bendsMs', 'radius']
 
-/** Hear each cinematic frame's `{ id, frame, ms, peakBytes?, gpuBytes?, gpuLimitBytes? }`. Returns the unsubscribe. */
+/** Hear each cinematic frame's `{ id, frame, ms, peakBytes?, gpuBytes?, gpuLimitBytes?, ...§845's }`. Returns the unsubscribe. */
 export function onCinematicFrame(cb) {
   frameListeners.add(cb)
   return () => frameListeners.delete(cb)
@@ -69,6 +80,13 @@ export function reportCinematicFrame(id, info) {
   for (const cb of [...frameListeners]) {
     const mem = {}
     for (const k of ['peakBytes', 'gpuBytes', 'gpuLimitBytes']) if (Number.isFinite(info[k]) && info[k] > 0) mem[k] = info[k]
+    for (const k of FRAME_COST_KEYS) if (Number.isFinite(info[k]) && info[k] >= 0) mem[k] = info[k]
+    for (const k of FRAME_SIZE_KEYS) if (Number.isFinite(info[k]) && info[k] > 0) mem[k] = info[k]
+    if (info.chunk && typeof info.chunk === 'object') {
+      const chunk = {}
+      for (const k of CHUNK_KEYS) if (Number.isFinite(info.chunk[k]) && info.chunk[k] >= 0) chunk[k] = info.chunk[k]
+      mem.chunk = chunk
+    }
     try { cb({ id, frame: info.frame, ms: info.ms, ...mem }) } catch { /* a listener never fails the render */ }
   }
 }

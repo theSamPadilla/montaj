@@ -34,6 +34,12 @@
  * shot answers `{"cinematic":{"frames":0,...}}` without starting anything. It
  * launches a browser and the host's renderer, so it takes as long as two frames
  * plus the host's one-off setup. No host fails it with cinematic_unavailable.
+ * §845: with a host that says where the time went, the test draws both frames
+ * in one run at a quarter of the pixels (CINEMATIC_TEST_SCALE, the export's
+ * samples) and prices the whole export from them (cinematicPrice: per frame the
+ * path tracing and denoise scaled to the export's pixels, per chunk its package
+ * and renderer load and the motion filter's neighbours, per shot a meter), with
+ * `price` saying how; the memory verdict is taken at the export's size.
  * §845: the frames it timed are kept in render/cinematic-estimates.json under
  * the shots' estimate key (the host's estimateKey: scene, samples, renderer,
  * computer; and the export's size and rate), and a test with the same key
@@ -1255,6 +1261,92 @@ export function cinematicEstimate({ frames, shots }, timed) {
   }
 }
 
+/**
+ * §845: the test draws its frames at this scale of each side (a quarter of the pixels) and at the export's own samples:
+ * Cycles' adaptive sampling converges differently at fewer, so samples are never scaled (88, 12-04).
+ */
+export const CINEMATIC_TEST_SCALE = 0.5
+
+/**
+ * §845: the renderer memory each pixel the test did not draw adds at the export's size (film passes, the denoiser's
+ * images, the host's frame buffers), for §777's verdict. Provisional (an assumption, not a measurement) until the same
+ * package is rendered at full, half and quarter size on the mini.
+ */
+export const CINEMATIC_BYTES_PER_PIXEL = 200
+
+/**
+ * §845: the export's cinematic shots as the 2-frame test prices them: each spec's window `[from, to)`, its frames and
+ * the chunks the export cuts it into (chunkJobs, `[frameStart, frameEnd]` each).
+ */
+export function cinematicShots(specs, { motionBlur = null, chunk = chunkJobs } = {}) {
+  return specs.filter((s) => s.cinematic === true).map((spec) => {
+    const from = spec.frameFrom ?? 0, to = spec.frameTo ?? spec.frameCount
+    const { jobs } = chunk([spec], { motionBlur })
+    return { id: spec.id, from, to, frames: Math.max(0, to - from), chunks: jobs.map((j) => [j.frameStart, j.frameEnd]) }
+  })
+}
+
+/**
+ * §845: the export's time (ms) from the test's reports (`timed`: the host's per-frame info) and its shots
+ * (cinematicShots). Each frame the export renders costs a test frame's path tracing, denoise, fire split, cards and
+ * write scaled by the export's pixels over the test's, plus its scene update and the page steps its package takes.
+ * Each chunk costs its package's fixed part and the renderer's load, and renders the motion filter's neighbours too
+ * (`radius` either side, within the shot). Each shot pays the meter and plant scan the test made now, if any (the tested
+ * shot's stand for every shot). Mean, fastest and slowest test frame give ms, lowerMs and upperMs. Null when the reports
+ * carry no breakdown (an older host): the caller falls back to cinematicEstimate.
+ */
+export function cinematicPrice(shots, timed) {
+  const t = (timed || []).filter((x) => Number.isFinite(x?.renderMs) && x.width > 0 && x.height > 0 && x.fullWidth > 0 && x.fullHeight > 0)
+  if (!t.length || !Array.isArray(shots) || !shots.length) return null
+  const num = (v) => (Number.isFinite(v) && v >= 0 ? v : 0)
+  const frameMs = t.map((x) => {
+    const scale = (x.fullWidth * x.fullHeight) / (x.width * x.height)
+    const perPixel = x.renderMs + num(x.denoiseMs) + num(x.splitMs) + num(x.cardsMs) + num(x.writeMs)
+    return perPixel * scale + num(x.updateMs)
+  })
+  const c = t.find((x) => x.chunk && typeof x.chunk === 'object')?.chunk ?? {}
+  const sampleMs = num(c.sampleMs)
+  const stepsPerFrame = num(c.packageSamples) > 0 ? c.packageSamples / t.length : 1
+  const chunkMs = Math.max(0, num(c.packageMs) - num(c.packageSamples) * sampleMs) + num(c.loadMs)
+  const oneOffMs = num(c.meterMs) + num(c.bendsMs)
+  const radius = Math.trunc(num(c.radius))
+  let chunks = 0, renderedFrames = 0
+  for (const s of shots) {
+    for (const [a, b] of s.chunks) { chunks++; renderedFrames += Math.max(0, Math.min(s.to, b + radius) - Math.max(s.from, a - radius)) }
+  }
+  const total = (perFrame) => shots.length * oneOffMs + chunks * chunkMs + renderedFrames * (perFrame + stepsPerFrame * sampleMs)
+  const mean = frameMs.reduce((a, b) => a + b, 0) / frameMs.length
+  const lo = Math.min(...frameMs), hi = Math.max(...frameMs)
+  return { frameMs: mean, chunkMs, oneOffMs, chunks, renderedFrames, ms: total(mean), lowerMs: total(lo), upperMs: total(hi) }
+}
+
+/**
+ * §845: the test's memory reports at the export's size, for §777's verdict: each pixel it did not draw adds
+ * CINEMATIC_BYTES_PER_PIXEL to the renderer's peak and to its GPU allocations. A report without its sizes is as it came.
+ */
+export function memoryAtExportSize(timed, perPixel = CINEMATIC_BYTES_PER_PIXEL) {
+  return (timed || []).map((x) => {
+    if (!(x?.width > 0 && x.height > 0 && x.fullWidth > 0 && x.fullHeight > 0)) return x
+    const extra = Math.max(0, x.fullWidth * x.fullHeight - x.width * x.height) * perPixel
+    return { ...x, ...(x.peakBytes > 0 ? { peakBytes: x.peakBytes + extra } : {}), ...(x.gpuBytes > 0 ? { gpuBytes: x.gpuBytes + extra } : {}) }
+  })
+}
+
+/** §845: the test's answer from its reports: priced (cinematicPrice) when they say where the time went, else the frames
+ *  times the mean test frame (cinematicEstimate); and §777's memory verdict at the export's size. */
+export function cinematicAnswer(plan, shots, timed, totalBytes = totalmem()) {
+  const price = cinematicPrice(shots, timed)
+  const est = !price ? cinematicEstimate(plan, timed) : {
+    frames: plan.frames, shots: plan.shots,
+    secondsPerFrame: Math.round(price.frameMs) / 1000,
+    seconds: Math.round(price.ms / 1000), lowerSeconds: Math.round(price.lowerMs / 1000), upperSeconds: Math.round(price.upperMs / 1000),
+    testFrames: timed.map((x) => ({ frame: x.frame, ms: x.ms })),
+    price: { frameMs: Math.round(price.frameMs), chunkMs: Math.round(price.chunkMs), oneOffMs: Math.round(price.oneOffMs), chunks: price.chunks, renderedFrames: price.renderedFrames },
+  }
+  const memory = cinematicMemory(memoryAtExportSize(timed), totalBytes)
+  return { ...est, ...(memory ? { memory } : {}) }
+}
+
 /** §845: the file in a project's render folder that keeps the 2-frame test's timed frames by estimate key, newest first. */
 export const CINEMATIC_ESTIMATES_FILE = 'cinematic-estimates.json'
 const CINEMATIC_ESTIMATES_KEPT = 16
@@ -1267,7 +1359,7 @@ const CINEMATIC_ESTIMATES_KEPT = 16
 export function cinematicEstimateKey(hostKeys, { width, height, captureScale, fps, motionBlur = null }) {
   if (!Array.isArray(hostKeys) || !hostKeys.length) return null
   return createHash('sha256')
-    .update(JSON.stringify({ v: 1, shots: [...hostKeys].sort(), width, height, captureScale, fps, motionBlur }))
+    .update(JSON.stringify({ v: 2, shots: [...hostKeys].sort(), width, height, captureScale, fps, motionBlur }))
     .digest('hex').slice(0, 32)
 }
 
@@ -1320,27 +1412,30 @@ async function cinematicTestMain(projectPath, { out = null, quality = null } = {
   const captureScale = captureScaleFor(settings.resolution)
   const rememberFile = join(renderDir, CINEMATIC_ESTIMATES_FILE)
   const key = cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur })
+  const shots = cinematicShots(specs, { motionBlur })
   const before = rememberedEstimate(rememberFile, key)
   if (before) {
-    const memory = cinematicMemory(before)
     log(`cinematic test: remembered for ${plan.shots} shot(s), ${plan.frames} frames`)
-    return { cinematic: { ...cinematicEstimate(plan, before), testSeconds: 0, remembered: true, ...(memory ? { memory } : {}) } }
+    return { cinematic: { ...cinematicAnswer(plan, shots, before), testSeconds: 0, remembered: true } }
   }
   plan.spec.captureScale = captureScale
   plan.spec.sdrMaster = true
   await prefetchPropsUrls(namedPropsUrls(plan.spec.props))
   mkdirSync(testDir, { recursive: true })
   const timed = []
-  const off = onCinematicFrame((f) => { if (f.id === plan.spec.id) timed.push({ frame: f.frame, ms: f.ms, peakBytes: f.peakBytes, gpuBytes: f.gpuBytes, gpuLimitBytes: f.gpuLimitBytes }) })
+  const off = onCinematicFrame((f) => { if (f.id === plan.spec.id) { const { id, ...info } = f; timed.push(info) } })
   const t0 = Date.now()
   let workDir = null
   try {
     log(`cinematic test: ${plan.shots} shot(s), ${plan.frames} frames; rendering frames ${plan.testFrames.join(', ')} of ${plan.spec.id}...`)
     workDir = await bundleSegmentSpec(plan.spec, { fps, width: renderWidth, height: renderHeight, projectDir })
-    const trimmed = plan.testFrames.map((f, i) => ({
-      ...plan.spec, frameFrom: f, frameTo: f + 1, cinematicTest: true,
-      outputPath: join(testDir, `test-${i}-${basename(plan.spec.outputPath)}`),
-    }))
+    // §845: one chunk of the test's first frame that draws every test frame in one run (testFrames), at a quarter of the
+    // pixels (CINEMATIC_TEST_SCALE). A host without §845 draws the first frame only, at full size, and is priced as before.
+    const trimmed = [{
+      ...plan.spec, frameFrom: plan.testFrames[0], frameTo: plan.testFrames[0] + 1, cinematicTest: true,
+      testFrames: plan.testFrames, testScale: CINEMATIC_TEST_SCALE,
+      outputPath: join(testDir, `test-${basename(plan.spec.outputPath)}`),
+    }]
     await renderAllSegments(trimmed, { workers: 1, motionBlur })
   } finally {
     off()
@@ -1348,10 +1443,9 @@ async function cinematicTestMain(projectPath, { out = null, quality = null } = {
     rmSync(testDir, { recursive: true, force: true })
   }
   // §777: how the render sits against this computer's memory (the export window shows a slow or too_big verdict).
-  const memory = cinematicMemory(timed)
-  const estimate = cinematicEstimate(plan, timed)
+  const answer = cinematicAnswer(plan, shots, timed)
   rememberEstimate(rememberFile, key, timed)
-  return { cinematic: { ...estimate, testSeconds: Math.round((Date.now() - t0) / 1000), ...(memory ? { memory } : {}) } }
+  return { cinematic: { ...answer, testSeconds: Math.round((Date.now() - t0) / 1000) } }
 }
 
 /**

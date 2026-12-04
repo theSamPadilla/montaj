@@ -13,7 +13,9 @@ import { join } from 'node:path'
 import {
   planCinematicTest, cinematicEstimate, cinematicMemory, CINEMATIC_MEMORY_BANDS,
   cinematicEstimateKey, rememberedEstimate, rememberEstimate, CINEMATIC_ESTIMATES_FILE,
+  cinematicShots, cinematicPrice, memoryAtExportSize, cinematicAnswer, CINEMATIC_TEST_SCALE, CINEMATIC_BYTES_PER_PIXEL,
 } from '../render.js'
+import { chunkJobs } from '../renderer.js'
 import { onCinematicFrame, reportCinematicFrame, estimateKeysOf, SCENE3D_NATIVE_ENV } from '../scene3d-host.js'
 
 const spec = (id, frameCount, extra = {}) => ({ id, frameCount, cinematic: true, ...extra })
@@ -165,4 +167,95 @@ test("§845: the host's estimateKey for every cinematic shot, or null when any s
     assert.equal(await estimateKeysOf(specs, {}), null, 'no host configured')
     assert.equal(await estimateKeysOf(specs, { [SCENE3D_NATIVE_ENV]: join(dir, 'missing.mjs') }), null, 'a host that fails to load')
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+// §845: a quarter-size test frame (960x540 of 1920x1080) as a §845 host reports it.
+const quarter = (frame, renderMs, extra = {}) => ({
+  frame, ms: renderMs + 800, renderMs, denoiseMs: 500, splitMs: 0, cardsMs: 0, writeMs: 100, updateMs: 200,
+  width: 960, height: 540, fullWidth: 1920, fullHeight: 1080, samples: 64, subframes: 1,
+  chunk: { packageMs: 4000, sampleMs: 500, packageSamples: 2, loadMs: 1500, meterMs: 19000, bendsMs: 1000, radius: 3 }, ...extra,
+})
+const SHOTS = [
+  { id: 'a', from: 0, to: 240, frames: 240, chunks: [[0, 120], [120, 240]] },
+  { id: 'b', from: 0, to: 60, frames: 60, chunks: [[0, 60]] },
+]
+
+test('§845: the test draws a quarter of the pixels at the export\'s samples', () => {
+  assert.equal(CINEMATIC_TEST_SCALE, 0.5)
+})
+
+test("§845: the export's shots are its cinematic specs' windows, cut into the export's own chunks", () => {
+  const specs = [spec('a', 300, { scene3d: true }), { id: 'captions', frameCount: 900 }, spec('b', 300, { scene3d: true, frameFrom: 100, frameTo: 160 })]
+  const shots = cinematicShots(specs, { chunk: (segs, cfg) => chunkJobs(segs, { ...cfg, userConfig: {} }) })
+  assert.deepEqual(shots.map((s) => [s.id, s.from, s.to, s.frames]), [['a', 0, 300, 300], ['b', 100, 160, 60]])
+  assert.deepEqual(shots[0].chunks, [[0, 120], [120, 240], [240, 300]], 'a 3D shot is cut at 120 frames')
+  assert.deepEqual(shots[1].chunks, [[100, 120], [120, 160]], 'a window is cut on its shot\'s own grid')
+})
+
+test('§845: the price: frames at the export\'s pixels, chunks with their neighbours, a meter per shot', () => {
+  const p = cinematicPrice(SHOTS, [quarter(0, 3000), quarter(120, 4000, { denoiseMs: 600, writeMs: 100 })])
+  // a frame: (render + denoise + split + cards + write) x 4 (pixels) + its update: 14600 and 19000 ms, mean 16800
+  assert.equal(p.frameMs, 16800)
+  // a chunk: its package less its two page steps (4000 - 2 x 500), and the renderer's load
+  assert.equal(p.chunkMs, 4500)
+  assert.equal(p.oneOffMs, 20000)
+  assert.equal(p.chunks, 3)
+  // 123 + 123 + 60: each chunk renders 3 neighbours either side, never past its shot
+  assert.equal(p.renderedFrames, 306)
+  // 2 shots x 20000 + 3 chunks x 4500 + 306 frames x (frame + one 500 ms page step)
+  assert.equal(p.ms, 40000 + 13500 + 306 * 17300)
+  assert.equal(p.lowerMs, 40000 + 13500 + 306 * 15100)
+  assert.equal(p.upperMs, 40000 + 13500 + 306 * 19500)
+})
+
+test('§845: a fire shot\'s own split denoise is priced as pixels; no motion filter renders no neighbours', () => {
+  const plain = cinematicPrice(SHOTS, [quarter(0, 3000)])
+  const split = cinematicPrice(SHOTS, [quarter(0, 3000, { denoiseMs: 0, splitMs: 700 })])
+  assert.equal(split.frameMs - plain.frameMs, (700 - 500) * 4)
+  const noFilter = cinematicPrice(SHOTS, [quarter(0, 3000, { chunk: { ...quarter(0, 0).chunk, radius: 0 } })])
+  assert.equal(noFilter.renderedFrames, 300)
+})
+
+test('§845: an older host (no breakdown) is not priced, and the answer falls back to frames x the mean test frame', () => {
+  assert.equal(cinematicPrice(SHOTS, [{ frame: 0, ms: 18000 }, { frame: 120, ms: 22000 }]), null)
+  assert.equal(cinematicPrice([], [quarter(0, 3000)]), null)
+  const a = cinematicAnswer({ frames: 300, shots: 2 }, SHOTS, [{ frame: 0, ms: 18000 }, { frame: 120, ms: 22000 }])
+  assert.equal(a.seconds, 6000)
+  assert.equal(a.price, undefined)
+  const b = cinematicAnswer({ frames: 300, shots: 2 }, SHOTS, [quarter(0, 3000), quarter(120, 4000, { denoiseMs: 600 })], 64 * 2 ** 30)
+  assert.equal(b.seconds, Math.round((40000 + 13500 + 306 * 17300) / 1000))
+  assert.equal(b.lowerSeconds, Math.round((40000 + 13500 + 306 * 15100) / 1000))
+  assert.equal(b.secondsPerFrame, 16.8)
+  assert.deepEqual(b.price, { frameMs: 16800, chunkMs: 4500, oneOffMs: 20000, chunks: 3, renderedFrames: 306 })
+  assert.deepEqual(b.testFrames, [{ frame: 0, ms: 3800 }, { frame: 120, ms: 4800 }])
+})
+
+test("§845: the memory verdict is taken at the export's size: each pixel not drawn adds to the peak and the GPU's", () => {
+  const extra = (1920 * 1080 - 960 * 540) * CINEMATIC_BYTES_PER_PIXEL
+  const [m] = memoryAtExportSize([quarter(0, 3000, { peakBytes: 6e9, gpuBytes: 2e9, gpuLimitBytes: 30e9 })])
+  assert.equal(m.peakBytes, 6e9 + extra)
+  assert.equal(m.gpuBytes, 2e9 + extra)
+  assert.equal(m.gpuLimitBytes, 30e9)
+  // a full-size report, or one without sizes, is as it came
+  assert.deepEqual(memoryAtExportSize([{ frame: 0, ms: 1, peakBytes: 6e9 }]), [{ frame: 0, ms: 1, peakBytes: 6e9 }])
+  const full = quarter(0, 1, { width: 1920, height: 1080, peakBytes: 6e9 })
+  assert.equal(memoryAtExportSize([full])[0].peakBytes, 6e9)
+  // a quarter-size peak just under 0.9 of 16 GB is slow at the export's size once the missing pixels count
+  const GB = 2 ** 30
+  const near = quarter(0, 1, { peakBytes: 14.3 * GB })
+  assert.equal(cinematicMemory([near], 16 * GB).verdict, 'fits')
+  assert.equal(cinematicMemory(memoryAtExportSize([near]), 16 * GB).verdict, 'slow')
+})
+
+test("§845: the host's report reaches the test with its breakdown, sizes and chunk times, and nothing else", () => {
+  const heard = []
+  const off = onCinematicFrame((f) => heard.push(f))
+  reportCinematicFrame('s9', {
+    ...quarter(4, 3000), peakBytes: 5e9, junk: 'x', renderMs: 3000, denoiseMs: -1, width: 0,
+    chunk: { ...quarter(0, 0).chunk, junk: 1, loadMs: 'slow' },
+  })
+  off()
+  const { chunk, ...f } = heard[0]
+  assert.deepEqual(f, { id: 's9', frame: 4, ms: 3800, peakBytes: 5e9, renderMs: 3000, splitMs: 0, cardsMs: 0, writeMs: 100, updateMs: 200, height: 540, fullWidth: 1920, fullHeight: 1080, samples: 64, subframes: 1 })
+  assert.deepEqual(chunk, { packageMs: 4000, sampleMs: 500, packageSamples: 2, meterMs: 19000, bendsMs: 1000, radius: 3 })
 })
