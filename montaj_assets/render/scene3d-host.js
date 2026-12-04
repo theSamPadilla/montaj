@@ -25,6 +25,11 @@
  *       the 2-frame test (render.js --cinematic-test) multiplies out. A job marked
  *       `cinematicTest` is such a test: the host keeps nothing of it but the shot's own
  *       one-off state (a metered exposure, say), so a later render reuses that and nothing else.
+ *   export function estimateKey(job): string | null   (optional, §845)
+ *       What changes how long the host takes to draw a frame of this shot, and not which of its frames are drawn: the
+ *       scene, its bake, the samples, the renderer and this computer. The 2-frame test remembers the frames it timed
+ *       under every cinematic shot's key and, while they all match, answers at once from them times the frames the
+ *       project has now. Without it, or with no key for a shot, the test runs every time.
  *   export function segmentFilter(job): string | null   (optional)
  *       An ffmpeg video filter for a cinematic segment's 3D layer once its chunks are joined (renderer.js assemble):
  *       a temporal denoise, say, which has to see across chunk seams. It runs on each shot between the scene's camera
@@ -116,6 +121,26 @@ export async function scene3dHost(env = process.env) {
     throw new CinematicUnavailableError(`The path-traced renderer could not be loaded: ${err?.message ?? err}`)
   })
   return hostPromise
+}
+
+/**
+ * §845: the host's estimateKey for every cinematic spec, in order, or null: no cinematic spec, no host (or one that fails
+ * to load), a host without estimateKey, or a spec it gives no key (or throws on). Null means nothing is remembered.
+ */
+export async function estimateKeysOf(specs, env = process.env) {
+  const cine = specs.filter((s) => s.cinematic === true)
+  if (!cine.length) return null
+  let host
+  try { host = await scene3dHost(env) } catch { return null }
+  if (!host || typeof host.estimateKey !== 'function') return null
+  const keys = []
+  for (const spec of cine) {
+    let k
+    try { k = host.estimateKey(spec) } catch { return null }
+    if (typeof k !== 'string' || !k) return null
+    keys.push(k)
+  }
+  return keys
 }
 
 /**

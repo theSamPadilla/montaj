@@ -3,11 +3,18 @@
 // 3D36: the path-traced look's 2-frame test (render.js --cinematic-test). Pure checks, no Chrome: which frames it renders
 // (the longest cinematic shot's first and middle, in that shot's window), what it multiplies out (only the cinematic
 // frames, at the mean of the timed frames, with the faster and slower as the range), and the host's per-frame report
-// reaching a listener without ever failing a render.
+// reaching a listener without ever failing a render. §845: the key its timed frames are remembered under, the file
+// that keeps them, and the host's estimateKey reaching it.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { planCinematicTest, cinematicEstimate, cinematicMemory, CINEMATIC_MEMORY_BANDS } from '../render.js'
-import { onCinematicFrame, reportCinematicFrame } from '../scene3d-host.js'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  planCinematicTest, cinematicEstimate, cinematicMemory, CINEMATIC_MEMORY_BANDS,
+  cinematicEstimateKey, rememberedEstimate, rememberEstimate, CINEMATIC_ESTIMATES_FILE,
+} from '../render.js'
+import { onCinematicFrame, reportCinematicFrame, estimateKeysOf, SCENE3D_NATIVE_ENV } from '../scene3d-host.js'
 
 const spec = (id, frameCount, extra = {}) => ({ id, frameCount, cinematic: true, ...extra })
 
@@ -77,4 +84,85 @@ test("the test's memory verdict in three bands: fits, slow (Export stays on), to
   assert.equal(cinematicMemory([{ peakBytes: 10 * GB }, { peakBytes: 15 * GB }], 16 * GB).verdict, 'slow')
   assert.equal(cinematicMemory([{ frame: 0, ms: 900 }], 16 * GB), null)
   assert.equal(cinematicMemory([{ peakBytes: 5 * GB }], 0), null)
+})
+
+const scratch = () => mkdtempSync(join(tmpdir(), 'montaj-845-'))
+const SIZE = { width: 1920, height: 1080, captureScale: 1, fps: 30, motionBlur: null }
+
+test("§845: the remembered key is every shot's host key (any order) and the export's size, scale, rate and motion blur", () => {
+  const k = cinematicEstimateKey(['a', 'b'], SIZE)
+  assert.match(k, /^[0-9a-f]{32}$/)
+  assert.equal(cinematicEstimateKey(['b', 'a'], SIZE), k, 'the shots in another order')
+  for (const [what, other] of [
+    ['another shot key', cinematicEstimateKey(['a', 'c'], SIZE)],
+    ['a shot more', cinematicEstimateKey(['a', 'b', 'c'], SIZE)],
+    ['the width', cinematicEstimateKey(['a', 'b'], { ...SIZE, width: 3840 })],
+    ['the height', cinematicEstimateKey(['a', 'b'], { ...SIZE, height: 1920 })],
+    ['the capture scale', cinematicEstimateKey(['a', 'b'], { ...SIZE, captureScale: 2 })],
+    ['the rate', cinematicEstimateKey(['a', 'b'], { ...SIZE, fps: 60 })],
+    ['motion blur', cinematicEstimateKey(['a', 'b'], { ...SIZE, motionBlur: { shutter: 180 } })],
+  ]) assert.notEqual(other, k, what)
+  // no host key for some shot: nothing is remembered
+  assert.equal(cinematicEstimateKey(null, SIZE), null)
+  assert.equal(cinematicEstimateKey([], SIZE), null)
+})
+
+test('§845: timed frames are remembered by key and read back; a frame-range change answers from them times its frames', () => {
+  const dir = scratch()
+  try {
+    const file = join(dir, 'render', CINEMATIC_ESTIMATES_FILE)
+    const timed = [{ frame: 0, ms: 18000, peakBytes: 9e9 }, { frame: 180, ms: 22000, peakBytes: 9.5e9 }]
+    assert.equal(rememberedEstimate(file, 'k1'), null, 'nothing yet')
+    rememberEstimate(file, 'k1', timed)
+    assert.deepEqual(rememberedEstimate(file, 'k1'), timed)
+    assert.equal(rememberedEstimate(file, 'k2'), null, 'another key')
+    assert.equal(rememberedEstimate(file, null), null, 'no key')
+    // the project now has 600 cinematic frames instead of 360: the same per-frame time, times 600
+    const e = cinematicEstimate({ frames: 600, shots: 2 }, rememberedEstimate(file, 'k1'))
+    assert.equal(e.secondsPerFrame, 20)
+    assert.equal(e.seconds, 12000)
+    assert.equal(cinematicMemory(rememberedEstimate(file, 'k1'), 16 * 2 ** 30).verdict, 'fits')
+    // nothing timed is never remembered
+    rememberEstimate(file, 'k3', [])
+    assert.equal(rememberedEstimate(file, 'k3'), null)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('§845: the file keeps the newest 16 keys, and a broken file is read as none and replaced', () => {
+  const dir = scratch()
+  try {
+    const file = join(dir, CINEMATIC_ESTIMATES_FILE)
+    for (let i = 0; i < 20; i++) rememberEstimate(file, `k${i}`, [{ frame: 0, ms: 1000 + i }], 1000 + i)
+    const kept = Object.keys(JSON.parse(readFileSync(file, 'utf8')).entries)
+    assert.equal(kept.length, 16)
+    assert.equal(rememberedEstimate(file, 'k3'), null, 'the oldest go')
+    assert.deepEqual(rememberedEstimate(file, 'k19'), [{ frame: 0, ms: 1019 }])
+    writeFileSync(file, '{not json')
+    assert.equal(rememberedEstimate(file, 'k19'), null)
+    rememberEstimate(file, 'k20', [{ frame: 0, ms: 5 }])
+    assert.deepEqual(rememberedEstimate(file, 'k20'), [{ frame: 0, ms: 5 }])
+    // an entry with no usable time is none
+    writeFileSync(file, JSON.stringify({ v: 1, entries: { bad: { timed: [{ frame: 0, ms: 0 }] } } }))
+    assert.equal(rememberedEstimate(file, 'bad'), null)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("§845: the host's estimateKey for every cinematic shot, or null when any shot has none", async () => {
+  const dir = scratch()
+  try {
+    const host = (name, body) => {
+      const f = join(dir, `${name}.mjs`)
+      writeFileSync(f, `export const version = 'h1'\nexport function cacheKey() { return 'c' }\nexport async function captureChunk() {}\n${body}`)
+      return { [SCENE3D_NATIVE_ENV]: f }
+    }
+    const specs = [spec('a', 90, { props: { k: 'A' } }), { id: 'captions', frameCount: 900 }, spec('b', 30, { props: { k: 'B' } })]
+    const keyed = host('keyed', "export function estimateKey(job) { return 'key-' + job.props.k }")
+    assert.deepEqual(await estimateKeysOf(specs, keyed), ['key-A', 'key-B'])
+    assert.equal(await estimateKeysOf([{ id: 'x', frameCount: 9 }], keyed), null, 'no cinematic shot')
+    assert.equal(await estimateKeysOf(specs, host('older', '')), null, 'a host without estimateKey')
+    assert.equal(await estimateKeysOf(specs, host('partial', "export function estimateKey(job) { return job.props.k === 'B' ? '' : 'x' }")), null)
+    assert.equal(await estimateKeysOf(specs, host('throws', "export function estimateKey() { throw new Error('no') }")), null)
+    assert.equal(await estimateKeysOf(specs, {}), null, 'no host configured')
+    assert.equal(await estimateKeysOf(specs, { [SCENE3D_NATIVE_ENV]: join(dir, 'missing.mjs') }), null, 'a host that fails to load')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

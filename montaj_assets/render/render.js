@@ -34,6 +34,11 @@
  * shot answers `{"cinematic":{"frames":0,...}}` without starting anything. It
  * launches a browser and the host's renderer, so it takes as long as two frames
  * plus the host's one-off setup. No host fails it with cinematic_unavailable.
+ * §845: the frames it timed are kept in render/cinematic-estimates.json under
+ * the shots' estimate key (the host's estimateKey: scene, samples, renderer,
+ * computer; and the export's size and rate), and a test with the same key
+ * answers at once from them, times the frames the project has now, with
+ * `"remembered": true` and `testSeconds` 0.
  *
  * MONTAJ_SLICE_BUDGET_MB (§434): a smaller budget, in MB, for one time slice's
  * overlay captures (default and ceiling 2000); it forces slicing on a small
@@ -82,7 +87,8 @@ import { loudnessFilter }                 from './mix-audio.js'
 import { effectiveItemAudio, enabledTrackItems, enabledTracks, trackItems } from './project-tracks.js'
 import { captionOverlayFields }           from './caption-spec.js'
 import { materializeScene3d, Scene3dError, isThreeStageOverlay, cloneSharingSceneText } from './scene3d.js'
-import { look3dOf, look3dQualityOf, look3dDenoiseOf, stampCinematic, LOOK3D_CINEMATIC, onCinematicFrame } from './scene3d-host.js'
+import { look3dOf, look3dQualityOf, look3dDenoiseOf, stampCinematic, estimateKeysOf, LOOK3D_CINEMATIC, onCinematicFrame } from './scene3d-host.js'
+import { createHash } from 'crypto'
 import { resolveProjectSrc, resolveDerivedSrc, resolveFilePath } from './project-paths.js'
 
 const __dirname  = dirname(fileURLToPath(import.meta.url))
@@ -1249,19 +1255,78 @@ export function cinematicEstimate({ frames, shots }, timed) {
   }
 }
 
+/** §845: the file in a project's render folder that keeps the 2-frame test's timed frames by estimate key, newest first. */
+export const CINEMATIC_ESTIMATES_FILE = 'cinematic-estimates.json'
+const CINEMATIC_ESTIMATES_KEPT = 16
+
+/**
+ * §845: the key the 2-frame test's frames are remembered under: every cinematic shot's host key (scene3d-host.js
+ * estimateKeysOf; null remembers nothing) and the export's size, capture scale, rate and motion blur. Never a frame
+ * window: a changed range is the same frames' cost times a new count.
+ */
+export function cinematicEstimateKey(hostKeys, { width, height, captureScale, fps, motionBlur = null }) {
+  if (!Array.isArray(hostKeys) || !hostKeys.length) return null
+  return createHash('sha256')
+    .update(JSON.stringify({ v: 1, shots: [...hostKeys].sort(), width, height, captureScale, fps, motionBlur }))
+    .digest('hex').slice(0, 32)
+}
+
+/** §845: the frames remembered under `key` (`[{ frame, ms, peakBytes?, ... }]`, as the test timed them), or null. */
+export function rememberedEstimate(file, key) {
+  if (!key) return null
+  try {
+    const j = JSON.parse(readFileSync(file, 'utf8'))
+    const timed = j && j.v === 1 && j.entries && j.entries[key] && j.entries[key].timed
+    return Array.isArray(timed) && timed.some((t) => Number.isFinite(t?.ms) && t.ms > 0) ? timed : null
+  } catch { return null }
+}
+
+/** §845: remembers the frames the test timed under `key`, keeping the newest CINEMATIC_ESTIMATES_KEPT. Never throws. */
+export function rememberEstimate(file, key, timed, now = Date.now()) {
+  if (!key || !Array.isArray(timed) || !timed.length) return
+  let entries = {}
+  try {
+    const j = JSON.parse(readFileSync(file, 'utf8'))
+    if (j && j.v === 1 && j.entries && typeof j.entries === 'object') entries = j.entries
+  } catch { /* none yet, or unreadable: start again */ }
+  entries[key] = { timed, at: now }
+  const kept = Object.entries(entries).sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0)).slice(0, CINEMATIC_ESTIMATES_KEPT)
+  const part = `${file}.part-${process.pid}`
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(part, JSON.stringify({ v: 1, entries: Object.fromEntries(kept) }))
+    renameSync(part, file)
+  } catch (err) {
+    try { rmSync(part, { force: true }) } catch {}
+    log(`cinematic test: could not remember the estimate (${err.message})`)
+  }
+}
+
 /**
  * 3D36 --cinematic-test: the project as cinematic, its longest cinematic shot's first and middle frame rendered by the
  * host into a scratch folder (each a one-frame window of that shot, marked `cinematicTest`), timed by the host's own
- * per-frame report (onCinematicFrame), then the scratch removed.
+ * per-frame report (onCinematicFrame), then the scratch removed. §845: the timed frames are remembered in the render
+ * folder (CINEMATIC_ESTIMATES_FILE) under the shots' estimate key, and a test whose key matches answers from them at once
+ * (`remembered: true`), times the cinematic frames the project has now, without starting a browser or the host's renderer.
  */
 async function cinematicTestMain(projectPath, { out = null, quality = null } = {}) {
   const { projectJson, settings, fps, motionBlur, renderWidth, renderHeight, projectDir, renderDir } =
     loadRenderProject(projectPath, { out, overrides: { look3d: LOOK3D_CINEMATIC, ...(quality ? { look3dQuality: quality } : {}) } })
   const testDir = join(renderDir, `cinematic-test-${process.pid}`)
-  const plan = planCinematicTest(collectPuppeteerSegments(projectJson, fps, renderWidth, renderHeight, testDir))
+  const specs = collectPuppeteerSegments(projectJson, fps, renderWidth, renderHeight, testDir)
+  const plan = planCinematicTest(specs)
   if (!plan.spec) return { cinematic: cinematicEstimate(plan, []) }
   await stampCinematic([plan.spec])
-  plan.spec.captureScale = captureScaleFor(settings.resolution)
+  const captureScale = captureScaleFor(settings.resolution)
+  const rememberFile = join(renderDir, CINEMATIC_ESTIMATES_FILE)
+  const key = cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur })
+  const before = rememberedEstimate(rememberFile, key)
+  if (before) {
+    const memory = cinematicMemory(before)
+    log(`cinematic test: remembered for ${plan.shots} shot(s), ${plan.frames} frames`)
+    return { cinematic: { ...cinematicEstimate(plan, before), testSeconds: 0, remembered: true, ...(memory ? { memory } : {}) } }
+  }
+  plan.spec.captureScale = captureScale
   plan.spec.sdrMaster = true
   await prefetchPropsUrls(namedPropsUrls(plan.spec.props))
   mkdirSync(testDir, { recursive: true })
@@ -1284,7 +1349,9 @@ async function cinematicTestMain(projectPath, { out = null, quality = null } = {
   }
   // §777: how the render sits against this computer's memory (the export window shows a slow or too_big verdict).
   const memory = cinematicMemory(timed)
-  return { cinematic: { ...cinematicEstimate(plan, timed), testSeconds: Math.round((Date.now() - t0) / 1000), ...(memory ? { memory } : {}) } }
+  const estimate = cinematicEstimate(plan, timed)
+  rememberEstimate(rememberFile, key, timed)
+  return { cinematic: { ...estimate, testSeconds: Math.round((Date.now() - t0) / 1000), ...(memory ? { memory } : {}) } }
 }
 
 /**
