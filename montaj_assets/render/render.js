@@ -1332,9 +1332,36 @@ export function memoryAtExportSize(timed, perPixel = CINEMATIC_BYTES_PER_PIXEL) 
   })
 }
 
+/**
+ * §845: how far CINEMATIC_BYTES_PER_PIXEL may be off, per pixel the test did not draw. Provisional, and as wide as the
+ * slope itself, until C's full/half/quarter run measures it: until then nearly every scene near a line pays a full frame.
+ */
+export const CINEMATIC_BYTES_PER_PIXEL_ERROR = 200
+
+/**
+ * §845 (88): whether a test report's memory, taken to the export's size, is too near one of §777's Export-off lines to be
+ * trusted: within the slope's error (CINEMATIC_BYTES_PER_PIXEL_ERROR x the pixels not drawn) of the peak's line
+ * (CINEMATIC_MEMORY_BANDS.slow of `totalBytes`) or of the GPU's limit. Then one test frame is drawn at full size and the
+ * verdict is taken on its measured peak, as before §845, so Export is off only on a measured peak or on an extrapolation
+ * clear of the line. A report drawn at full size, or without its sizes, never needs one.
+ */
+export function memoryNeedsFullFrame(timed, totalBytes = totalmem(), { perPixel = CINEMATIC_BYTES_PER_PIXEL, error = CINEMATIC_BYTES_PER_PIXEL_ERROR } = {}) {
+  for (const x of timed || []) {
+    if (!(x?.width > 0 && x.height > 0 && x.fullWidth > 0 && x.fullHeight > 0)) continue
+    const missing = x.fullWidth * x.fullHeight - x.width * x.height
+    if (missing <= 0) continue
+    const margin = missing * error
+    const [at] = memoryAtExportSize([x], perPixel)
+    if (at.peakBytes > 0 && totalBytes > 0 && Math.abs(at.peakBytes - totalBytes * CINEMATIC_MEMORY_BANDS.slow) <= margin) return true
+    if (at.gpuBytes > 0 && x.gpuLimitBytes > 0 && Math.abs(at.gpuBytes - x.gpuLimitBytes) <= margin) return true
+  }
+  return false
+}
+
 /** §845: the test's answer from its reports: priced (cinematicPrice) when they say where the time went, else the frames
- *  times the mean test frame (cinematicEstimate); and §777's memory verdict at the export's size. */
-export function cinematicAnswer(plan, shots, timed, totalBytes = totalmem()) {
+ *  times the mean test frame (cinematicEstimate); and §777's memory verdict, on `full` (the reports of a test frame drawn
+ *  at full size, memoryNeedsFullFrame) when there are any, else on the reports taken to the export's size. */
+export function cinematicAnswer(plan, shots, timed, totalBytes = totalmem(), full = null) {
   const price = cinematicPrice(shots, timed)
   const est = !price ? cinematicEstimate(plan, timed) : {
     frames: plan.frames, shots: plan.shots,
@@ -1343,7 +1370,7 @@ export function cinematicAnswer(plan, shots, timed, totalBytes = totalmem()) {
     testFrames: timed.map((x) => ({ frame: x.frame, ms: x.ms })),
     price: { frameMs: Math.round(price.frameMs), chunkMs: Math.round(price.chunkMs), oneOffMs: Math.round(price.oneOffMs), chunks: price.chunks, renderedFrames: price.renderedFrames },
   }
-  const memory = cinematicMemory(memoryAtExportSize(timed), totalBytes)
+  const memory = Array.isArray(full) && full.length ? cinematicMemory(full, totalBytes) : cinematicMemory(memoryAtExportSize(timed), totalBytes)
   return { ...est, ...(memory ? { memory } : {}) }
 }
 
@@ -1363,25 +1390,34 @@ export function cinematicEstimateKey(hostKeys, { width, height, captureScale, fp
     .digest('hex').slice(0, 32)
 }
 
-/** §845: the frames remembered under `key` (`[{ frame, ms, peakBytes?, ... }]`, as the test timed them), or null. */
-export function rememberedEstimate(file, key) {
+/** §845: what is remembered under `key`: `{ timed, full }` (the test's reports, and a full-size frame's when memory was
+ *  judged on one, else null), or null. */
+export function rememberedEntry(file, key) {
   if (!key) return null
   try {
     const j = JSON.parse(readFileSync(file, 'utf8'))
-    const timed = j && j.v === 1 && j.entries && j.entries[key] && j.entries[key].timed
-    return Array.isArray(timed) && timed.some((t) => Number.isFinite(t?.ms) && t.ms > 0) ? timed : null
+    const e = j && j.v === 1 && j.entries && j.entries[key]
+    const timed = e && e.timed
+    if (!(Array.isArray(timed) && timed.some((t) => Number.isFinite(t?.ms) && t.ms > 0))) return null
+    return { timed, full: Array.isArray(e.full) && e.full.length ? e.full : null }
   } catch { return null }
 }
 
-/** §845: remembers the frames the test timed under `key`, keeping the newest CINEMATIC_ESTIMATES_KEPT. Never throws. */
-export function rememberEstimate(file, key, timed, now = Date.now()) {
+/** §845: the frames remembered under `key` (`[{ frame, ms, peakBytes?, ... }]`, as the test timed them), or null. */
+export function rememberedEstimate(file, key) {
+  return rememberedEntry(file, key)?.timed ?? null
+}
+
+/** §845: remembers the frames the test timed under `key` (and `full`, a full-size frame's reports, when memory was judged
+ *  on one), keeping the newest CINEMATIC_ESTIMATES_KEPT. Never throws. */
+export function rememberEstimate(file, key, timed, now = Date.now(), full = null) {
   if (!key || !Array.isArray(timed) || !timed.length) return
   let entries = {}
   try {
     const j = JSON.parse(readFileSync(file, 'utf8'))
     if (j && j.v === 1 && j.entries && typeof j.entries === 'object') entries = j.entries
   } catch { /* none yet, or unreadable: start again */ }
-  entries[key] = { timed, at: now }
+  entries[key] = { timed, ...(Array.isArray(full) && full.length ? { full } : {}), at: now }
   const kept = Object.entries(entries).sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0)).slice(0, CINEMATIC_ESTIMATES_KEPT)
   const part = `${file}.part-${process.pid}`
   try {
@@ -1413,17 +1449,19 @@ async function cinematicTestMain(projectPath, { out = null, quality = null } = {
   const rememberFile = join(renderDir, CINEMATIC_ESTIMATES_FILE)
   const key = cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur })
   const shots = cinematicShots(specs, { motionBlur })
-  const before = rememberedEstimate(rememberFile, key)
+  const before = rememberedEntry(rememberFile, key)
   if (before) {
     log(`cinematic test: remembered for ${plan.shots} shot(s), ${plan.frames} frames`)
-    return { cinematic: { ...cinematicAnswer(plan, shots, before), testSeconds: 0, remembered: true } }
+    return { cinematic: { ...cinematicAnswer(plan, shots, before.timed, totalmem(), before.full), testSeconds: 0, remembered: true } }
   }
   plan.spec.captureScale = captureScale
   plan.spec.sdrMaster = true
   await prefetchPropsUrls(namedPropsUrls(plan.spec.props))
   mkdirSync(testDir, { recursive: true })
   const timed = []
-  const off = onCinematicFrame((f) => { if (f.id === plan.spec.id) { const { id, ...info } = f; timed.push(info) } })
+  let heard = timed // the reports go here: the test's, then (memoryNeedsFullFrame) the full-size frame's
+  const full = []
+  const off = onCinematicFrame((f) => { if (f.id === plan.spec.id) { const { id, ...info } = f; heard.push(info) } })
   const t0 = Date.now()
   let workDir = null
   try {
@@ -1437,14 +1475,21 @@ async function cinematicTestMain(projectPath, { out = null, quality = null } = {
       outputPath: join(testDir, `test-${basename(plan.spec.outputPath)}`),
     }]
     await renderAllSegments(trimmed, { workers: 1, motionBlur })
+    // §845 (88): memory too near §777's Export-off lines to trust the quarter-size extrapolation is judged on one test
+    // frame drawn at full size, as before §845.
+    if (memoryNeedsFullFrame(timed)) {
+      log('cinematic test: its memory is near the line at the export\'s size; drawing one test frame at full size...')
+      heard = full
+      await renderAllSegments([{ ...trimmed[0], testFrames: [plan.testFrames[0]], testScale: 1, outputPath: join(testDir, `full-${basename(plan.spec.outputPath)}`) }], { workers: 1, motionBlur })
+    }
   } finally {
     off()
     if (workDir) { try { cleanupBundle(workDir) } catch {} }
     rmSync(testDir, { recursive: true, force: true })
   }
   // §777: how the render sits against this computer's memory (the export window shows a slow or too_big verdict).
-  const answer = cinematicAnswer(plan, shots, timed)
-  rememberEstimate(rememberFile, key, timed)
+  const answer = cinematicAnswer(plan, shots, timed, totalmem(), full)
+  rememberEstimate(rememberFile, key, timed, Date.now(), full)
   return { cinematic: { ...answer, testSeconds: Math.round((Date.now() - t0) / 1000) } }
 }
 

@@ -14,6 +14,7 @@ import {
   planCinematicTest, cinematicEstimate, cinematicMemory, CINEMATIC_MEMORY_BANDS,
   cinematicEstimateKey, rememberedEstimate, rememberEstimate, CINEMATIC_ESTIMATES_FILE,
   cinematicShots, cinematicPrice, memoryAtExportSize, cinematicAnswer, CINEMATIC_TEST_SCALE, CINEMATIC_BYTES_PER_PIXEL,
+  memoryNeedsFullFrame, CINEMATIC_BYTES_PER_PIXEL_ERROR, rememberedEntry,
 } from '../render.js'
 import { chunkJobs } from '../renderer.js'
 import { onCinematicFrame, reportCinematicFrame, estimateKeysOf, SCENE3D_NATIVE_ENV } from '../scene3d-host.js'
@@ -258,4 +259,49 @@ test("§845: the host's report reaches the test with its breakdown, sizes and ch
   const { chunk, ...f } = heard[0]
   assert.deepEqual(f, { id: 's9', frame: 4, ms: 3800, peakBytes: 5e9, renderMs: 3000, splitMs: 0, cardsMs: 0, writeMs: 100, updateMs: 200, height: 540, fullWidth: 1920, fullHeight: 1080, samples: 64, subframes: 1 })
   assert.deepEqual(chunk, { packageMs: 4000, sampleMs: 500, packageSamples: 2, meterMs: 19000, bendsMs: 1000, radius: 3 })
+})
+
+// §845 (88): §777's Export-off lines, kept exact. 16 GiB: the peak's line is 1.2 x 16 GiB; the quarter-size test misses
+// 1920 x 1080 - 960 x 540 pixels, each CINEMATIC_BYTES_PER_PIXEL more at the export's size, give or take the error.
+const GiB = 2 ** 30
+const TOTAL = 16 * GiB
+const MISSING = 1920 * 1080 - 960 * 540
+const LINE = TOTAL * CINEMATIC_MEMORY_BANDS.slow
+const MARGIN = MISSING * CINEMATIC_BYTES_PER_PIXEL_ERROR
+const EXTRA = MISSING * CINEMATIC_BYTES_PER_PIXEL
+const atPeak = (exportPeak, extra = {}) => quarter(0, 1, { peakBytes: exportPeak - EXTRA, ...extra })
+
+test("§845: memory clear of §777's line by more than the slope's error is judged from the quarter-size test", () => {
+  assert.equal(memoryNeedsFullFrame([atPeak(LINE - MARGIN - 1)], TOTAL), false, 'clear below: fits or slow, from the test')
+  assert.equal(memoryNeedsFullFrame([atPeak(LINE + MARGIN + 1)], TOTAL), false, 'clear above: too_big, from the test')
+  assert.equal(cinematicMemory(memoryAtExportSize([atPeak(LINE + MARGIN + 1)]), TOTAL).verdict, 'too_big')
+  assert.equal(memoryNeedsFullFrame([atPeak(6 * GiB)], TOTAL), false)
+})
+
+test("§845: memory within the slope's error of §777's peak line or the GPU's limit needs a full-size frame", () => {
+  assert.equal(memoryNeedsFullFrame([atPeak(LINE - MARGIN + 1)], TOTAL), true, 'just under the line')
+  assert.equal(memoryNeedsFullFrame([atPeak(LINE + MARGIN - 1)], TOTAL), true, 'just over the line')
+  const limit = 10.7 * GiB
+  const gpu = (exportGpu) => atPeak(6 * GiB, { gpuBytes: exportGpu - EXTRA, gpuLimitBytes: limit })
+  assert.equal(memoryNeedsFullFrame([gpu(limit + MARGIN - 1)], TOTAL), true, 'the GPU part near its limit')
+  assert.equal(memoryNeedsFullFrame([gpu(limit - MARGIN - 1)], TOTAL), false, 'the GPU part clear of its limit')
+  // a report drawn at full size (the full-size frame itself), or one without sizes, never needs another
+  assert.equal(memoryNeedsFullFrame([quarter(0, 1, { width: 1920, height: 1080, peakBytes: LINE })], TOTAL), false)
+  assert.equal(memoryNeedsFullFrame([{ frame: 0, ms: 1, peakBytes: LINE }], TOTAL), false)
+})
+
+test('§845: a full-size frame decides the verdict on its measured peak, and is remembered with the test', () => {
+  const near = atPeak(LINE - 1)
+  const fullFrame = quarter(0, 1, { width: 1920, height: 1080, peakBytes: LINE + 1 })
+  assert.equal(cinematicAnswer({ frames: 300, shots: 2 }, SHOTS, [near], TOTAL).memory.verdict, 'slow', 'extrapolated')
+  assert.equal(cinematicAnswer({ frames: 300, shots: 2 }, SHOTS, [near], TOTAL, [fullFrame]).memory.verdict, 'too_big', 'measured')
+  const dir = scratch()
+  try {
+    const file = join(dir, CINEMATIC_ESTIMATES_FILE)
+    rememberEstimate(file, 'k', [near], 1, [fullFrame])
+    assert.deepEqual(rememberedEntry(file, 'k'), { timed: [near], full: [fullFrame] })
+    rememberEstimate(file, 'k2', [near])
+    assert.deepEqual(rememberedEntry(file, 'k2'), { timed: [near], full: null })
+    assert.equal(rememberedEntry(file, 'none'), null)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
