@@ -6,7 +6,7 @@
  *   node render/render.js <project.json> [--out <path>] [--workers <n>] [--clean]
  *   node render/render.js <project.json> --estimate [--out <path>] [--workers <n>]
  *       [--export <mode>] [--resolution <W>x<H>] [--fps <n>]
- *   node render/render.js <project.json> --cinematic-test [--look3d-quality <q>]
+ *   node render/render.js <project.json> --cinematic-test [--look3d-quality <q>] [--keep-frames [--at <s>]...]
  *
  * stdout: absolute path to the final MP4 (follows step output convention)
  * stderr: progress lines + JSON error on failure
@@ -39,6 +39,14 @@
  * computer; and the export's size and rate), and a test with the same key
  * answers at once from them, times the frames the project has now, with
  * `"remembered": true` and `testSeconds` 0.
+ *
+ * --keep-frames (PL92): the test's frames are kept as Cinematic stills (cinematic-stills.js) under
+ * render/cinematic-stills/<key>/, and the line gains `"stills":[{"t","frame","shot","key","path","ms"}]` (t in
+ * timeline seconds, frame in its shot's numbering). --at <s> (repeatable) draws the frames on screen at those seconds
+ * instead of the test's own. A frame already kept for the shot as it is now is answered from its files: nothing is
+ * rendered when all are (`"kept": true`, `testSeconds` 0). The estimate is the project's cinematic frames times these
+ * frames' mean; only the test's own frames are remembered for the estimate. A project with no cinematic shot fails
+ * with no_cinematic_shot, a second no cinematic shot covers with no_cinematic_at.
  *
  * MONTAJ_SLICE_BUDGET_MB (§434): a smaller budget, in MB, for one time slice's
  * overlay captures (default and ceiling 2000); it forces slicing on a small
@@ -88,6 +96,9 @@ import { effectiveItemAudio, enabledTrackItems, enabledTracks, trackItems } from
 import { captionOverlayFields }           from './caption-spec.js'
 import { materializeScene3d, Scene3dError, isThreeStageOverlay, cloneSharingSceneText } from './scene3d.js'
 import { look3dOf, look3dQualityOf, look3dDenoiseOf, stampCinematic, estimateKeysOf, LOOK3D_CINEMATIC, onCinematicFrame } from './scene3d-host.js'
+import {
+  CINEMATIC_STILLS_DIR, planCinematicStills, cinematicStillKey, stillFiles, keptStill, keepStillMeta, pruneStills,
+} from './cinematic-stills.js'
 import { createHash } from 'crypto'
 import { resolveProjectSrc, resolveDerivedSrc, resolveFilePath } from './project-paths.js'
 
@@ -291,7 +302,7 @@ if (isMain) {
     process.stderr.write('Usage: render.js <project.json> [--out <path>] [--workers <n>] [--clean] '
       + '[--export <auto|sdr|both>] [--sdr-curve <id>] [--fps <n>] [--motion-blur <n>] '
       + '[--speech-set <file>] [--estimate-rates <ms3dPerChunk>,<ms2dPerFrame>] [--estimate [--resolution <W>x<H>]] '
-      + '[--cinematic-test [--look3d-quality <q>]]\n')
+      + '[--cinematic-test [--look3d-quality <q>] [--keep-frames [--at <s>]...]]\n')
     process.exit(1)
   }
 
@@ -309,6 +320,8 @@ if (isMain) {
   let estimateRatesArg = null
   let cinematicTestArg = false
   let look3dQualityArg = null
+  let keepFramesArg = false
+  const atArgs = []
 
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--out')        { outArg       = argv[++i]; continue }
@@ -327,6 +340,9 @@ if (isMain) {
     // 3D36: the path-traced look's 2-frame test, and the quality it is asked at.
     if (argv[i] === '--cinematic-test') { cinematicTestArg = true; continue }
     if (argv[i] === '--look3d-quality') { look3dQualityArg = argv[++i]; continue }
+    // PL92: the test's frames kept as Cinematic stills, at the test's own frames or at these seconds.
+    if (argv[i] === '--keep-frames') { keepFramesArg = true; continue }
+    if (argv[i] === '--at')         { atArgs.push(argv[++i]); continue }
     if (!projectArg) projectArg = argv[i]
   }
 
@@ -358,7 +374,19 @@ if (isMain) {
     fail('invalid_argument', `--look3d-quality must be a short lower-case name, got ${JSON.stringify(look3dQualityArg)}`)
   }
 
-  if (cinematicTestArg) {
+  if (keepFramesArg && !cinematicTestArg) fail('invalid_argument', '--keep-frames applies to --cinematic-test only')
+  if (atArgs.length && !keepFramesArg) fail('invalid_argument', '--at applies to --cinematic-test --keep-frames only')
+  const atSeconds = atArgs.map(Number)
+  if (atArgs.some((a, i) => a == null || a.trim() === '' || !Number.isFinite(atSeconds[i]) || atSeconds[i] < 0)) {
+    fail('invalid_argument', `--at must be seconds, 0 or more (got ${atArgs.map((a) => JSON.stringify(a)).join(', ')})`)
+  }
+
+  if (cinematicTestArg && keepFramesArg) {
+    // PL92: the test's frames kept as stills; the same one line on stdout, with `stills`.
+    cinematicStillsMain(projectArg, { out: outArg, quality: look3dQualityArg, at: atSeconds.length ? atSeconds : null })
+      .then((result) => { process.stdout.write(JSON.stringify(result) + '\n'); process.exit(0) })
+      .catch((err) => fail(err.code || 'render_error', err.message))
+  } else if (cinematicTestArg) {
     // 3D36: one JSON line on stdout, exit 0; a failure is a render's (JSON on stderr, exit 1).
     cinematicTestMain(projectArg, { out: outArg, quality: look3dQualityArg })
       .then((result) => { process.stdout.write(JSON.stringify(result) + '\n'); process.exit(0) })
@@ -1352,6 +1380,116 @@ async function cinematicTestMain(projectPath, { out = null, quality = null } = {
   const estimate = cinematicEstimate(plan, timed)
   rememberEstimate(rememberFile, key, timed)
   return { cinematic: { ...estimate, testSeconds: Math.round((Date.now() - t0) / 1000), ...(memory ? { memory } : {}) } }
+}
+
+/**
+ * PL92 --cinematic-test --keep-frames: the test's frames kept as Cinematic stills (cinematic-stills.js), the AI's only
+ * view of the path-traced look. The frames are the test's own (planCinematicTest), or those on screen at `at` (timeline
+ * seconds). Each is drawn exactly as the test draws its frames (a one-frame window of its shot, marked `cinematicTest`,
+ * one worker), and its PNG is kept as the host wrote it (`keepFrames`, renderer.js). A frame already kept for its shot as
+ * it is now (cinematicStillKey) is not drawn again. Answers the test's line (the estimate from these frames' times;
+ * `kept: true` when nothing was drawn) and `stills: [{ t, frame, shot, key, path, ms }]`. The test's own frames are
+ * remembered for the estimate as the test remembers them; frames at `at` are not.
+ *
+ * prepareCinematicStills is its first half, everything before a frame is drawn (exported for tests): the frames
+ * (`wanted`), each shot's folder (`folderOf`: { key, dir, reuse }), the frames already kept (`report`) and the frames to
+ * draw (`todo`), and the test's own estimate key (`estimateKey`, null with `at`).
+ */
+export async function prepareCinematicStills(projectPath, { out = null, quality = null, at = null } = {}) {
+  const { projectJson, settings, fps, motionBlur, renderWidth, renderHeight, projectDir, renderDir } =
+    loadRenderProject(projectPath, { out, overrides: { look3d: LOOK3D_CINEMATIC, ...(quality ? { look3dQuality: quality } : {}) } })
+  const testDir = join(renderDir, `cinematic-test-${process.pid}`)
+  const specs = collectPuppeteerSegments(projectJson, fps, renderWidth, renderHeight, testDir)
+  const plan = planCinematicTest(specs)
+  const wanted = planCinematicStills(specs, { fps, at, plan })
+  const shots = [...new Set(wanted.map((w) => w.spec))]
+  const captureScale = captureScaleFor(settings.resolution)
+  // The test's own key, taken as the test takes it (before any spec is stamped or scaled).
+  const estimateKey = at == null ? cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur }) : null
+  await stampCinematic(shots)
+  const root = join(renderDir, CINEMATIC_STILLS_DIR)
+  const folderOf = new Map()
+  for (const spec of shots) {
+    spec.captureScale = captureScale
+    spec.sdrMaster = true
+    const key = cinematicStillKey(spec, (await estimateKeysOf([spec]))?.[0], { fps, motionBlur })
+    // A host that gives no estimate key cannot say when a shot changed: its stills are drawn every time, each in a folder of its own.
+    const folder = key ?? `once-${process.pid}-${Date.now().toString(36)}`
+    folderOf.set(spec, { key: folder, dir: join(root, folder), reuse: key !== null })
+  }
+  const report = new Map() // `${shot}\n${frame}` -> what the host reported for it (kept or drawn now)
+  const idOf = (spec, frame) => `${spec.id}\n${frame}`
+  for (const w of wanted) {
+    const f = folderOf.get(w.spec)
+    const m = f.reuse ? keptStill(f.dir, w.frame) : null
+    if (m) report.set(idOf(w.spec, w.frame), m)
+  }
+  const todo = wanted.filter((w) => !report.has(idOf(w.spec, w.frame)))
+  return {
+    settings, fps, motionBlur, renderWidth, renderHeight, projectDir, renderDir, testDir, plan, wanted, todo, folderOf,
+    report, idOf, root, estimateKey,
+  }
+}
+
+async function cinematicStillsMain(projectPath, opts = {}) {
+  const {
+    fps, motionBlur, renderWidth, renderHeight, projectDir, renderDir, testDir, plan, wanted, todo, folderOf, report, idOf,
+    root, estimateKey,
+  } = await prepareCinematicStills(projectPath, opts)
+  const t0 = Date.now()
+  if (todo.length) {
+    const drawn = [...new Set(todo.map((w) => w.spec))]
+    for (const spec of drawn) await prefetchPropsUrls(namedPropsUrls(spec.props))
+    mkdirSync(testDir, { recursive: true })
+    const timed = new Map()
+    const ids = new Set(drawn.map((s) => s.id))
+    const off = onCinematicFrame((f) => { if (ids.has(f.id)) timed.set(`${f.id}\n${f.frame}`, { frame: f.frame, ms: f.ms, peakBytes: f.peakBytes, gpuBytes: f.gpuBytes, gpuLimitBytes: f.gpuLimitBytes }) })
+    const workDirs = []
+    try {
+      log(`cinematic stills: ${todo.length} of ${wanted.length} frame(s) to draw, ${wanted.length - todo.length} kept; drawing ${todo.map((w) => `${w.t} s`).join(', ')}...`)
+      for (const spec of drawn) workDirs.push(await bundleSegmentSpec(spec, { fps, width: renderWidth, height: renderHeight, projectDir }))
+      const trimmed = todo.map((w, i) => ({
+        ...w.spec, frameFrom: w.frame, frameTo: w.frame + 1, cinematicTest: true, keepFrames: folderOf.get(w.spec).dir,
+        outputPath: join(testDir, `test-${i}-${basename(w.spec.outputPath)}`),
+      }))
+      await renderAllSegments(trimmed, { workers: 1, motionBlur })
+    } finally {
+      off()
+      for (const dir of workDirs) { try { cleanupBundle(dir) } catch {} }
+      rmSync(testDir, { recursive: true, force: true })
+    }
+    for (const w of todo) {
+      const info = timed.get(idOf(w.spec, w.frame))
+      const { dir } = folderOf.get(w.spec)
+      if (!info || !(info.ms > 0) || !existsSync(stillFiles(dir, w.frame).png)) {
+        throw Object.assign(new Error(`The Cinematic still at ${w.t} s was not drawn (the renderer kept no frame ${w.frame} of ${w.spec.id}).`), { code: 'render_error' })
+      }
+      keepStillMeta(dir, w.frame, info)
+      report.set(idOf(w.spec, w.frame), info)
+    }
+  }
+  const timed = wanted.map((w) => {
+    const m = report.get(idOf(w.spec, w.frame))
+    const mem = {}
+    for (const k of ['peakBytes', 'gpuBytes', 'gpuLimitBytes']) if (Number.isFinite(m[k]) && m[k] > 0) mem[k] = m[k]
+    return { frame: w.frame, ms: m.ms, ...mem }
+  })
+  pruneStills(root, [...folderOf.values()].map((f) => f.dir))
+  if (estimateKey && todo.length) rememberEstimate(join(renderDir, CINEMATIC_ESTIMATES_FILE), estimateKey, timed)
+  const memory = cinematicMemory(timed)
+  const estimate = cinematicEstimate(plan, timed)
+  const stills = wanted.map((w) => {
+    const f = folderOf.get(w.spec)
+    return { t: w.t, frame: w.frame, shot: w.spec.id, key: f.key, path: stillFiles(f.dir, w.frame).png, ms: report.get(idOf(w.spec, w.frame)).ms }
+  })
+  log(`cinematic stills: ${stills.length} frame(s), ${todo.length ? `${todo.length} drawn in ${Math.round((Date.now() - t0) / 1000)} s` : 'all kept'}`)
+  return {
+    cinematic: {
+      ...estimate, testSeconds: todo.length ? Math.round((Date.now() - t0) / 1000) : 0,
+      ...(todo.length ? {} : { kept: true }), ...(memory ? { memory } : {}),
+    },
+    stills,
+  }
 }
 
 /**

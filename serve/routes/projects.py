@@ -6235,6 +6235,34 @@ async def render_estimate(project_id: str, request: Request, project_dir: Path =
 # loads. Past this the app gets no estimate.
 _CINEMATIC_TEST_TIMEOUT_S = 900
 _LOOK3D_QUALITY_RE = re.compile(r"^[a-z0-9-]{1,32}$")
+# PL92: the most seconds one request may ask stills at (each is a frame of the path-traced look, drawn one at a time).
+_CINEMATIC_STILLS_AT_MAX = 8
+
+
+def _cinematic_still_args(body: dict) -> list[str]:
+    """render.js's still flags (PL92) from the body's `keep` (true: keep the test's frames as stills) and `at` (seconds,
+    or a list of 1 to 8, with keep only): ``--keep-frames`` and an ``--at`` per second. 422 on anything else; [] without
+    keep, so the test runs exactly as it does without them."""
+    keep = body.get("keep")
+    at = body.get("at")
+    if keep is not None and not isinstance(keep, bool):
+        raise HTTPException(422, detail={"error": "invalid_argument", "message": f"keep must be true or false (got {keep!r})"})
+    if at is None:
+        return ["--keep-frames"] if keep else []
+    if keep is not True:
+        raise HTTPException(422, detail={"error": "invalid_argument", "message": "at applies with keep only"})
+    times = at if isinstance(at, list) else [at]
+    if not 1 <= len(times) <= _CINEMATIC_STILLS_AT_MAX or any(
+        isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0 for t in times
+    ):
+        raise HTTPException(422, detail={
+            "error": "invalid_argument",
+            "message": f"at must be seconds (0 or more), one or a list of up to {_CINEMATIC_STILLS_AT_MAX} (got {at!r})",
+        })
+    args = ["--keep-frames"]
+    for t in times:
+        args += ["--at", repr(float(t))]
+    return args
 
 
 def _no_cinematic_estimate(error: str | None = None, code: str | None = None) -> dict:
@@ -6274,6 +6302,13 @@ async def render_cinematic_estimate(project_id: str, request: Request, project_d
     "testFrames", "testSeconds"}}``. Only the 3D seconds count. A project with no
     cinematic shot answers ``frames: 0`` at once.
 
+    PL92: with `keep: true` the frames are kept as Cinematic stills (render.js
+    ``--keep-frames``) and the answer adds ``"stills": [{"t", "frame", "shot",
+    "key", "path", "ms"}]``; `at` (seconds, one or a list of up to 8) draws the
+    frames on screen then instead of the test's own. A frame already kept for
+    the shot as it is now comes from its files without drawing. render.js's
+    `no_cinematic_shot` and `no_cinematic_at` come back as the `code`.
+
     It uses the GPU, so it does not run beside a render: while one is running
     the answer is ``{"cinematic": null, "error": ...}``. Every failure is that
     shape, still 200, with render.js's `code` when it gave one
@@ -6289,6 +6324,7 @@ async def render_cinematic_estimate(project_id: str, request: Request, project_d
             "error": "invalid_argument",
             "message": f"look3dQuality must be a short lower-case name (got {quality!r})",
         })
+    still_args = _cinematic_still_args(body)
 
     try:
         project = json.loads(project_path.read_text())
@@ -6312,6 +6348,7 @@ async def render_cinematic_estimate(project_id: str, request: Request, project_d
     cmd = [node_bin, str(render_script), *script_args, "--cinematic-test"]
     if quality:
         cmd += ["--look3d-quality", quality]
+    cmd += still_args
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -6338,13 +6375,19 @@ async def render_cinematic_estimate(project_id: str, request: Request, project_d
         return _no_cinematic_estimate(_estimate_error_from(err_text, proc.returncode), _render_error_code(err_text))
     lines = (stdout.decode(errors="replace") if stdout else "").strip().splitlines()
     try:
-        cinematic = json.loads(lines[-1])["cinematic"]
+        result = json.loads(lines[-1])
+        cinematic = result["cinematic"]
         if not isinstance(cinematic, dict) or not isinstance(cinematic.get("frames"), int) \
                 or not isinstance(cinematic.get("seconds"), (int, float)):
             raise ValueError("unexpected shape")
+        stills = result.get("stills") if still_args else None
+        if still_args and (not isinstance(stills, list) or not stills or not all(
+            isinstance(x, dict) and isinstance(x.get("path"), str) for x in stills
+        )):
+            raise ValueError("no stills")
     except Exception:
         return _no_cinematic_estimate("render.js --cinematic-test printed no estimate")
-    return {"cinematic": cinematic}
+    return {"cinematic": cinematic, "stills": stills} if still_args else {"cinematic": cinematic}
 
 
 async def mark_final_for_render(project_id: str, project_dir: Path, broadcaster=None) -> bool:

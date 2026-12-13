@@ -33,6 +33,7 @@ import { createReadRecorder } from './read-set.js'
 import { externalizeFilterGraph } from './filter-script.js'
 import { createBakeTally, addJob } from './bake-tally.js'
 import { scene3dHost, CinematicUnavailableError, reportCinematicFrame, segmentFilterOf } from './scene3d-host.js'
+import { keepingWrite } from './cinematic-stills.js'
 
 // A stream copy of chunks already on disk cannot stall for long, and spawnSync
 // cannot watch progress, so this is a generous wall clock (the callers are sync).
@@ -1466,7 +1467,8 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
       await host.captureChunk({
         page, job, cuts, log,
         frameTimes: (frame) => frameTimes(job, frame, cuts),
-        write: (png) => sinkFor(true).write(png),
+        // A test frame kept as a Cinematic still (render.js --keep-frames) is the host's PNG, kept before the encode.
+        write: keepingWrite(job, (png) => sinkFor(true).write(png)),
         onFrame: (info) => { reportCinematicFrame(job.id, info); onFrame?.() },
       })
       return guard

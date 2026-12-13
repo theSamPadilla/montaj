@@ -104,3 +104,71 @@ def test_a_test_past_its_time_is_killed(tmp_path, monkeypatch):
     out = _run(project_dir, {})
     assert out["cinematic"] is None and "longer than" in out["error"]
     assert proc.killed
+
+
+# PL92: the test's frames kept as Cinematic stills.
+STILLS = {
+    **CINEMATIC,
+    "stills": [
+        {"t": 0, "frame": 0, "shot": "overlay-0--s", "key": "k" * 32, "path": "/p/render/cinematic-stills/k/f00000.png", "ms": 19200},
+        {"t": 6, "frame": 180, "shot": "overlay-0--s", "key": "k" * 32, "path": "/p/render/cinematic-stills/k/f00180.png", "ms": 20000},
+    ],
+}
+
+
+def test_keep_asks_render_js_to_keep_the_frames_and_answers_the_stills(tmp_path, monkeypatch):
+    project_dir = _project(tmp_path, monkeypatch)
+    calls = _spawn(monkeypatch, _EstimateProc(stdout=json.dumps(STILLS).encode()))
+    out = _run(project_dir, {"keep": True})
+    assert out == STILLS
+    argv = calls[0]["argv"]
+    assert "--cinematic-test" in argv and "--keep-frames" in argv and "--at" not in argv
+
+
+def test_at_draws_those_seconds_one_flag_each(tmp_path, monkeypatch):
+    project_dir = _project(tmp_path, monkeypatch)
+    calls = _spawn(monkeypatch, _EstimateProc(stdout=json.dumps(STILLS).encode()))
+    _run(project_dir, {"keep": True, "at": [1.5, 4]})
+    argv = calls[0]["argv"]
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--at"] == ["1.5", "4.0"]
+    calls = _spawn(monkeypatch, _EstimateProc(stdout=json.dumps(STILLS).encode()))
+    _run(project_dir, {"keep": True, "at": 2})
+    assert [calls[0]["argv"][i + 1] for i, a in enumerate(calls[0]["argv"]) if a == "--at"] == ["2.0"]
+
+
+def test_without_keep_the_test_runs_and_answers_as_before(tmp_path, monkeypatch):
+    project_dir = _project(tmp_path, monkeypatch)
+    calls = _spawn(monkeypatch, _EstimateProc(stdout=json.dumps(STILLS).encode()))
+    for body in ({}, {"keep": False}):
+        assert _run(project_dir, body) == CINEMATIC
+    assert all("--keep-frames" not in c["argv"] and "--at" not in c["argv"] for c in calls)
+
+
+def test_bad_keep_or_at_is_422_before_anything_runs(tmp_path, monkeypatch):
+    project_dir = _project(tmp_path, monkeypatch)
+    calls = _spawn(monkeypatch, _EstimateProc(stdout=json.dumps(STILLS).encode()))
+    for body in (
+        {"keep": "yes"},
+        {"at": [1]},
+        {"keep": False, "at": [1]},
+        {"keep": True, "at": []},
+        {"keep": True, "at": [1] * 9},
+        {"keep": True, "at": [-1]},
+        {"keep": True, "at": ["1"]},
+        {"keep": True, "at": [True]},
+        {"keep": True, "at": [float("nan")]},
+    ):
+        with pytest.raises(HTTPException) as e:
+            _run(project_dir, body)
+        assert e.value.status_code == 422, body
+    assert calls == []
+
+
+def test_a_kept_run_with_no_stills_is_no_estimate_and_render_js_codes_pass_through(tmp_path, monkeypatch):
+    project_dir = _project(tmp_path, monkeypatch)
+    _spawn(monkeypatch, _EstimateProc(stdout=json.dumps(CINEMATIC).encode()))
+    assert _run(project_dir, {"keep": True}) == {"cinematic": None, "error": "render.js --cinematic-test printed no estimate"}
+    err = json.dumps({"error": "no_cinematic_at", "message": "No full-frame 3D at 9 s. The Cinematic look draws full-frame 3D shots only: 0-6 s."})
+    _spawn(monkeypatch, _EstimateProc(stderr=err.encode() + b"\n", returncode=1))
+    out = _run(project_dir, {"keep": True, "at": [9]})
+    assert out == {"cinematic": None, "error": "No full-frame 3D at 9 s. The Cinematic look draws full-frame 3D shots only: 0-6 s.", "code": "no_cinematic_at"}
