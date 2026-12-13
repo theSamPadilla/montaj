@@ -945,15 +945,15 @@ test('(q2) buildOverlayCacheKey: fontsBaseDir is part of the key, and unset is u
   // configuration. See buildOverlayCacheKey's doc comment in sample-frame.js.
   const componentPath = fileURLToPath(import.meta.url) // any real, stat-able path; content is irrelevant to the key
   const props = { foo: 'bar' }
-  const args = [componentPath, props, 0, 1080, 1920, ['Figtree:wght@700'], false, 30]
+  const args = [componentPath, props, 0, 1080, 1920, ['Figtree:wght@700'], false, 30, 30]
 
   // Reference re-implementation of the PRE-fontsBaseDir raw-string build, byte
   // for byte, so "unset adds nothing for the base" is checked against the actual
   // old algorithm rather than merely against buildOverlayCacheKey calling
   // itself twice. From SAMPLE_CACHE_VERSION 5 (PV50) the version is appended
   // always, so the reference appends it too; that part retires old entries on
-  // purpose (see (q2b)).
-  function oldStyleKey(componentPath, props, frame, width, height, googleFonts, measure, durationFrames) {
+  // purpose (see (q2b)). The rate is in it too, for the same reason (see (q2c)).
+  function oldStyleKey(componentPath, props, frame, width, height, googleFonts, measure, durationFrames, fps) {
     let mtime = '0'
     try { mtime = String(statSync(componentPath).mtimeMs) } catch {}
     const raw = [
@@ -965,6 +965,7 @@ test('(q2) buildOverlayCacheKey: fontsBaseDir is part of the key, and unset is u
       googleFonts.join(','),
       measure ? 'measure' : '',
       String(durationFrames),
+      `fps:${fps}`,
     ].join('|') + `|sample-v${SAMPLE_CACHE_VERSION}`
     return createHash('sha256').update(raw).digest('hex')
   }
@@ -989,7 +990,7 @@ test('(q2b) buildOverlayCacheKey: SAMPLE_CACHE_VERSION is part of the key', () =
   // PV50: a frame-key miss re-composites through the per-overlay cache, so a
   // bump that reached only buildFrameCacheKey re-served pre-fix overlay PNGs.
   const componentPath = fileURLToPath(import.meta.url)
-  const args = [componentPath, {}, 0, 1080, 1920, [], false, 30]
+  const args = [componentPath, {}, 0, 1080, 1920, [], false, 30, 30]
   // 12: a 3D canvas drawn for the sampled frame, or the sample fails; 13: a sampled frame draws
   // the captions (§59). A floor, not a pin: a revert fails here, a later bump does not.
   assert.ok(Number.isInteger(SAMPLE_CACHE_VERSION) && SAMPLE_CACHE_VERSION >= 13, `SAMPLE_CACHE_VERSION ${SAMPLE_CACHE_VERSION}`)
@@ -997,6 +998,20 @@ test('(q2b) buildOverlayCacheKey: SAMPLE_CACHE_VERSION is part of the key', () =
   assert.notEqual(buildOverlayCacheKey(...args, '', SAMPLE_CACHE_VERSION - 1), buildOverlayCacheKey(...args))
   assert.notEqual(buildOverlayCacheKey(...args, '/Users/x/fonts/a', SAMPLE_CACHE_VERSION - 1),
                   buildOverlayCacheKey(...args, '/Users/x/fonts/a'))
+})
+
+test('(q2c) buildOverlayCacheKey: the rate is part of the key', () => {
+  // The overlay draws (frame, fps): the same frame number and length at another rate is another picture, and a
+  // project whose fps changed re-composites through this key once its frame key misses.
+  const componentPath = fileURLToPath(import.meta.url)
+  const at = (fps) => buildOverlayCacheKey(componentPath, {}, 12, 1080, 1920, [], false, 60, fps)
+  assert.notEqual(at(24), at(30))
+  assert.notEqual(at(30), at(60))
+  assert.notEqual(at(29.97), at(30))
+  assert.equal(at(30), at(30))
+  assert.equal(at(30), at(30.0), 'a rate is its number')
+  const args = [componentPath, {}, 12, 1080, 1920, [], false, 60]
+  assert.equal(buildOverlayCacheKey(...args, 24), buildOverlayCacheKey(...args, 24, ''), 'the rate is never taken as the fonts base')
 })
 
 // ---------------------------------------------------------------------------

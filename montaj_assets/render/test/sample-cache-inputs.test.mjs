@@ -232,7 +232,7 @@ test('overlay: a cached PNG with no manifest is a miss', { timeout: 120_000 }, a
     const helper = join(dir, 'helper.js'), comp = join(dir, 'overlay.jsx')
     writeFileSync(helper, helperSrc('#00ff00')); writeFileSync(comp, overlaySrc)
     const opts = { componentPath: comp, ...base, durationFrames: 60 }
-    const key = buildOverlayCacheKey(comp, {}, 0, 200, 200, [], false, 60, process.env.MONTAJ_FONTS_DIR ?? '')
+    const key = buildOverlayCacheKey(comp, {}, 0, 200, 200, [], false, 60, base.fps, process.env.MONTAJ_FONTS_DIR ?? '')
     const cacheDir = join(tmpdir(), 'montaj-sample-cache')
     mkdirSync(cacheDir, { recursive: true })
     const bogus = Buffer.from('not a real png, a pre-PV49 entry')

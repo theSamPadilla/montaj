@@ -110,7 +110,7 @@ async function withStderr(fn) {
 // builds). By key, not by listing the folder: other test files sample into the
 // same cache while these run.
 const cachedPng = frame => join(tmpdir(), 'montaj-sample-cache',
-  `${buildOverlayCacheKey(overlay, { shot }, frame, SIZE, SIZE, [], false, 30)}.png`)
+  `${buildOverlayCacheKey(overlay, { shot }, frame, SIZE, SIZE, [], false, 30, 30)}.png`)
 
 // (a) the sample path (sampleOverlay, which sampleFrame samples each overlay through)
 test('sampleOverlay: a screenshot that mounts on the sampled frame and loads slowly is drawn, and cached', { timeout: 120_000 }, async () => {

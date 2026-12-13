@@ -1298,7 +1298,7 @@ export async function sampleOverlay({
   gcCache()
 
   // Build cache key
-  const cacheKey = buildOverlayCacheKey(componentPath, props, frame, width, height, googleFonts, measure, effectiveDuration, MONTAJ_FONTS_DIR)
+  const cacheKey = buildOverlayCacheKey(componentPath, props, frame, width, height, googleFonts, measure, effectiveDuration, fps, MONTAJ_FONTS_DIR)
   const cachePng = join(CACHE_DIR, `${cacheKey}.png`)
   const cacheJson = join(CACHE_DIR, `${cacheKey}.json`)
   const cacheInputs = join(CACHE_DIR, `${cacheKey}.inputs.json`)
@@ -2488,8 +2488,14 @@ function getTotalDurationSeconds(projectJson) {
  * that reached only `buildFrameCacheKey` would re-serve the old overlay pixels.
  * PV50 changed the render shim, not the user's component, so the component's
  * mtime did not move either. Only the version retires those entries.
+ *
+ * `fps` is in the key: the overlay draws frame `frame` at that rate, so the
+ * same frame number and length at another rate is another picture. A project
+ * whose fps changed misses its frame key (project.json's mtime moved) and
+ * re-composites through this one, which without the rate served the PNG drawn
+ * at the old one. Adding it rekeyed every entry, so it needed no version bump.
  */
-function buildOverlayCacheKey(componentPath, props, frame, width, height, googleFonts, measure, durationFrames, fontsBaseDir = '',
+function buildOverlayCacheKey(componentPath, props, frame, width, height, googleFonts, measure, durationFrames, fps, fontsBaseDir = '',
                               version = SAMPLE_CACHE_VERSION) {
   let mtime = '0'
   try { mtime = String(statSync(componentPath).mtimeMs) } catch {}
@@ -2502,6 +2508,7 @@ function buildOverlayCacheKey(componentPath, props, frame, width, height, google
     googleFonts.join(','),
     measure ? 'measure' : '',
     String(durationFrames),
+    `fps:${Number(fps)}`,
   ].join('|') + (fontsBaseDir ? `|fontsBaseDir:${fontsBaseDir}` : '') + `|sample-v${version}`
   return createHash('sha256').update(raw).digest('hex')
 }
