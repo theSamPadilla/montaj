@@ -1,8 +1,10 @@
 // Sub-frame motion blur: capture N evenly spaced sub-frames per output frame
 // and average them. settings.motionBlur absent, 0 or 1 = off: 0 reads as "no
 // blur" to anyone writing a project (some recipes said so, and saved projects
-// carry it), so it renders as 1 rather than failing the render.
+// carry it), so it renders as 1 rather than failing the render. true is "on":
+// MOTION_BLUR_ON sub-frames, the value the 3D guidance recommends; false is off.
 export const MOTION_BLUR_MAX = 8
+export const MOTION_BLUR_ON = 5
 
 // A 3D overlay under motion blur (settings.motionBlur above 1) takes at least
 // SUBFRAMES_3D sub-frames: at 5, a fast camera move showed stepped copies of
@@ -20,9 +22,10 @@ export function subframesOf(n, is3d) {
 }
 
 export function resolveMotionBlur(value) {
-  if (value === undefined || value === null || value === 0) return 1
+  if (value === undefined || value === null || value === 0 || value === false) return 1
+  if (value === true) return MOTION_BLUR_ON
   if (!Number.isInteger(value) || value < 1 || value > MOTION_BLUR_MAX) {
-    throw new Error(`settings.motionBlur must be an integer from 0 to ${MOTION_BLUR_MAX} (0 or 1 is off), got ${JSON.stringify(value)}`)
+    throw new Error(`settings.motionBlur must be an integer from 0 to ${MOTION_BLUR_MAX} (0 or 1 is off), or true (${MOTION_BLUR_ON}), got ${JSON.stringify(value)}`)
   }
   return value
 }

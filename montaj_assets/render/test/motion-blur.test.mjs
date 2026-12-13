@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveMotionBlur, subframeTimes, motionBlurFilter, shutterTimes, cameraCutFrames, shutterOf, frameTimes, subframesOf, SUBFRAMES_3D, MOTION_BLUR_MAX } from '../motion-blur.js'
+import { resolveMotionBlur, subframeTimes, motionBlurFilter, shutterTimes, cameraCutFrames, shutterOf, frameTimes, subframesOf, SUBFRAMES_3D, MOTION_BLUR_MAX, MOTION_BLUR_ON } from '../motion-blur.js'
 
 test('absent, 0 or 1 means off (a project saved with 0 renders, unblurred)', () => {
   assert.equal(resolveMotionBlur(undefined), 1)
@@ -13,7 +13,11 @@ test('accepts integers 2..8', () => {
   assert.equal(resolveMotionBlur(8), 8)
 })
 test('rejects out-of-range or non-integer values', () => {
-  for (const bad of [9, 2.5, '3', -1, '0', NaN]) assert.throws(() => resolveMotionBlur(bad), /motionBlur must be an integer from 0 to 8 \(0 or 1 is off\)/)
+  for (const bad of [9, 2.5, '3', -1, '0', NaN, 'true']) assert.throws(() => resolveMotionBlur(bad), /motionBlur must be an integer from 0 to 8 \(0 or 1 is off\), or true \(5\)/)
+  // true is on at MOTION_BLUR_ON (the 3D guidance's value), false is off
+  assert.equal(MOTION_BLUR_ON, 5)
+  assert.equal(resolveMotionBlur(true), 5)
+  assert.equal(resolveMotionBlur(false), 1)
 })
 test('sub-frame times split one frame evenly, starting on the frame', () => {
   assert.deepEqual(subframeTimes(10, 1), [10])
