@@ -8,7 +8,7 @@ them at project resolution, and writes a PNG.
 With --scene, it renders one 3D alone instead, over the project's whole frame,
 --at seconds into that 3D: a 3D no timeline item shows can be checked too.
 """
-import os, re, sys, argparse, subprocess, json, tempfile, math
+import os, re, sys, argparse, subprocess, json, tempfile, math, shutil
 
 MONTAJ_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, MONTAJ_ROOT)
@@ -36,8 +36,14 @@ MAX_SHEET_TIMES = SHEET_TIMES   # kept for callers that read it
 SHEET_COLS = 4
 SHEET_TILE_WIDTH = 360
 
-# An interval preview (--to): at most this many seconds, its frames at this short edge.
-PREVIEW_MAX_SECONDS = 4.0
+# An interval preview (--to): at most this many seconds and frames, its frames at this short edge. serve ends a step
+# at 900 s, so node is stopped at PREVIEW_NODE_CAP_S and ffmpeg at PREVIEW_FFMPEG_S: both end first, and Python
+# (run_stopping stops node's whole process group) answers a JSON error, never serve's 504.
+PREVIEW_MAX_SECONDS = 4
+PREVIEW_MAX_FRAMES = 120
+PREVIEW_NODE_CAP_S = 780
+PREVIEW_NODE_PER_FRAME_S = 120
+PREVIEW_FFMPEG_S = 60
 PREVIEW_SHORT_EDGE = 360
 # A frame is dark when at least this share of its pixels have max(R, G, B) at or under DARK_CODE (F4).
 DARK_SHARE = 0.995
@@ -108,39 +114,63 @@ def project_fps(project_path):
 
 
 def preview_frames(at, to, fps):
-    """(n0, n1): the frame numbers an interval preview draws, n0 up to n1 exclusive, at the project's rate."""
+    """(n0, n1): the frame numbers an interval preview draws, n0 up to n1 exclusive, at the project's rate. The
+    limits are counted in frames, never in float seconds."""
     if not (math.isfinite(at) and math.isfinite(to)):
         fail("invalid_args", "--at and --to are numbers of seconds.")
-    if to - at > PREVIEW_MAX_SECONDS:
-        fail("invalid_args", f"A preview is at most {PREVIEW_MAX_SECONDS:g} s: --to is {to - at:g} s after --at.")
+    if at < 0:
+        fail("invalid_at", f"--at must be 0 or more seconds (got {at:g}).")
     n0, n1 = js_round(at * fps), js_round(to * fps)
     if n1 <= n0:
         fail("invalid_args", f"--to {to:g} s holds no frame after --at {at:g} s at {fps:g} fps.")
+    if n1 - n0 > js_round(PREVIEW_MAX_SECONDS * fps):
+        fail("invalid_args", f"A preview is at most {PREVIEW_MAX_SECONDS} s: {n1 - n0} frames at {fps:g} fps "
+                             f"is over {js_round(PREVIEW_MAX_SECONDS * fps)}.")
+    if n1 - n0 > PREVIEW_MAX_FRAMES:
+        fail("invalid_args", f"A preview is at most {PREVIEW_MAX_FRAMES} frames: --at to --to is {n1 - n0} at {fps:g} fps.")
     return n0, n1
 
 
 def next_preview_dir(samples_dir, label, at, to):
-    """A new <samples>/preview-<label>-<at>-<to>s-<k>/, k the first free number from 1: earlier previews are kept."""
+    """Claim a new <samples>/preview-<label>-<at>-<to>s-<k>/, k the first free number from 1: earlier previews are
+    kept. os.mkdir is the claim, so two previews never share a folder."""
     prefix = f"preview-{label}-{at}-{to}s-"
     k = 1
     while True:
         d = os.path.join(samples_dir, f"{prefix}{k}")
         try:
-            os.makedirs(d)
+            os.mkdir(d)
             return d
         except FileExistsError:
             k += 1
 
 
+# The tags the export gives its SDR movies (nle/graphics.js BT709_PARAMS): Rec.709 primaries, transfer and matrix,
+# limited range. The PNGs are sRGB-range SDR frames (an HDR project's are tonemapped), so the clip is converted with the
+# 709 matrix to limited range and tagged so.
+CLIP_SETPARAMS = "setparams=colorspace=bt709:color_trc=bt709:color_primaries=bt709:range=tv"
+CLIP_COLOR_TAGS = ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
+
+
 def encode_clip(frames_dir, fps, clip):
-    """frames_dir/f_%04d.png to an H.264 yuv420p CRF 18 clip at fps, through montaj's own ffmpeg."""
-    run([ffmpeg_bin(), "-y", "-v", "error", "-framerate", f"{fps:g}", "-i", os.path.join(frames_dir, "f_%04d.png"),
-         "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
-         "-threads", "2", "-movflags", "+faststart", "-an", clip], timeout=600)
+    """frames_dir/f_%04d.png to an H.264 yuv420p CRF 18 clip at exactly fps (full precision, so 30000/1001 stays
+    itself), through montaj's own ffmpeg. Any failure or overrun is a sample_failed step error."""
+    cmd = [ffmpeg_bin(), "-y", "-v", "error", "-framerate", repr(fps), "-i", os.path.join(frames_dir, "f_%04d.png"),
+           "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv," + CLIP_SETPARAMS,
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", *CLIP_COLOR_TAGS,
+           "-threads", "2", "-movflags", "+faststart", "-an", clip]
+    try:
+        r = run(cmd, timeout=PREVIEW_FFMPEG_S, check=False)
+    except subprocess.TimeoutExpired:
+        fail("sample_failed", f"preview clip encode exceeded {PREVIEW_FFMPEG_S}s")
+    except OSError as e:
+        fail("sample_failed", f"preview clip encode could not start: {e}")
+    if r.returncode != 0:
+        fail("sample_failed", f"preview clip encode failed: {(r.stderr or '').strip()[-300:]}")
 
 
 def sample_frames(project, times, frames_dir, raw=False, scene=None, sdr_curve=None, prefer_proxy=False,
-                  no_captions=False, timeout=None, errors=None, look=(), max_short_edge=None):
+                  no_captions=False, timeout=None, errors=None, look=(), max_short_edge=None, fail_fast=False):
     """Render every time in ONE node process into frames_dir (f_0000.png...); return the paths in order. Several times
     (a sheet) composite at SHEET_SHORT_EDGE; one time keeps the project's size. The process gets `timeout` seconds,
     else 120 a time.
@@ -164,6 +194,8 @@ def sample_frames(project, times, frames_dir, raw=False, scene=None, sdr_curve=N
     if sdr_curve is not None:
         cmd += ["--sdr-curve", sdr_curve]
     cmd += list(look)
+    if fail_fast:
+        cmd += ["--fail-fast"]
     if max_short_edge is not None:
         cmd += ["--max-short-edge", str(max_short_edge)]
     elif len(times) > 1 and not raw:
@@ -192,10 +224,10 @@ def sample_frames(project, times, frames_dir, raw=False, scene=None, sdr_curve=N
         except (ValueError, AttributeError):
             reason = line
         reason = re.sub(r"^at [^ ]+s: ", "", reason)
-        if code == "shader_compile":
-            # No silent stills: a shader that does not compile fails the call, in no sheet and no clip.
-            fail("shader_compile", reason)
         if errors is None:
+            # A one-time sample or a preview: no silent stills, a shader that does not compile fails the call.
+            if code == "shader_compile":
+                fail("shader_compile", reason)
             fail("sample_failed", f"sample_frame failed at {times[i]}s: {reason}")
         errors.append({"at": times[i], "error": reason})
         paths[i] = None
@@ -207,7 +239,7 @@ def sample_frames(project, times, frames_dir, raw=False, scene=None, sdr_curve=N
 
 def preview(args, at, sdr_forward):
     """--to: every frame from `at` up to `args.to`, drawn at exactly n/fps in one node process, to a new
-    preview folder with clip.mp4 and record.json; one stdout JSON line."""
+    preview folder with clip.mp4 and record.json; one stdout JSON line. A folder that fails to complete is removed."""
     fps = project_fps(args.project)
     n0, n1 = preview_frames(at, args.to, fps)
     times = [n / fps for n in range(n0, n1)]
@@ -215,24 +247,27 @@ def preview(args, at, sdr_forward):
     samples_dir = os.path.join(os.path.dirname(os.path.abspath(args.project)), "render", "samples")
     os.makedirs(samples_dir, exist_ok=True)
     folder = next_preview_dir(samples_dir, label, at, args.to)
-    errors = []
-    paths = sample_frames(args.project, times, folder, scene=args.scene, sdr_curve=sdr_forward,
-                          prefer_proxy=args.prefer_proxy, no_captions=args.no_captions, errors=errors,
-                          max_short_edge=PREVIEW_SHORT_EDGE)
-    if errors:
-        # No grey tiles in a clip: a frame that fails fails the preview, naming its time.
-        fail("sample_failed", f"preview frame at {errors[0]['at']}s failed: {errors[0]['error']}")
-    from PIL import Image
-    with Image.open(paths[0]) as im:
-        size = list(im.size)
-    dark = dark_times(paths, times)
-    clip = os.path.join(folder, "clip.mp4")
-    encode_clip(folder, fps, clip)
-    record = os.path.join(folder, "record.json")
-    with open(record, "w") as f:
-        json.dump({"fps": fps, "size": size, "from": n0 / fps, "to": n1 / fps,
-                   "frames": [{"frame": n, "t": t, "png": os.path.abspath(p)}
-                              for n, t, p in zip(range(n0, n1), times, paths)]}, f, indent=2)
+    try:
+        # errors=None: the first frame that fails fails the preview, naming its time (no grey tile in a clip), and
+        # node stops drawing at it (--fail-fast).
+        paths = sample_frames(args.project, times, folder, scene=args.scene, sdr_curve=sdr_forward,
+                              prefer_proxy=args.prefer_proxy, no_captions=args.no_captions,
+                              timeout=min(PREVIEW_NODE_PER_FRAME_S * len(times), PREVIEW_NODE_CAP_S),
+                              max_short_edge=PREVIEW_SHORT_EDGE, fail_fast=True)
+        from PIL import Image
+        with Image.open(paths[0]) as im:
+            size = list(im.size)
+        dark = dark_times(paths, times)
+        clip = os.path.join(folder, "clip.mp4")
+        encode_clip(folder, fps, clip)
+        record = os.path.join(folder, "record.json")
+        with open(record, "w") as f:
+            json.dump({"fps": fps, "size": size, "from": n0 / fps, "to": n1 / fps,
+                       "frames": [{"frame": n, "t": t, "png": os.path.abspath(p)}
+                                  for n, t, p in zip(range(n0, n1), times, paths)]}, f, indent=2)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
     res = {"path": os.path.abspath(clip), "type": "video", "record": os.path.abspath(record), "fps": fps,
            "frames": n1 - n0, "from": n0 / fps, "to": n1 / fps, "size": size}
     if dark:

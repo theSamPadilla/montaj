@@ -409,6 +409,7 @@ if (isMain) {
   let rawArg        = false
   let clampToEndArg = false
   let maxShortEdgeArg = null
+  let failFastArg = false
   let sceneArg      = null
   let lookAtArg     = null
   let distanceArg   = null
@@ -443,6 +444,7 @@ if (isMain) {
     if (a === '--clamp-to-end') { clampToEndArg = true; continue }
     if (a === '--prefer-proxy') { preferProxyArg = true; continue }
     if (a === '--max-short-edge') { maxShortEdgeArg = Number(argv[++i]); continue }
+    if (a === '--fail-fast')    { failFastArg = true; continue }
     if (a === '--no-captions')  { noCaptionsArg  = true; continue }
     if (a === '--raw')          { rawArg = true; continue }
     if (a === '--scene')        { sceneArg      = argv[++i] ?? null; if (sceneArg === null) fail('missing_argument', '--scene needs a 3D id, or \'\' for the project\'s own'); continue }
@@ -494,6 +496,7 @@ if (isMain) {
         process.stdout.write(result.pngPath + '\n')
       }
     }).catch(err => {
+      classifyOverlayError(err)
       if (err.sampleError) {
         process.stderr.write(JSON.stringify({ error: err.sampleError, message: err.message }) + '\n')
       } else {
@@ -540,7 +543,7 @@ if (isMain) {
         const outPaths = atArgs.map((_, k) => join(dir, `f_${String(k).padStart(4, '0')}.png`))
         const got = sceneArg !== null
           ? await sampleScenes({ projectJson: resolve(projectArg), scene: sceneArg, times: atArgs, outPaths, sdrCurve: sdrCurveArg, lookAt, maxShortEdge: maxShortEdgeArg })
-          : await sampleInSessions({ count: atArgs.length, label: (k) => atArgs[k], lanes: sheetLanes(atArgs.length, projectHas3d(resolve(projectArg))), keepGoing: true, sampleWith: (k, session) => sampleAt(atArgs[k], outPaths[k], session) })
+          : await sampleInSessions({ count: atArgs.length, label: (k) => atArgs[k], lanes: sheetLanes(atArgs.length, projectHas3d(resolve(projectArg))), keepGoing: !failFastArg, sampleWith: (k, session) => sampleAt(atArgs[k], outPaths[k], session) })
         const failed = got.filter((r) => r.error)
         if (failed.length === got.length) throw failed[0].error
         return {
@@ -758,6 +761,13 @@ export function shaderCompileMessage(err) {
   return (cut < 0 ? rest : rest.slice(0, cut)).trim()
 }
 
+/** An overlay-mode failure that holds a scene shader compile failure is shader_compile, its message alone (§879). */
+export function classifyOverlayError(err) {
+  const msg = shaderCompileMessage(err)
+  if (msg) { err.sampleError = 'shader_compile'; err.message = msg }
+  return err
+}
+
 /** What a failed frame says: a shader compile failure's own message first and alone, else the error's message. */
 export function frameErrorMessage(err) {
   return shaderCompileMessage(err) ?? err?.message
@@ -792,6 +802,8 @@ export async function sampleInSessions({ count, sampleWith, order = [...Array(co
   const runs = Array.from({ length: n }, (_, i) => order.slice(i * size, (i + 1) * size)).filter((r) => r.length)
   if (runs.length > 1) log(`sampling ${order.length} frames in ${runs.length} lanes`)
   // PL89f: every lane settles (and closes its session) before a failure propagates, so none is left open.
+  // Without keepGoing the first failure stops every lane from drawing another frame.
+  let halted = false
   const settled = await Promise.allSettled(runs.map((run) => sampleLane(run)))
   const failed = settled.find((r) => r.status === 'rejected')
   if (failed) throw failed.reason
@@ -801,6 +813,7 @@ export async function sampleInSessions({ count, sampleWith, order = [...Array(co
     let session = newSession()
     try {
       for (const k of run) {
+        if (halted) break
         let timer
         const inSession = Promise.resolve().then(() => sampleWith(k, session))
         inSession.catch(() => {}) // past the timeout its failure is no one's
@@ -809,6 +822,13 @@ export async function sampleInSessions({ count, sampleWith, order = [...Array(co
           out[k] = await Promise.race([inSession, slow])
           continue
         } catch (err) {
+          if (shaderCompileMessage(err)) {
+            // A scene shader that does not compile fails the same way alone: no second browser for it.
+            err.message = `at ${label(k)}s: ${err.message}`
+            if (!keepGoing) { halted = true; throw err }
+            out[k] = { error: err }
+            continue
+          }
           log(`frame at ${label(k)}s in the shared session: ${err.message}; sampling it alone`)
           await session.abort()
           session = newSession()
@@ -819,7 +839,7 @@ export async function sampleInSessions({ count, sampleWith, order = [...Array(co
           out[k] = await sampleWith(k, null)
         } catch (err) {
           err.message = `at ${label(k)}s: ${err.message}`
-          if (!keepGoing) throw err
+          if (!keepGoing) { halted = true; throw err }
           out[k] = { error: err }
         }
       }
@@ -917,7 +937,7 @@ async function openOverlayPage({ componentPath, props, fps, effectiveDuration, w
 /**
  * PL89: one frame of an open overlay page (openOverlayPage) to `outPath`: { measurements, degraded, warnings }.
  */
-async function captureOverlay({ page, guard, pageErrors, fontFailures, stageWarnings = new Set(), componentPath, frame, measure, width, height, outPath }) {
+export async function captureOverlay({ page, guard, pageErrors, fontFailures, stageWarnings = new Set(), componentPath, frame, measure, width, height, outPath }) {
   let measurements = undefined
   // A sample the page guard blocked anything in is not cached: what it shows
   // may depend on things outside the cache key (the workspace, the network).
@@ -1372,6 +1392,7 @@ export async function sampleOverlay({
     if (!err.sampleError && err.message) {
       err.sampleError = isThreeFrameBlank(err) ? 'three_frame_blank' : 'overlay_eval_failed'
     }
+    classifyOverlayError(err)
     throw err
   }
   const { measurements, degraded, warnings } = shot
@@ -1457,6 +1478,7 @@ export async function sampleOverlayStrip({ componentPath, props = {}, times, fps
           inputs = got.ctx.recordedInputs
         } catch (err) {
           if (!err.sampleError && err.message) err.sampleError = isThreeFrameBlank(err) ? 'three_frame_blank' : 'overlay_eval_failed'
+          classifyOverlayError(err)
           throw err
         }
         pngs.push(outPath)

@@ -6,6 +6,7 @@ layout, record, clip and stdout JSON are real, and the node process is not. The 
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -93,12 +94,43 @@ def test_to_needs_exactly_one_at(fake, tmp_path, at):
     assert proc.returncode != 0 and _err(proc)["error"] == "invalid_args"
 
 
-@pytest.mark.parametrize("at,to", [("1", "1"), ("1", "0.5"), ("1", "1.01"), ("0", "4.5")])
+@pytest.mark.parametrize("at,to", [("1", "1"), ("1", "0.5"), ("1", "1.01"), ("0", "4.5"), ("0", "4.04")])
 def test_to_refuses_no_frames_and_over_four_seconds(fake, tmp_path, at, to):
     env, log = fake
     proc = _run(env, _project(tmp_path), "--at", at, "--to", to)
     assert proc.returncode != 0 and _err(proc)["error"] == "invalid_args"
     assert not log.exists()
+
+
+def test_to_refuses_over_120_frames_even_within_four_seconds_and_says_which_limit(fake, tmp_path):
+    env, log = fake
+    pj24 = tmp_path / "p24" / "project.json"
+    pj24.parent.mkdir()
+    pj24.write_text(json.dumps({"settings": {"fps": 24, "resolution": [1920, 1080]}}))
+    pj60 = tmp_path / "p60" / "project.json"
+    pj60.parent.mkdir()
+    pj60.write_text(json.dumps({"settings": {"fps": 60, "resolution": [1920, 1080]}}))
+    proc = _run(env, pj60, "--at", "0", "--to", "3")      # 180 frames, 3 s
+    err = _err(proc)
+    assert proc.returncode != 0 and err["error"] == "invalid_args" and "120 frames" in err["message"]
+    proc = _run(env, pj24, "--at", "0", "--to", "4.2")   # 101 frames at 24 fps: over round(4 * 24) = 96
+    assert "at most 4 s" in _err(proc)["message"]
+    assert not log.exists()
+
+
+def test_to_refuses_a_negative_at_on_the_timeline_too(fake, tmp_path):
+    env, log = fake
+    proc = _run(env, _project(tmp_path), "--at", "-1", "--to", "0")
+    assert proc.returncode != 0 and _err(proc)["error"] == "invalid_at"
+    assert not log.exists()
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_exactly_four_seconds_at_a_two_decimal_start_is_allowed(fake, tmp_path):
+    # 8.05 + 4 s: the float difference is 4.000000000000001, but the frames are 120 = round(4 * 30)
+    env, _ = fake
+    res = json.loads(_run(env, _project(tmp_path), "--at", "8.05", "--to", "12.05").stdout)
+    assert res["frames"] == 120
 
 
 # -- the preview ---------------------------------------------------------------
@@ -129,10 +161,11 @@ def test_preview_grid_layout_record_stdout_and_clip(fake, tmp_path):
     # the clip: H.264, yuv420p, the project's rate, one frame a PNG
     from lib.common import ffprobe_bin
     out = subprocess.run([ffprobe_bin(), "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
-                          "stream=codec_name,pix_fmt,r_frame_rate,nb_read_frames,width,height", "-of", "json",
+                          "stream=codec_name,pix_fmt,r_frame_rate,nb_read_frames,width,height,color_space,color_transfer,color_primaries,color_range", "-of", "json",
                           res["path"]], capture_output=True, text=True).stdout
     st = json.loads(out)["streams"][0]
     assert (st["codec_name"], st["pix_fmt"], st["r_frame_rate"], st["nb_read_frames"]) == ("h264", "yuv420p", "24/1", "6")
+    assert (st["color_space"], st["color_transfer"], st["color_primaries"], st["color_range"]) == ("bt709", "bt709", "bt709", "tv")
     assert (st["width"], st["height"]) == (640, 360)
 
 
@@ -174,7 +207,34 @@ def test_a_failed_frame_fails_the_preview_naming_its_time(fake, tmp_path):
     proc = _run(env, pj, "--at", "0", "--to", "0.2", FAKE_NODE_FAIL_AT=3 / 30)
     err = _err(proc)
     assert proc.returncode != 0 and err["error"] == "sample_failed" and str(3 / 30) in err["message"]
-    assert not list((pj.parent / "render" / "samples").rglob("clip.mp4"))
+    assert not list((pj.parent / "render" / "samples").glob("preview-*"))   # no partial folder
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_a_failed_encode_is_a_json_sample_failed_and_leaves_no_folder(fake, tmp_path):
+    env, _ = fake
+    pj = _project(tmp_path)
+    bad = tmp_path / "badbin"
+    bad.mkdir()
+    ff = bad / "ffmpeg"
+    ff.write_text("#!/bin/sh\necho nope >&2\nexit 1\n")
+    ff.chmod(0o755)
+    proc = _run({**env, "MONTAJ_FFMPEG": str(ff)}, pj, "--at", "0", "--to", "0.1")
+    assert proc.returncode != 0 and _err(proc)["error"] == "sample_failed" and "Traceback" not in proc.stderr
+    assert not list((pj.parent / "render" / "samples").glob("preview-*"))
+
+
+def test_the_preview_node_timeout_stays_under_serves_900_s(fake, tmp_path):
+    from steps.render import sample_frame as sf
+    assert sf.PREVIEW_NODE_CAP_S + 10 + sf.PREVIEW_FFMPEG_S < 900
+
+
+def test_the_preview_asks_node_to_stop_at_the_first_failed_frame(fake, tmp_path):
+    env, log = fake
+    pj = _project(tmp_path)
+    _run(env, pj, "--at", "0", "--to", "0.2", FAKE_NODE_FAIL_AT=3 / 30)
+    argv = json.loads(log.read_text().splitlines()[0])
+    assert "--fail-fast" in argv
 
 
 # -- dark frames ---------------------------------------------------------------
@@ -233,13 +293,74 @@ def test_shader_compile_fails_a_still_and_writes_no_png(fake, tmp_path):
     assert not out.exists()
 
 
-def test_shader_compile_fails_a_sheet_and_a_preview_with_no_png_or_clip(fake, tmp_path):
+def test_shader_compile_in_a_timeline_sheet_is_a_grey_tile_naming_the_shader(fake, tmp_path):
     env, _ = fake
     pj = _project(tmp_path)
     sheet = tmp_path / "sheet.png"
     proc = _run(env, pj, "--at", "1", "--at", "2", "--out", str(sheet), FAKE_NODE_FAIL_AT=2, FAKE_NODE_SHADER=1)
-    assert _err(proc)["error"] == "shader_compile" and not sheet.exists()
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    assert sheet.exists() and res["path"] == str(sheet)
+    assert res["errors"][0]["at"] == 2.0 and res["errors"][0]["error"].startswith("Montaj scene shader pass 2 compile failed")
+
+
+def test_shader_compile_fails_a_preview_with_no_folder(fake, tmp_path):
+    env, _ = fake
+    pj = _project(tmp_path)
     proc = _run(env, pj, "--at", "0", "--to", "0.2", FAKE_NODE_FAIL_AT=2 / 30, FAKE_NODE_SHADER=1)
     assert _err(proc)["error"] == "shader_compile"
-    assert not list((pj.parent / "render" / "samples").rglob("clip.mp4"))
-    assert not (tmp_path / "sheet-2.png").exists()
+    assert not list((pj.parent / "render" / "samples").glob("preview-*"))
+
+
+def test_a_one_time_sample_uses_out_and_a_shader_failure_writes_no_png(fake, tmp_path):
+    env, log = fake
+    pj = _project(tmp_path)
+    out = tmp_path / "one.png"
+    _run(env, pj, "--at", "1", "--out", str(out), FAKE_NODE_FAIL_AT=1, FAKE_NODE_SHADER=1)
+    argv = json.loads(log.read_text().splitlines()[0])
+    assert argv[argv.index("--out") + 1] == str(out) and "--frames-dir" not in argv
+    assert not out.exists()
+
+
+# -- a real end-to-end preview (real node, real ffmpeg; a still image project, no browser) ----------------------------
+
+@pytest.mark.skipif(not HAS_FFMPEG or shutil.which("node") is None, reason="node and ffmpeg")
+def test_real_three_frame_preview_of_a_tiny_project(tmp_path):
+    from PIL import Image
+    img = tmp_path / "bg.png"
+    Image.new("RGB", (1280, 720), (90, 140, 200)).save(img)
+    pj = tmp_path / "project.json"
+    pj.write_text(json.dumps({
+        "version": "0.2", "id": "e2e", "status": "draft", "projectType": "editing",
+        "settings": {"fps": 10, "resolution": [1280, 720], "colorSpace": "sdr_bt709"},
+        "tracks": [[{"id": "i0", "type": "image", "src": str(img), "start": 0, "end": 2}]],
+        "audio": {"tracks": []},
+    }))
+    proc = run_step_env(STEP, {}, "--project", str(pj), "--at", "0.5", "--to", "0.8")
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    folder = tmp_path / "render" / "samples" / "preview-timeline-0.5-0.8s-1"
+    assert res == {"path": str(folder / "clip.mp4"), "type": "video", "record": str(folder / "record.json"),
+                   "fps": 10, "frames": 3, "from": 0.5, "to": 0.8, "size": [640, 360]}
+    rec = json.loads((folder / "record.json").read_text())
+    assert rec["size"] == [640, 360] and [f["frame"] for f in rec["frames"]] == [5, 6, 7]
+    assert [f["t"] for f in rec["frames"]] == [n / 10 for n in (5, 6, 7)]
+    for f in rec["frames"]:
+        with Image.open(f["png"]) as im:
+            assert im.size == (640, 360)
+    from lib.common import ffprobe_bin
+    st = json.loads(subprocess.run([ffprobe_bin(), "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
+                                    "stream=codec_name,nb_read_frames,width,height,color_space", "-of", "json", res["path"]],
+                                   capture_output=True, text=True).stdout)["streams"][0]
+    assert (st["codec_name"], st["nb_read_frames"], st["width"], st["height"], st["color_space"]) == ("h264", "3", 640, 360, "bt709")
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_the_clip_keeps_a_fractional_fps_exactly(fake, tmp_path):
+    env, _ = fake
+    pj = _project(tmp_path, fps=30000 / 1001)
+    res = json.loads(_run(env, pj, "--at", "0", "--to", "0.2").stdout)
+    from lib.common import ffprobe_bin
+    r = subprocess.run([ffprobe_bin(), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
+                        "-of", "default=nw=1:nk=1", res["path"]], capture_output=True, text=True).stdout.strip()
+    assert r == "30000/1001"

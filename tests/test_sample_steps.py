@@ -113,13 +113,13 @@ def fixture_project(tmp_path):
         return str(FIXTURE_PROJECT)
 
     # Minimal fallback: single image item on a static track.
-    # We use ffmpeg to create a 1x1 PNG as the image source so there's no
+    # Grey, not black: a black frame is flagged dark and the step then prints JSON. We use ffmpeg to create a PNG as the image source so there's no
     # dependency on files outside the test run.
     img_path = tmp_path / "bg.png"
     subprocess.run(
         [
             "ffmpeg", "-y",
-            "-f", "lavfi", "-i", "color=c=black:size=1080x1920:rate=1:duration=1",
+            "-f", "lavfi", "-i", "color=c=gray:size=1080x1920:rate=1:duration=1",
             "-frames:v", "1", "-update", "1", str(img_path),
         ],
         check=True, capture_output=True, timeout=30,
