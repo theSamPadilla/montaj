@@ -1,0 +1,245 @@
+"""§879: sample_frame's interval preview (--to), dark-frame flags (F4) and the shader_compile failure.
+
+`node` is shadowed on PATH by a fake that writes real PNGs (one per --at, 640x360, a colour set by FAKE_NODE_COLORS,
+a comma list per frame number, or FAKE_NODE_COLOR for all) and logs its argv, so the step's own frame grid, folder
+layout, record, clip and stdout JSON are real, and the node process is not. The clip goes through montaj's ffmpeg.
+"""
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from tests.conftest import HAS_FFMPEG, run_step_env
+
+STEP = "sample_frame.py"
+
+FAKE_NODE = textwrap.dedent('''\
+    import json, os, sys
+    from PIL import Image
+    a = sys.argv[1:]
+    def vals(flag): return [a[i + 1] for i, x in enumerate(a) if x == flag]
+    with open(os.environ["FAKE_NODE_LOG"], "a") as f:
+        f.write(json.dumps(a) + "\\n")
+    ats = [float(v) for v in vals("--at")]
+    fail_at = os.environ.get("FAKE_NODE_FAIL_AT")
+    out = vals("--out")
+    d = vals("--frames-dir")
+    paths = [out[0]] if out else [os.path.join(d[0], "f_%04d.png" % k) for k in range(len(ats))]
+    os.makedirs(os.path.dirname(paths[0]), exist_ok=True)
+    colors = os.environ.get("FAKE_NODE_COLORS", "").split(",") if os.environ.get("FAKE_NODE_COLORS") else None
+    lines = []
+    for k, (t, p) in enumerate(zip(ats, paths)):
+        if fail_at is not None and abs(t - float(fail_at)) < 1e-9:
+            if os.environ.get("FAKE_NODE_SHADER"):
+                msg = "Montaj scene shader pass 2 compile failed: ERROR: 0:5: 'x' : undeclared identifier"
+                if out:
+                    sys.stderr.write(json.dumps({"error": "shader_compile", "message": msg}) + "\\n"); sys.exit(1)
+                lines.append(json.dumps({"at": t, "error": "shader_compile", "message": msg}))
+            else:
+                lines.append(json.dumps({"at": t, "error": "sample_failed", "message": "boom"}))
+            continue
+        c = int(colors[k]) if colors else int(os.environ.get("FAKE_NODE_COLOR", "120"))
+        Image.new("RGB", (640, 360), (c, c, c)).save(p)
+        lines.append(p)
+    print("\\n".join(lines))
+''')
+
+
+@pytest.fixture
+def fake(tmp_path):
+    d = tmp_path / "fakenode"
+    d.mkdir()
+    node = d / "node"
+    node.write_text(f"#!{sys.executable}\n" + FAKE_NODE)
+    node.chmod(0o755)
+    log = tmp_path / "node.log"
+    return {"PATH": f"{d}:{os.environ.get('PATH', '')}", "FAKE_NODE_LOG": str(log)}, log
+
+
+def _project(tmp_path, fps=30):
+    pj = tmp_path / "proj" / "project.json"
+    pj.parent.mkdir()
+    pj.write_text(json.dumps({"settings": {"fps": fps, "resolution": [1920, 1080]}}))
+    return pj
+
+
+def _run(env, pj, *args, **extra):
+    return run_step_env(STEP, {**env, **{k: str(v) for k, v in extra.items()}}, "--project", str(pj), *args)
+
+
+def _err(proc):
+    return json.loads(proc.stderr.strip().splitlines()[-1])
+
+
+# -- args --------------------------------------------------------------------
+
+@pytest.mark.parametrize("extra", [["--every", "1"], ["--raw"], ["--look-at", '{"cast":0,"bone":"hand_r"}']])
+def test_to_refuses_every_raw_look_at(fake, tmp_path, extra):
+    env, log = fake
+    pj = _project(tmp_path)
+    proc = _run(env, pj, "--at", "1", "--to", "1.5", *extra)
+    assert proc.returncode != 0 and _err(proc)["error"] == "invalid_args"
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("at", [[], ["--at", "1", "--at", "2"]])
+def test_to_needs_exactly_one_at(fake, tmp_path, at):
+    env, _ = fake
+    proc = _run(env, _project(tmp_path), *at, "--to", "2")
+    assert proc.returncode != 0 and _err(proc)["error"] == "invalid_args"
+
+
+@pytest.mark.parametrize("at,to", [("1", "1"), ("1", "0.5"), ("1", "1.01"), ("0", "4.5")])
+def test_to_refuses_no_frames_and_over_four_seconds(fake, tmp_path, at, to):
+    env, log = fake
+    proc = _run(env, _project(tmp_path), "--at", at, "--to", to)
+    assert proc.returncode != 0 and _err(proc)["error"] == "invalid_args"
+    assert not log.exists()
+
+
+# -- the preview ---------------------------------------------------------------
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_preview_grid_layout_record_stdout_and_clip(fake, tmp_path):
+    env, log = fake
+    pj = _project(tmp_path, fps=24)
+    proc = _run(env, pj, "--at", "1.0", "--to", "1.25")
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    folder = pj.parent / "render" / "samples" / "preview-timeline-1.0-1.25s-1"
+    assert res["path"] == str(folder / "clip.mp4") and res["type"] == "video"
+    assert res["record"] == str(folder / "record.json")
+    # frames 24..29 (round(1.25*24) = 30, exclusive), each at exactly n/fps
+    assert (res["fps"], res["frames"], res["from"], res["to"], res["size"]) == (24, 6, 1.0, 1.25, [640, 360])
+    assert "dark" not in res
+    argv = json.loads(log.read_text().splitlines()[0])
+    ats = [float(argv[i + 1]) for i, x in enumerate(argv) if x == "--at"]
+    assert ats == [n / 24 for n in range(24, 30)]
+    assert argv[argv.index("--max-short-edge") + 1] == "360"
+    assert argv[argv.index("--frames-dir") + 1] == str(folder)
+    rec = json.loads((folder / "record.json").read_text())
+    assert rec["fps"] == 24 and rec["size"] == [640, 360] and rec["from"] == 1.0 and rec["to"] == 1.25
+    assert [f["frame"] for f in rec["frames"]] == list(range(24, 30))
+    assert [f["t"] for f in rec["frames"]] == ats
+    assert rec["frames"][0]["png"] == str(folder / "f_0000.png") and os.path.isfile(rec["frames"][5]["png"])
+    # the clip: H.264, yuv420p, the project's rate, one frame a PNG
+    from lib.common import ffprobe_bin
+    out = subprocess.run([ffprobe_bin(), "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
+                          "stream=codec_name,pix_fmt,r_frame_rate,nb_read_frames,width,height", "-of", "json",
+                          res["path"]], capture_output=True, text=True).stdout
+    st = json.loads(out)["streams"][0]
+    assert (st["codec_name"], st["pix_fmt"], st["r_frame_rate"], st["nb_read_frames"]) == ("h264", "yuv420p", "24/1", "6")
+    assert (st["width"], st["height"]) == (640, 360)
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_preview_folders_number_up_and_are_kept(fake, tmp_path):
+    env, _ = fake
+    pj = _project(tmp_path)
+    a = json.loads(_run(env, pj, "--at", "0", "--to", "0.1").stdout)
+    b = json.loads(_run(env, pj, "--at", "0", "--to", "0.1").stdout)
+    assert a["path"].endswith("preview-timeline-0.0-0.1s-1/clip.mp4")
+    assert b["path"].endswith("preview-timeline-0.0-0.1s-2/clip.mp4")
+    assert os.path.isfile(a["path"]) and os.path.isfile(b["path"])
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_preview_labels_scene_and_own_3d(fake, tmp_path):
+    env, log = fake
+    pj = _project(tmp_path)
+    r = json.loads(_run(env, pj, "--at", "0", "--to", "0.1", "--scene", "boat").stdout)
+    assert "/preview-boat-0.0-0.1s-1/" in r["path"]
+    r = json.loads(_run(env, pj, "--at", "0", "--to", "0.1", "--scene", "").stdout)
+    assert "/preview-3d-0.0-0.1s-1/" in r["path"]
+    assert "--scene" in json.loads(log.read_text().splitlines()[-1])
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_one_frame_preview_uses_the_single_frame_form_at_360(fake, tmp_path):
+    env, log = fake
+    pj = _project(tmp_path)
+    res = json.loads(_run(env, pj, "--at", "1", "--to", "1.03").stdout)   # round(30.9) = 31: frame 30 only
+    assert res["frames"] == 1
+    argv = json.loads(log.read_text().splitlines()[0])
+    assert argv[argv.index("--max-short-edge") + 1] == "360"
+
+
+def test_a_failed_frame_fails_the_preview_naming_its_time(fake, tmp_path):
+    env, _ = fake
+    pj = _project(tmp_path)
+    proc = _run(env, pj, "--at", "0", "--to", "0.2", FAKE_NODE_FAIL_AT=3 / 30)
+    err = _err(proc)
+    assert proc.returncode != 0 and err["error"] == "sample_failed" and str(3 / 30) in err["message"]
+    assert not list((pj.parent / "render" / "samples").rglob("clip.mp4"))
+
+
+# -- dark frames ---------------------------------------------------------------
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_preview_flags_dark_frames_in_order(fake, tmp_path):
+    env, _ = fake
+    pj = _project(tmp_path, fps=10)
+    res = json.loads(_run(env, pj, "--at", "0", "--to", "0.4", FAKE_NODE_COLORS="120,3,4,0").stdout)
+    assert res["dark"] == [0.1, 0.3]    # code 3 and 0 are dark, 4 is not
+
+
+def test_one_time_sample_prints_a_bare_path_unless_dark(fake, tmp_path):
+    env, _ = fake
+    pj = _project(tmp_path)
+    out = tmp_path / "a.png"
+    lit = _run(env, pj, "--at", "2", "--out", str(out))
+    assert lit.stdout == f"{out}\n"
+    dark = _run(env, pj, "--at", "2", "--out", str(out), FAKE_NODE_COLOR=0)
+    assert dark.returncode == 0
+    assert dark.stdout == json.dumps({"path": str(out), "type": "image", "dark": [2.0]}) + "\n"
+
+
+def test_dark_share_threshold_is_99_5_percent(tmp_path):
+    from PIL import Image
+    from steps.render.sample_frame import frame_is_dark
+    im = Image.new("RGB", (200, 100), (0, 0, 0))
+    for n, expect in ((100, True), (101, False)):     # 20000 px: 100 lit px is 0.5%
+        t = im.copy()
+        for i in range(n):
+            t.putpixel((i % 200, i // 200), (255, 0, 0))
+        p = tmp_path / f"t{n}.png"
+        t.save(p)
+        assert frame_is_dark(str(p)) is expect
+
+
+def test_sheet_output_unchanged_when_nothing_is_dark_and_dark_is_added_when_it_is(fake, tmp_path):
+    env, _ = fake
+    pj = _project(tmp_path)
+    out = tmp_path / "sheet.png"
+    lit = _run(env, pj, "--at", "1", "--at", "2", "--out", str(out))
+    assert lit.returncode == 0 and lit.stdout == f"{out}\n"
+    dark = _run(env, pj, "--at", "1", "--at", "2", "--out", str(out), FAKE_NODE_COLORS="0,120")
+    assert json.loads(dark.stdout) == {"path": str(out), "type": "image", "dark": [1.0]}
+
+
+# -- shader_compile --------------------------------------------------------------
+
+def test_shader_compile_fails_a_still_and_writes_no_png(fake, tmp_path):
+    env, _ = fake
+    pj = _project(tmp_path)
+    out = tmp_path / "still.png"
+    proc = _run(env, pj, "--at", "1", "--out", str(out), FAKE_NODE_FAIL_AT=1, FAKE_NODE_SHADER=1)
+    assert proc.returncode != 0
+    assert _err(proc)["error"] == "shader_compile" and _err(proc)["message"].startswith("Montaj scene shader pass 2 compile failed")
+    assert not out.exists()
+
+
+def test_shader_compile_fails_a_sheet_and_a_preview_with_no_png_or_clip(fake, tmp_path):
+    env, _ = fake
+    pj = _project(tmp_path)
+    sheet = tmp_path / "sheet.png"
+    proc = _run(env, pj, "--at", "1", "--at", "2", "--out", str(sheet), FAKE_NODE_FAIL_AT=2, FAKE_NODE_SHADER=1)
+    assert _err(proc)["error"] == "shader_compile" and not sheet.exists()
+    proc = _run(env, pj, "--at", "0", "--to", "0.2", FAKE_NODE_FAIL_AT=2 / 30, FAKE_NODE_SHADER=1)
+    assert _err(proc)["error"] == "shader_compile"
+    assert not list((pj.parent / "render" / "samples").rglob("clip.mp4"))
+    assert not (tmp_path / "sheet-2.png").exists()

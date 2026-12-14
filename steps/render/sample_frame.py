@@ -13,7 +13,7 @@ import os, re, sys, argparse, subprocess, json, tempfile, math
 MONTAJ_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, MONTAJ_ROOT)
 from cli.deps import render_runtime_dir
-from lib.common import node_child_env, fail, require_file, run_stopping
+from lib.common import node_child_env, fail, require_file, run_stopping, run, ffmpeg_bin
 from lib.look import curve_ids
 from lib.sheet import look_sheet
 from lib.types.colorspace import is_hdr, DEFAULT_COLOR_SPACE
@@ -36,6 +36,13 @@ MAX_SHEET_TIMES = SHEET_TIMES   # kept for callers that read it
 SHEET_COLS = 4
 SHEET_TILE_WIDTH = 360
 
+# An interval preview (--to): at most this many seconds, its frames at this short edge.
+PREVIEW_MAX_SECONDS = 4.0
+PREVIEW_SHORT_EDGE = 360
+# A frame is dark when at least this share of its pixels have max(R, G, B) at or under DARK_CODE (F4).
+DARK_SHARE = 0.995
+DARK_CODE = 3
+
 
 # PL89c: several times are a sheet, whose tiles are a few hundred px wide: their frames composite at the design canvas
 # (short edge 1080, where the overlays render and the type floors are measured), not a 4K project's own size.
@@ -54,8 +61,86 @@ def look_at_args(look_at, distance, lens):
     return cmd
 
 
+def frame_is_dark(path):
+    """True when at least DARK_SHARE of the PNG's pixels have max(R, G, B) <= DARK_CODE (Pillow only; numpy is not a
+    montaj dependency). An unreadable file is not dark."""
+    from PIL import Image, ImageChops
+    try:
+        with Image.open(path) as im:
+            r, g, b = im.convert("RGB").split()
+            hist = ImageChops.lighter(ImageChops.lighter(r, g), b).histogram()
+    except (OSError, ValueError):
+        return False
+    total = sum(hist)
+    return total > 0 and sum(hist[:DARK_CODE + 1]) / total >= DARK_SHARE
+
+
+def _shader_error(stderr_tail):
+    """The message of a shader_compile error line in node's stderr, else None."""
+    for line in reversed(stderr_tail.splitlines()):
+        try:
+            got = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(got, dict) and got.get("error") == "shader_compile":
+            return str(got.get("message") or "shader compile failed")
+    return None
+
+
+def dark_times(paths, times):
+    """The times, in order, whose frame (a path, or None for one that failed) is dark."""
+    return [t for p, t in zip(paths, times) if p and frame_is_dark(p)]
+
+
+def js_round(x):
+    """Math.round: halves go up (Python's round() goes to even)."""
+    return int(math.floor(x + 0.5))
+
+
+def project_fps(project_path):
+    """settings.fps of the project, 30 when it has none (as sample-frame.js reads it)."""
+    try:
+        with open(project_path) as f:
+            fps = (json.load(f).get("settings") or {}).get("fps")
+    except (OSError, ValueError, AttributeError):
+        fail("invalid_project", f"Could not read project.json at {project_path}.")
+    return fps if isinstance(fps, (int, float)) and not isinstance(fps, bool) and fps > 0 else 30
+
+
+def preview_frames(at, to, fps):
+    """(n0, n1): the frame numbers an interval preview draws, n0 up to n1 exclusive, at the project's rate."""
+    if not (math.isfinite(at) and math.isfinite(to)):
+        fail("invalid_args", "--at and --to are numbers of seconds.")
+    if to - at > PREVIEW_MAX_SECONDS:
+        fail("invalid_args", f"A preview is at most {PREVIEW_MAX_SECONDS:g} s: --to is {to - at:g} s after --at.")
+    n0, n1 = js_round(at * fps), js_round(to * fps)
+    if n1 <= n0:
+        fail("invalid_args", f"--to {to:g} s holds no frame after --at {at:g} s at {fps:g} fps.")
+    return n0, n1
+
+
+def next_preview_dir(samples_dir, label, at, to):
+    """A new <samples>/preview-<label>-<at>-<to>s-<k>/, k the first free number from 1: earlier previews are kept."""
+    prefix = f"preview-{label}-{at}-{to}s-"
+    k = 1
+    while True:
+        d = os.path.join(samples_dir, f"{prefix}{k}")
+        try:
+            os.makedirs(d)
+            return d
+        except FileExistsError:
+            k += 1
+
+
+def encode_clip(frames_dir, fps, clip):
+    """frames_dir/f_%04d.png to an H.264 yuv420p CRF 18 clip at fps, through montaj's own ffmpeg."""
+    run([ffmpeg_bin(), "-y", "-v", "error", "-framerate", f"{fps:g}", "-i", os.path.join(frames_dir, "f_%04d.png"),
+         "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+         "-threads", "2", "-movflags", "+faststart", "-an", clip], timeout=600)
+
+
 def sample_frames(project, times, frames_dir, raw=False, scene=None, sdr_curve=None, prefer_proxy=False,
-                  no_captions=False, timeout=None, errors=None, look=()):
+                  no_captions=False, timeout=None, errors=None, look=(), max_short_edge=None):
     """Render every time in ONE node process into frames_dir (f_0000.png...); return the paths in order. Several times
     (a sheet) composite at SHEET_SHORT_EDGE; one time keeps the project's size. The process gets `timeout` seconds,
     else 120 a time.
@@ -79,7 +164,9 @@ def sample_frames(project, times, frames_dir, raw=False, scene=None, sdr_curve=N
     if sdr_curve is not None:
         cmd += ["--sdr-curve", sdr_curve]
     cmd += list(look)
-    if len(times) > 1 and not raw:
+    if max_short_edge is not None:
+        cmd += ["--max-short-edge", str(max_short_edge)]
+    elif len(times) > 1 and not raw:
         cmd += ["--max-short-edge", str(SHEET_SHORT_EDGE)]
     try:
         proc = run_stopping(cmd, timeout=timeout, env=node_child_env())
@@ -87,6 +174,9 @@ def sample_frames(project, times, frames_dir, raw=False, scene=None, sdr_curve=N
         fail("sample_failed", f"sample_frame over {len(times)} times exceeded {timeout:g}s")
     err = proc.stderr.decode("utf-8", errors="replace").strip()[-400:]
     if proc.returncode != 0:
+        shader = _shader_error(proc.stderr.decode("utf-8", errors="replace"))
+        if shader:
+            fail("shader_compile", shader)
         fail("sample_failed", f"sample_frame failed: {err}")
     paths = proc.stdout.decode("utf-8", errors="replace").splitlines()
     if len(paths) != len(times):
@@ -94,11 +184,17 @@ def sample_frames(project, times, frames_dir, raw=False, scene=None, sdr_curve=N
     for i, line in enumerate(paths):
         if not line.startswith("{"):
             continue
+        code = None
         try:
-            reason = str(json.loads(line).get("message") or "failed")
+            got = json.loads(line)
+            reason = str(got.get("message") or "failed")
+            code = got.get("error")
         except (ValueError, AttributeError):
             reason = line
         reason = re.sub(r"^at [^ ]+s: ", "", reason)
+        if code == "shader_compile":
+            # No silent stills: a shader that does not compile fails the call, in no sheet and no clip.
+            fail("shader_compile", reason)
         if errors is None:
             fail("sample_failed", f"sample_frame failed at {times[i]}s: {reason}")
         errors.append({"at": times[i], "error": reason})
@@ -107,6 +203,41 @@ def sample_frames(project, times, frames_dir, raw=False, scene=None, sdr_curve=N
     if missing:
         fail("sample_failed", f"sample_frame reported frames that do not exist: {missing[0]}")
     return paths
+
+
+def preview(args, at, sdr_forward):
+    """--to: every frame from `at` up to `args.to`, drawn at exactly n/fps in one node process, to a new
+    preview folder with clip.mp4 and record.json; one stdout JSON line."""
+    fps = project_fps(args.project)
+    n0, n1 = preview_frames(at, args.to, fps)
+    times = [n / fps for n in range(n0, n1)]
+    label = "timeline" if args.scene is None else (args.scene or "3d")
+    samples_dir = os.path.join(os.path.dirname(os.path.abspath(args.project)), "render", "samples")
+    os.makedirs(samples_dir, exist_ok=True)
+    folder = next_preview_dir(samples_dir, label, at, args.to)
+    errors = []
+    paths = sample_frames(args.project, times, folder, scene=args.scene, sdr_curve=sdr_forward,
+                          prefer_proxy=args.prefer_proxy, no_captions=args.no_captions, errors=errors,
+                          max_short_edge=PREVIEW_SHORT_EDGE)
+    if errors:
+        # No grey tiles in a clip: a frame that fails fails the preview, naming its time.
+        fail("sample_failed", f"preview frame at {errors[0]['at']}s failed: {errors[0]['error']}")
+    from PIL import Image
+    with Image.open(paths[0]) as im:
+        size = list(im.size)
+    dark = dark_times(paths, times)
+    clip = os.path.join(folder, "clip.mp4")
+    encode_clip(folder, fps, clip)
+    record = os.path.join(folder, "record.json")
+    with open(record, "w") as f:
+        json.dump({"fps": fps, "size": size, "from": n0 / fps, "to": n1 / fps,
+                   "frames": [{"frame": n, "t": t, "png": os.path.abspath(p)}
+                              for n, t, p in zip(range(n0, n1), times, paths)]}, f, indent=2)
+    res = {"path": os.path.abspath(clip), "type": "video", "record": os.path.abspath(record), "fps": fps,
+           "frames": n1 - n0, "from": n0 / fps, "to": n1 / fps, "size": size}
+    if dark:
+        res["dark"] = dark
+    print(json.dumps(res))
 
 
 def main():
@@ -150,9 +281,20 @@ def main():
     parser.add_argument("--out", default=None,
                         help="Output PNG path (default: <project_dir>/render/samples/frame-<at>s.png; "
                              "with several --at, the sheet: sheet-<first>-<last>s.png)")
+    parser.add_argument("--to", type=float, default=None,
+                        help="An interval preview: with exactly one --at, every frame from --at up to --to "
+                             "(exclusive, at most 4 s after it) at the project's fps, 360 px short edge, as "
+                             "render/samples/preview-<label>-<at>-<to>s-<k>/ holding f_NNNN.png, clip.mp4 and "
+                             "record.json. Not with --every, --raw or --look-at.")
     parser.add_argument("--every", type=float, default=None,
                         help="A sheet of the whole project, a frame every N seconds (not with --at)")
     args = parser.parse_args()
+    if args.to is not None:
+        for flag, on in (("--every", args.every is not None), ("--raw", args.raw), ("--look-at", args.look_at is not None)):
+            if on:
+                fail("invalid_args", f"--to previews an interval; it cannot combine with {flag}.")
+        if not args.at or len(args.at) != 1:
+            fail("invalid_args", "--to needs exactly one --at, where the preview starts.")
     if args.every is not None:
         if args.at:
             fail("invalid_args", "--every grids the whole project; leave --at out, or --every.")
@@ -260,6 +402,9 @@ def main():
                         f"is '{color_space}' (SDR)",
             }) + "\n")
 
+    if args.to is not None:
+        return preview(args, times[0], sdr_forward)
+
     if len(times) > 1:
         # §668: a time that fails is a grey tile labelled "failed", named in `errors`; the rest still make the sheet.
         errors = []
@@ -268,6 +413,7 @@ def main():
                                   sdr_curve=sdr_forward, prefer_proxy=args.prefer_proxy,
                                   no_captions=args.no_captions, errors=errors, look=look_at_args(look_at, args.distance, args.lens))
             labels = [t if p else f"{t:.2f}s failed" for p, t in zip(paths, times)]
+            dark = dark_times(paths, times)
             if errors:
                 from PIL import Image
                 with Image.open(next(p for p in paths if p)) as im:
@@ -282,8 +428,13 @@ def main():
                 dest = out if k == 0 else f"{stem}-{k + 1}{ext}"
                 look_sheet(paths[i:i + SHEET_TIMES], labels[i:i + SHEET_TIMES], dest)
                 outs.append(os.path.abspath(dest))
-        if errors:
-            print(json.dumps({"path": "\n".join(outs), "type": "image", "errors": errors}))
+        if errors or dark:
+            res = {"path": "\n".join(outs), "type": "image"}
+            if errors:
+                res["errors"] = errors
+            if dark:
+                res["dark"] = dark
+            print(json.dumps(res))
         else:
             print("\n".join(outs))
         return
@@ -305,7 +456,13 @@ def main():
     env = node_child_env()
 
     result = subprocess.run(cmd, check=False, capture_output=True, env=env)
-    sys.stdout.write(result.stdout.decode("utf-8", errors="replace"))
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    if result.returncode == 0:
+        # F4: a dark frame is flagged, never refused. Otherwise the output is node's, byte for byte.
+        shown = stdout.strip()
+        if shown and os.path.isfile(shown) and dark_times([shown], times):
+            stdout = json.dumps({"path": shown, "type": "image", "dark": [times[0]]}) + "\n"
+    sys.stdout.write(stdout)
     sys.stdout.flush()
     sys.stderr.write(result.stderr.decode("utf-8", errors="replace"))
     sys.stderr.flush()

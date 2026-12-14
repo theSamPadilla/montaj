@@ -1,6 +1,6 @@
 {
   "name": "sample_frame",
-  "description": "Render a composited project frame at a time to PNG, or at several timestamps to one labelled sheet (video + image items + active overlay JSXs + the captions, drawn as the export draws them; no audio). With scene, render one 3D alone over the project's whole frame, at seconds into it.",
+  "description": "Render a project frame at a time to PNG, or at several timestamps to one labelled sheet (video + image items + active overlay JSXs + the captions, composited as the export draws them; no audio). With to, a preview clip of up to 4 s. With scene, render one 3D alone over the project's whole frame, at seconds into it.",
   "input": {
     "type": "project",
     "description": "The project id, its folder, or the absolute path of its project.json"
@@ -21,7 +21,13 @@
       "type": "float",
       "required": false,
       "repeatable": true,
-      "description": "Seconds on the timeline (with scene, into that 3D). One: a full frame. Several (up to 120): labelled sheets on the 1280 px look layout, 24 a sheet. Not with every."
+      "description": "Seconds on the timeline (with scene, into that 3D). One: a full frame. Several (up to 120): labelled sheets on the 1280 px look layout, 24 a sheet. With to: where the preview starts. Not with every."
+    },
+    {
+      "name": "to",
+      "type": "float",
+      "required": false,
+      "description": "Preview clip: seconds where it ends (exclusive), with exactly one at, up to 4 s after it. Every frame at n/fps, 360 px short edge, to render/samples/preview-*/ with clip.mp4 and record.json. Not with every, raw or look-at."
     },
     {
       "name": "every",

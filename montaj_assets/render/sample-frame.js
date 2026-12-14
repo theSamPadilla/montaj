@@ -514,6 +514,7 @@ if (isMain) {
         outPath,
         sdrCurve: sdrCurveArg,
         lookAt,
+        maxShortEdge: maxShortEdgeArg,
       })
       : (rawArg ? sampleRawFrame : sampleFrame)({
         projectJson: resolve(projectArg),
@@ -538,13 +539,13 @@ if (isMain) {
         mkdirSync(dir, { recursive: true })
         const outPaths = atArgs.map((_, k) => join(dir, `f_${String(k).padStart(4, '0')}.png`))
         const got = sceneArg !== null
-          ? await sampleScenes({ projectJson: resolve(projectArg), scene: sceneArg, times: atArgs, outPaths, sdrCurve: sdrCurveArg, lookAt })
+          ? await sampleScenes({ projectJson: resolve(projectArg), scene: sceneArg, times: atArgs, outPaths, sdrCurve: sdrCurveArg, lookAt, maxShortEdge: maxShortEdgeArg })
           : await sampleInSessions({ count: atArgs.length, label: (k) => atArgs[k], lanes: sheetLanes(atArgs.length, projectHas3d(resolve(projectArg))), keepGoing: true, sampleWith: (k, session) => sampleAt(atArgs[k], outPaths[k], session) })
         const failed = got.filter((r) => r.error)
         if (failed.length === got.length) throw failed[0].error
         return {
           pngPath: got.map((r, k) => r.error
-            ? JSON.stringify({ at: atArgs[k], error: frameErrorCode(r.error), message: r.error.message })
+            ? JSON.stringify({ at: atArgs[k], error: frameErrorCode(r.error), message: frameErrorMessage(r.error) })
             : r.pngPath).join('\n'),
         }
       })()
@@ -554,7 +555,7 @@ if (isMain) {
       process.stdout.write(result.pngPath + '\n', () => process.exit(0))
     }).catch(err => {
       if (isStringLengthError(err)) err = tooLargeError(err, null)
-      process.stderr.write(JSON.stringify({ error: frameErrorCode(err), message: err.message }) + '\n')
+      process.stderr.write(JSON.stringify({ error: frameErrorCode(err), message: frameErrorMessage(err) }) + '\n')
       process.exit(1)
     })
   } else if (mode === 'overlay-strip') {
@@ -743,12 +744,33 @@ export function createSampleSession({ maxPages = SESSION_MAX_PAGES, closeCapMs =
 }
 
 /**
+ * §879: a scene shader that fails to compile at draw time is a page error of the stage ("Montaj scene shader pass N
+ * compile failed: <the driver's log>"). It reaches here buried in a three_frame_blank's "page errors" or an overlay's
+ * eval failure; this is the compile message alone, from its start to the end of that page error, or null when the
+ * error holds none.
+ */
+export function shaderCompileMessage(err) {
+  const m = String(err?.message ?? '')
+  const i = m.search(/Montaj scene shader pass \d+ compile failed/)
+  if (i < 0) return null
+  const rest = m.slice(i)
+  const cut = rest.indexOf(' | ')
+  return (cut < 0 ? rest : rest.slice(0, cut)).trim()
+}
+
+/** What a failed frame says: a shader compile failure's own message first and alone, else the error's message. */
+export function frameErrorMessage(err) {
+  return shaderCompileMessage(err) ?? err?.message
+}
+
+/**
  * The error code a failed frame answers with. A 3D item's refusal keeps its own code (render/scene3d.js), so
  * `--scene nope` answers scene3d_scene_missing. §651: a frame too large to sample says so (sample_too_large), never
  * V8's bare "Invalid string length" (the caller turns that error into tooLargeError's first).
  */
 export function frameErrorCode(err) {
-  return isThreeFrameBlank(err) ? 'three_frame_blank' : err instanceof Scene3dError ? err.code
+  return shaderCompileMessage(err) ? 'shader_compile'
+    : isThreeFrameBlank(err) ? 'three_frame_blank' : err instanceof Scene3dError ? err.code
     : err?.sampleError === 'sample_too_large' ? err.sampleError
     : isStringLengthError(err) ? 'sample_too_large' : 'sample_failed'
 }
@@ -2273,7 +2295,7 @@ async function sampleFrameAt({
  * @param {string|null} [opts.sdrCurve]
  * @returns {Promise<{ pngPath: string }>}
  */
-export async function sampleScene({ projectJson, scene, atSeconds, outPath, sdrCurve = null, lookAt = null }) {
+export async function sampleScene({ projectJson, scene, atSeconds, outPath, sdrCurve = null, lookAt = null, maxShortEdge = null }) {
   if (typeof projectJson !== 'string') throw new Error('a 3D is sampled from its project.json path')
   if (typeof scene !== 'string') throw new Error('scene must be a 3D id, or an empty string for the project\'s own')
   if (typeof atSeconds !== 'number' || !Number.isFinite(atSeconds) || atSeconds < 0) {
@@ -2291,7 +2313,7 @@ export async function sampleScene({ projectJson, scene, atSeconds, outPath, sdrC
     }]],
     audio: { tracks: [] },
   }
-  return sampleFrame({ projectJson: alone, projectDir: dirname(projectPath), atSeconds: 0, outPath, sdrCurve, lookAt })
+  return sampleFrame({ projectJson: alone, projectDir: dirname(projectPath), atSeconds: 0, outPath, sdrCurve, lookAt, maxShortEdge })
 }
 
 /**
@@ -2319,7 +2341,7 @@ export function scenesAlone({ settings = {}, scene, times }) {
  * at 0 and runs to the last time, so every time shares one page and is a frame of it: a time lands on the project's
  * frame grid (within half a frame), as an export shows it. One time is sampleScene's, exact.
  */
-export async function sampleScenes({ projectJson, scene, times, outPaths, sdrCurve = null, lookAt = null, newSession, frameTimeoutMs }) {
+export async function sampleScenes({ projectJson, scene, times, outPaths, sdrCurve = null, lookAt = null, maxShortEdge = null, newSession, frameTimeoutMs }) {
   if (typeof projectJson !== 'string') throw new Error('a 3D is sampled from its project.json path')
   if (typeof scene !== 'string') throw new Error('scene must be a 3D id, or an empty string for the project\'s own')
   for (const t of times) {
@@ -2333,7 +2355,7 @@ export async function sampleScenes({ projectJson, scene, times, outPaths, sdrCur
     count: times.length,
     order,
     label: (k) => times[k],
-    sampleWith: (k, session) => sampleFrame({ projectJson: alone, projectDir: dirname(projectPath), atSeconds: frames[k] / fps, outPath: outPaths[k], sdrCurve, lookAt, session }),
+    sampleWith: (k, session) => sampleFrame({ projectJson: alone, projectDir: dirname(projectPath), atSeconds: frames[k] / fps, outPath: outPaths[k], sdrCurve, lookAt, maxShortEdge, session }),
     ...(newSession ? { newSession } : {}),
     ...(frameTimeoutMs ? { frameTimeoutMs } : {}),
     lanes: sheetLanes(times.length, true),

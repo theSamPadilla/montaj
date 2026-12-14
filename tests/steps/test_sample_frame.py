@@ -296,7 +296,7 @@ def frames_node_env(tmp_path_factory) -> dict:
                                       "message": "at %ss: Could not open encoder before EOF" % ats[i]}}))
                     continue
                 p = os.path.join(fd, "f_%04d.png" % i)
-                Image.new("RGB", (640, 360), (i * 20, 0, 0)).save(p)
+                Image.new("RGB", (640, 360), (i * 20 + 100, 0, 0)).save(p)
                 print(p)
     """))
     node.chmod(0o755)
