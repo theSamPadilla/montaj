@@ -107,10 +107,10 @@ def test_to_refuses_over_120_frames_even_within_four_seconds_and_says_which_limi
     pj24 = tmp_path / "p24" / "project.json"
     pj24.parent.mkdir()
     pj24.write_text(json.dumps({"settings": {"fps": 24, "resolution": [1920, 1080]}}))
-    pj60 = tmp_path / "p60" / "project.json"
-    pj60.parent.mkdir()
-    pj60.write_text(json.dumps({"settings": {"fps": 60, "resolution": [1920, 1080]}}))
-    proc = _run(env, pj60, "--at", "0", "--to", "3")      # 180 frames, 3 s
+    pj40 = tmp_path / "p40" / "project.json"
+    pj40.parent.mkdir()
+    pj40.write_text(json.dumps({"settings": {"fps": 40, "resolution": [1920, 1080]}}))
+    proc = _run(env, pj40, "--at", "0", "--to", "3.5")    # 140 frames drawn (40 fps draws every frame), 3.5 s
     err = _err(proc)
     assert proc.returncode != 0 and err["error"] == "invalid_args" and "120 frames" in err["message"]
     proc = _run(env, pj24, "--at", "0", "--to", "4.2")   # 101 frames at 24 fps: over round(4 * 24) = 96
@@ -131,6 +131,54 @@ def test_exactly_four_seconds_at_a_two_decimal_start_is_allowed(fake, tmp_path):
     env, _ = fake
     res = json.loads(_run(env, _project(tmp_path), "--at", "8.05", "--to", "12.05").stdout)
     assert res["frames"] == 120
+
+
+# -- §899 D1: every k-th frame -------------------------------------------------
+
+@pytest.mark.parametrize("fps,k", [(10, 1), (24, 1), (24000 / 1001, 1), (25, 1), (30, 1), (30000 / 1001, 1), (47.9, 1),
+                                   (48, 2), (48000 / 1001, 2), (50, 2), (60, 2), (60000 / 1001, 2), (72, 3), (96, 4),
+                                   (120, 5), (120000 / 1001, 5)])
+def test_preview_step_is_floor_fps_over_24_and_at_least_1(fps, k):
+    from steps.render.sample_frame import preview_step
+    assert preview_step(fps) == k
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_a_48_fps_preview_draws_every_2nd_timeline_frame_and_says_so(fake, tmp_path):
+    env, log = fake
+    pj = _project(tmp_path, fps=48)
+    proc = _run(env, pj, "--at", "1.0", "--to", "1.25")
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    # timeline frames 48..59 (round(1.25*48) = 60, exclusive), every 2nd, each at exactly n/fps
+    assert (res["fps"], res["step"], res["frames"], res["from"], res["to"]) == (48, 2, 6, 1.0, 1.25)
+    argv = json.loads(log.read_text().splitlines()[0])
+    ats = [float(argv[i + 1]) for i, x in enumerate(argv) if x == "--at"]
+    assert ats == [n / 48 for n in range(48, 60, 2)]
+    rec = json.loads(Path(res["record"]).read_text())
+    assert (rec["fps"], rec["step"]) == (48, 2)
+    assert [f["frame"] for f in rec["frames"]] == list(range(48, 60, 2)) and [f["t"] for f in rec["frames"]] == ats
+    from lib.common import ffprobe_bin
+    out = subprocess.run([ffprobe_bin(), "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
+                          "stream=r_frame_rate,nb_read_frames", "-of", "json", res["path"]],
+                         capture_output=True, text=True).stdout
+    st = json.loads(out)["streams"][0]
+    assert (st["r_frame_rate"], st["nb_read_frames"]) == ("24/1", "6")   # the clip plays the drawn frames in real time
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_a_60_fps_preview_of_4_s_draws_120_frames_at_30(fake, tmp_path):
+    env, _ = fake
+    res = json.loads(_run(env, _project(tmp_path, fps=60), "--at", "0", "--to", "4").stdout)
+    assert (res["frames"], res["step"]) == (120, 2)
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg")
+def test_a_preview_that_draws_every_frame_says_no_step(fake, tmp_path):
+    env, _ = fake
+    proc = _run(env, _project(tmp_path, fps=30), "--at", "0", "--to", "0.1")
+    assert proc.returncode == 0, proc.stderr
+    assert "step" not in json.loads(proc.stdout)
 
 
 # -- the preview ---------------------------------------------------------------
@@ -154,7 +202,7 @@ def test_preview_grid_layout_record_stdout_and_clip(fake, tmp_path):
     assert argv[argv.index("--max-short-edge") + 1] == "360"
     assert argv[argv.index("--frames-dir") + 1] == str(folder)
     rec = json.loads((folder / "record.json").read_text())
-    assert rec["fps"] == 24 and rec["size"] == [640, 360] and rec["from"] == 1.0 and rec["to"] == 1.25
+    assert rec["fps"] == 24 and rec["step"] == 1 and rec["size"] == [640, 360] and rec["from"] == 1.0 and rec["to"] == 1.25
     assert [f["frame"] for f in rec["frames"]] == list(range(24, 30))
     assert [f["t"] for f in rec["frames"]] == ats
     assert rec["frames"][0]["png"] == str(folder / "f_0000.png") and os.path.isfile(rec["frames"][5]["png"])

@@ -45,6 +45,10 @@ PREVIEW_NODE_CAP_S = 780
 PREVIEW_NODE_PER_FRAME_S = 120
 PREVIEW_FFMPEG_S = 60
 PREVIEW_SHORT_EDGE = 360
+# §899 D1 (Sam 12-16: previews draw at 24 fps): an interval preview draws every k-th timeline frame, k = preview_step(fps),
+# so 48 to 120 fps draw about 24 a second, 60 fps 30, and 30 fps or less every frame. Every drawn frame is a real frame of
+# the timeline, so record.json numbers them as the timeline does and two previews of one interval draw the same frames.
+PREVIEW_RATE = 24000 / 1001   # 23.976 counts as 24: 48000/1001 fps draws every 2nd frame, as 48 does
 # A frame is dark when at least this share of its pixels have max(R, G, B) at or under DARK_CODE (F4).
 DARK_SHARE = 0.995
 DARK_CODE = 3
@@ -113,9 +117,15 @@ def project_fps(project_path):
     return fps if isinstance(fps, (int, float)) and not isinstance(fps, bool) and fps > 0 else 30
 
 
+def preview_step(fps):
+    """k: an interval preview draws every k-th frame of the timeline, floor(fps / 24) and at least 1 (PREVIEW_RATE)."""
+    return max(1, int(math.floor(fps / PREVIEW_RATE + 1e-9)))
+
+
 def preview_frames(at, to, fps):
-    """(n0, n1): the frame numbers an interval preview draws, n0 up to n1 exclusive, at the project's rate. The
-    limits are counted in frames, never in float seconds."""
+    """(n0, n1, k): an interval preview draws frames n0, n0 + k, ... before n1, at the project's rate, k =
+    preview_step(fps). The limits are counted in frames, never in float seconds: 4 s of the timeline, and
+    PREVIEW_MAX_FRAMES drawn."""
     if not (math.isfinite(at) and math.isfinite(to)):
         fail("invalid_args", "--at and --to are numbers of seconds.")
     if at < 0:
@@ -126,9 +136,11 @@ def preview_frames(at, to, fps):
     if n1 - n0 > js_round(PREVIEW_MAX_SECONDS * fps):
         fail("invalid_args", f"A preview is at most {PREVIEW_MAX_SECONDS} s: {n1 - n0} frames at {fps:g} fps "
                              f"is over {js_round(PREVIEW_MAX_SECONDS * fps)}.")
-    if n1 - n0 > PREVIEW_MAX_FRAMES:
-        fail("invalid_args", f"A preview is at most {PREVIEW_MAX_FRAMES} frames: --at to --to is {n1 - n0} at {fps:g} fps.")
-    return n0, n1
+    k = preview_step(fps)
+    drawn = len(range(n0, n1, k))
+    if drawn > PREVIEW_MAX_FRAMES:
+        fail("invalid_args", f"A preview is at most {PREVIEW_MAX_FRAMES} frames: --at to --to is {drawn} at {fps:g} fps.")
+    return n0, n1, k
 
 
 def next_preview_dir(samples_dir, label, at, to):
@@ -238,11 +250,13 @@ def sample_frames(project, times, frames_dir, raw=False, scene=None, sdr_curve=N
 
 
 def preview(args, at, sdr_forward):
-    """--to: every frame from `at` up to `args.to`, drawn at exactly n/fps in one node process, to a new
-    preview folder with clip.mp4 and record.json; one stdout JSON line. A folder that fails to complete is removed."""
+    """--to: every k-th frame from `at` up to `args.to` (preview_step), each drawn at exactly n/fps in one node
+    process, to a new preview folder with clip.mp4 (at fps / k) and record.json; one stdout JSON line. A folder that
+    fails to complete is removed."""
     fps = project_fps(args.project)
-    n0, n1 = preview_frames(at, args.to, fps)
-    times = [n / fps for n in range(n0, n1)]
+    n0, n1, k = preview_frames(at, args.to, fps)
+    ns = range(n0, n1, k)
+    times = [n / fps for n in ns]
     label = "timeline" if args.scene is None else (args.scene or "3d")
     samples_dir = os.path.join(os.path.dirname(os.path.abspath(args.project)), "render", "samples")
     os.makedirs(samples_dir, exist_ok=True)
@@ -259,17 +273,19 @@ def preview(args, at, sdr_forward):
             size = list(im.size)
         dark = dark_times(paths, times)
         clip = os.path.join(folder, "clip.mp4")
-        encode_clip(folder, fps, clip)
+        encode_clip(folder, fps if k == 1 else fps / k, clip)
         record = os.path.join(folder, "record.json")
         with open(record, "w") as f:
-            json.dump({"fps": fps, "size": size, "from": n0 / fps, "to": n1 / fps,
+            json.dump({"fps": fps, "step": k, "size": size, "from": n0 / fps, "to": n1 / fps,
                        "frames": [{"frame": n, "t": t, "png": os.path.abspath(p)}
-                                  for n, t, p in zip(range(n0, n1), times, paths)]}, f, indent=2)
+                                  for n, t, p in zip(ns, times, paths)]}, f, indent=2)
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
         raise
     res = {"path": os.path.abspath(clip), "type": "video", "record": os.path.abspath(record), "fps": fps,
-           "frames": n1 - n0, "from": n0 / fps, "to": n1 / fps, "size": size}
+           "frames": len(ns), "from": n0 / fps, "to": n1 / fps, "size": size}
+    if k > 1:
+        res["step"] = k
     if dark:
         res["dark"] = dark
     print(json.dumps(res))
@@ -317,8 +333,8 @@ def main():
                         help="Output PNG path (default: <project_dir>/render/samples/frame-<at>s.png; "
                              "with several --at, the sheet: sheet-<first>-<last>s.png)")
     parser.add_argument("--to", type=float, default=None,
-                        help="An interval preview: with exactly one --at, every frame from --at up to --to "
-                             "(exclusive, at most 4 s after it) at the project's fps, 360 px short edge, as "
+                        help="An interval preview: with exactly one --at, every k-th frame from --at up to --to "
+                             "(exclusive, at most 4 s after it; k = fps // 24, at least 1), 360 px short edge, as "
                              "render/samples/preview-<label>-<at>-<to>s-<k>/ holding f_NNNN.png, clip.mp4 and "
                              "record.json. Not with --every, --raw or --look-at.")
     parser.add_argument("--every", type=float, default=None,

@@ -27,7 +27,7 @@
       "name": "to",
       "type": "float",
       "required": false,
-      "description": "Preview clip: seconds where it ends (exclusive), with exactly one at, up to 4 s after it. Every frame at n/fps, 360 px short edge, to render/samples/preview-*/ with clip.mp4 and record.json. Not with every, raw or look-at."
+      "description": "Preview clip: seconds where it ends (exclusive), with exactly one at, up to 4 s after it. Every k-th frame at n/fps (k = fps // 24, at least 1), 360 px short edge, to render/samples/preview-*/ with clip.mp4 and record.json. Not with every, raw or look-at."
     },
     {
       "name": "every",
