@@ -218,6 +218,32 @@ export function chunkJobs(segments, config = {}) {
   return { jobs, chunkSize, subframes, targetWorkers }
 }
 
+/**
+ * §880: opens cinematic specs' pages for the host's prepare (scene3d-host.js prepareCinematic). `visit(spec, fn)` loads
+ * the spec's page on one worker exactly as its first chunk's (renderChunk with a one-frame window), hands it to
+ * `fn({ page, cuts, frameTimes, log })` instead of drawing, and returns fn's answer; nothing is encoded. The worker is
+ * launched at the first visit and kept for the next; `close()` closes it.
+ */
+export function shotVisitor(config = {}) {
+  const launch = config.launchWorker ?? launchWorkerBrowser
+  let worker = null
+  return {
+    async visit(spec, fn) {
+      const [job] = chunkJobs([spec], { workers: 1, motionBlur: config.motionBlur, ...(config.userConfig ? { userConfig: config.userConfig } : {}) }).jobs
+      if (!job) throw new Error(`segment ${spec.id} has no frame to open`)
+      if (!worker) worker = await launch({ needsGoogleFonts: !!spec.needsGoogleFonts, gpuCompositing: compositesOnGpu(job) })
+      let answer
+      await renderChunk(worker, { ...job, frameEnd: job.frameStart + 1, totalChunks: 1, cinematicVisit: async (arg) => { answer = await fn(arg) } })
+      return answer
+    },
+    async close() {
+      const w = worker
+      worker = null
+      if (w) await w.close()
+    },
+  }
+}
+
 /** How the log names a job: its segment, and which chunk when the segment has several. */
 export function chunkLabel(job) {
   return job.totalChunks > 1 ? `${job.id} chunk ${job.chunkIndex + 1}/${job.totalChunks}` : job.id
@@ -1095,6 +1121,7 @@ async function renderChunkOnce(worker, job, { onFrame, threads, recorder = null 
     // A props image the page asked for and could not get fails the render,
     // naming it, rather than exporting without it (page-guard.js).
     guard.assertPropsServed()
+    if (typeof job.cinematicVisit === 'function') return { ...(at.cuts ? { cuts: at.cuts } : {}) }
     await sinkFor(sinkBlursInPage ?? (job.cinematic === true || blursInPage(job))).end()
     return { webmPath: chunkMkv, ...(recorder ? { reads: recorder.reads(guard.blocked) } : {}), ...(at.cuts ? { cuts: at.cuts } : {}) }
   } catch (err) {
@@ -1461,6 +1488,12 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
     // 3D36: a cinematic chunk is rendered by the path-tracing host from this page (scene3d-host.js): it steps the
     // page itself and writes one PNG per output frame. Never a silent fallback to the capture below.
     if (job.cinematic === true) {
+      // §880: a visit (shotVisitor, for the host's prepare) gets the page loaded exactly as above and draws no frame.
+      if (typeof job.cinematicVisit === 'function') {
+        at.phase = 'cinematic-prepare'
+        await job.cinematicVisit({ page, cuts, log, frameTimes: (frame) => frameTimes(job, frame, cuts) })
+        return guard
+      }
       const host = await scene3dHost()
       if (!host) throw new CinematicUnavailableError('The path-traced renderer is not available on this machine.')
       at.phase = 'cinematic'

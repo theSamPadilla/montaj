@@ -60,7 +60,7 @@ import { spawnSync, spawn } from 'child_process'
 import { bundleComponent, cleanupBundle } from './bundle.js'
 import { lowerPriority } from './load.js'
 import { isMain as isMainModule }        from './is-main.js'
-import { renderAllSegments, planChunks, chunkJobs, currentRenderPlan, stopSignal, bakeTotal, createBakeProgress }  from './renderer.js'
+import { renderAllSegments, planChunks, chunkJobs, currentRenderPlan, stopSignal, bakeTotal, createBakeProgress, shotVisitor }  from './renderer.js'
 import { openSegmentCache, SEGMENT_CACHE_DIR } from './segment-cache.js'
 import { readMemoryPressure } from './memory.js'
 import { isChildKilled }              from './child-killed.js'
@@ -95,7 +95,7 @@ import { loudnessFilter }                 from './mix-audio.js'
 import { effectiveItemAudio, enabledTrackItems, enabledTracks, trackItems } from './project-tracks.js'
 import { captionOverlayFields }           from './caption-spec.js'
 import { materializeScene3d, Scene3dError, isThreeStageOverlay, cloneSharingSceneText } from './scene3d.js'
-import { look3dOf, look3dQualityOf, look3dDenoiseOf, stampCinematic, estimateKeysOf, LOOK3D_CINEMATIC, onCinematicFrame } from './scene3d-host.js'
+import { look3dOf, look3dQualityOf, look3dDenoiseOf, stampCinematic, prepareCinematic, estimateKeysOf, LOOK3D_CINEMATIC, onCinematicFrame } from './scene3d-host.js'
 import {
   CINEMATIC_STILLS_DIR, planCinematicStills, cinematicStillKey, stillFiles, keptStill, keepStillMeta, pruneStills,
 } from './cinematic-stills.js'
@@ -863,6 +863,10 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
     workDirs.push(await bundleSegmentSpec(spec, { fps, width: renderWidth, height: renderHeight, projectDir }))
   }
 
+  // §880: the path-traced host's prepare (scene3d-host.js), before any chunk is planned or looked up: what one shot's frames
+  // depend on that other shots change. It stamps the keys again.
+  await prepareShots(segmentSpecs, { motionBlur })
+
   // §737: the project's 3D chunks from earlier exports, keyed on their inputs
   // (segment-cache.js): a chunk whose inputs are unchanged is not rendered
   // again, and every 3D chunk this export encodes is kept for the next one.
@@ -1331,6 +1335,37 @@ export function rememberEstimate(file, key, timed, now = Date.now()) {
 }
 
 /**
+ * §880: scene3d-host.js prepareCinematic over a render's specs, its shots opened on one worker (renderer.js shotVisitor)
+ * and closed after. `targets`: the specs this render draws (default all). `bundling`: for the test and the stills, which
+ * bundle only what they draw: a shot the host opens is bundled first, as they bundle theirs ({ captureScale, fps, width,
+ * height, projectDir }), and its bundle is removed after. An export passes neither: every spec is bundled already.
+ */
+async function prepareShots(specs, { motionBlur = null, targets = null, bundling = null } = {}) {
+  if (!specs.some((s) => s.cinematic === true)) return
+  const visitor = shotVisitor({ motionBlur })
+  const dirs = []
+  try {
+    await prepareCinematic(specs, {
+      targets, log,
+      visit: async (spec, fn) => {
+        if (bundling && !spec.htmlPath) {
+          spec.captureScale = bundling.captureScale
+          spec.sdrMaster = true
+          await prefetchPropsUrls(namedPropsUrls(spec.props))
+          dirs.push(await bundleSegmentSpec(spec, { fps: bundling.fps, width: bundling.width, height: bundling.height, projectDir: bundling.projectDir }))
+        }
+        return visitor.visit(spec, fn)
+      },
+    })
+  } finally {
+    await visitor.close().catch(() => {})
+    for (const dir of dirs) { try { cleanupBundle(dir) } catch {} }
+    // A spec bundled here for a visit only: its bundle is gone, so the render bundles it again if it draws it.
+    if (bundling) for (const spec of specs) if (spec.htmlPath && dirs.some((d) => spec.htmlPath.startsWith(d))) delete spec.htmlPath
+  }
+}
+
+/**
  * 3D36 --cinematic-test: the project as cinematic, its longest cinematic shot's first and middle frame rendered by the
  * host into a scratch folder (each a one-frame window of that shot, marked `cinematicTest`), timed by the host's own
  * per-frame report (onCinematicFrame), then the scratch removed. §845: the timed frames are remembered in the render
@@ -1357,6 +1392,8 @@ async function cinematicTestMain(projectPath, { out = null, quality = null } = {
   plan.spec.captureScale = captureScale
   plan.spec.sdrMaster = true
   await prefetchPropsUrls(namedPropsUrls(plan.spec.props))
+  // §880: as an export, so the test draws its shot as the export will.
+  await prepareShots(specs, { motionBlur, targets: [plan.spec], bundling: { captureScale, fps, width: renderWidth, height: renderHeight, projectDir } })
   mkdirSync(testDir, { recursive: true })
   const timed = []
   const off = onCinematicFrame((f) => { if (f.id === plan.spec.id) timed.push({ frame: f.frame, ms: f.ms, peakBytes: f.peakBytes, gpuBytes: f.gpuBytes, gpuLimitBytes: f.gpuLimitBytes }) })
@@ -1406,6 +1443,8 @@ export async function prepareCinematicStills(projectPath, { out = null, quality 
   const captureScale = captureScaleFor(settings.resolution)
   // The test's own key, taken as the test takes it (before any spec is stamped or scaled).
   const estimateKey = at == null ? cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur }) : null
+  // §880: as an export, so a still is the export's frame (and its key moves when another shot it depends on does).
+  await prepareShots(specs, { motionBlur, targets: shots, bundling: { captureScale, fps, width: renderWidth, height: renderHeight, projectDir } })
   await stampCinematic(shots)
   const root = join(renderDir, CINEMATIC_STILLS_DIR)
   const folderOf = new Map()

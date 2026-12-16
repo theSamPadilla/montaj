@@ -11,7 +11,7 @@ import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
-  look3dOf, look3dQualityOf, scene3dHost, stampCinematic, CinematicUnavailableError, SCENE3D_NATIVE_ENV,
+  look3dOf, look3dQualityOf, scene3dHost, stampCinematic, prepareCinematic, CinematicUnavailableError, SCENE3D_NATIVE_ENV,
 } from '../scene3d-host.js'
 import { captureOptionsFor, chunkEncodeArgs } from '../renderer.js'
 import { keyFields } from '../segment-cache.js'
@@ -96,4 +96,69 @@ test('a cinematic chunk is captured as PNG, one frame per output frame, even for
   assert.equal(args[args.indexOf('-framerate') + 1], '30')
   assert.equal(args[args.indexOf('-c:v') + 1], 'png')
   assert.ok(!args.includes('-vf'))
+})
+
+// §880: a host whose prepare gives every shot of one world (job.world) that world's shot count, which its key reads, and
+// opens one shot through `visit`.
+const PREPARING = `export const version = "p1"
+export function cacheKey(job) { return 'k' + (job.shared ? ';shared=' + job.shared : '') }
+export async function captureChunk() {}
+export async function prepare(specs, { visit, targets, log }) {
+  globalThis.__prep = { ids: specs.map((s) => s.id), targets: targets.map((s) => s.id), opened: await visit(specs[0], () => 'page') }
+  const by = new Map()
+  for (const s of specs) by.set(s.world, (by.get(s.world) ?? 0) + 1)
+  for (const s of specs) if (by.get(s.world) > 1) s.shared = s.world + '/' + by.get(s.world)
+  log('prepared')
+}
+`
+
+test('§880 prepare: every cinematic spec and the targets, visit passed through, keys stamped again', async () => {
+  await withDir(async (dir) => {
+    const p = join(dir, 'prep.mjs')
+    writeFileSync(p, PREPARING)
+    const env = { [SCENE3D_NATIVE_ENV]: p }
+    const specs = [{ id: 'a', cinematic: true, world: 'W' }, { id: 'b', cinematic: true, world: 'W' }, { id: 'c', cinematic: true, world: 'V' }, { id: 'd' }]
+    await stampCinematic(specs, env)
+    assert.deepEqual(specs.map((s) => s.cinematicKey), ['p1|k', 'p1|k', 'p1|k', undefined])
+    const lines = []
+    await prepareCinematic(specs, { visit: async (spec, fn) => `${spec.id}:${fn()}`, targets: [specs[2], specs[3]], log: (m) => lines.push(m), env })
+    assert.deepEqual(globalThis.__prep, { ids: ['a', 'b', 'c'], targets: ['c'], opened: 'a:page' })
+    assert.deepEqual(specs.map((s) => s.cinematicKey), ['p1|k;shared=W/2', 'p1|k;shared=W/2', 'p1|k', undefined])
+    assert.deepEqual(lines, ['prepared'])
+    // targets default to every cinematic spec
+    await prepareCinematic(specs, { visit: async () => null, env, log: () => {} })
+    assert.deepEqual(globalThis.__prep.targets, ['a', 'b', 'c'])
+  })
+})
+
+test('§880 prepare: a host without it, or a project without a cinematic spec, is untouched', async () => {
+  await withDir(async (dir) => {
+    const p = join(dir, 'plain.mjs')
+    writeFileSync(p, HOST('plain'))
+    const specs = [{ id: 'a', cinematic: true }]
+    let visited = false
+    await prepareCinematic(specs, { visit: async () => { visited = true }, env: { [SCENE3D_NATIVE_ENV]: p } })
+    assert.equal(specs[0].cinematicKey, undefined, 'no prepare: nothing stamped here (render.js stamped already)')
+    assert.equal(visited, false)
+    const none = [{ id: 'x' }]
+    assert.equal(await prepareCinematic(none, { visit: async () => { visited = true }, env: {} }), none)
+    assert.equal(visited, false)
+  })
+})
+
+test('§880 prepare: one that throws is logged and the specs are stamped as they are', async () => {
+  await withDir(async (dir) => {
+    const p = join(dir, 'throws.mjs')
+    writeFileSync(p, `export const version = "t"
+export function cacheKey(job) { return 'k' + (job.half ? '-half' : '') }
+export async function captureChunk() {}
+export async function prepare(specs) { specs[0].half = true; throw new Error('no meter') }
+`)
+    const specs = [{ id: 'a', cinematic: true }, { id: 'b', cinematic: true }]
+    const lines = []
+    await prepareCinematic(specs, { visit: async () => null, log: (m) => lines.push(m), env: { [SCENE3D_NATIVE_ENV]: p } })
+    assert.deepEqual(specs.map((s) => s.cinematicKey), ['t|k-half', 't|k'])
+    assert.equal(lines.length, 1)
+    assert.match(lines[0], /cinematic prepare failed, each shot as it is: no meter/)
+  })
 })

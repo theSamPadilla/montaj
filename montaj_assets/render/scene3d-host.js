@@ -30,6 +30,15 @@
  *       scene, its bake, the samples, the renderer and this computer. The 2-frame test remembers the frames it timed
  *       under every cinematic shot's key and, while they all match, answers at once from them times the frames the
  *       project has now. Without it, or with no key for a shot, the test runs every time.
+ *   export async function prepare(specs, { visit, targets, log }): Promise<void>   (optional)
+ *       Once per render, before any chunk is planned or looked up: every cinematic spec of the project, in timeline
+ *       order, and `targets`, the ones this render draws (all of them for an export; the test's or the stills' shots).
+ *       It makes what one shot's frames depend on that other shots change (one exposure for every shot of one world,
+ *       say), opening a shot when it needs its page: `visit(spec, fn)` loads the spec's page exactly as its first chunk's
+ *       is loaded and hands it to `fn({ page, cuts, frameTimes, log })` instead of drawing a frame; it returns fn's
+ *       answer. It may set fields on the specs, which their chunks' jobs carry and which cacheKey reads: the keys are
+ *       stamped again after it (prepareCinematic). An export, the 2-frame test and Cinematic stills all call it, so a
+ *       shot draws the same in all three. One that throws is logged and the render goes on as stamped.
  *   export function segmentFilter(job): string | null   (optional)
  *       An ffmpeg video filter for a cinematic segment's 3D layer once its chunks are joined (renderer.js assemble):
  *       a temporal denoise, say, which has to see across chunk seams. It runs on each shot between the scene's camera
@@ -141,6 +150,24 @@ export async function estimateKeysOf(specs, env = process.env) {
     keys.push(k)
   }
   return keys
+}
+
+/**
+ * §880: the host's prepare (above) over every cinematic spec of `specs`, then their keys stamped again. `targets`: the
+ * specs this render draws (default every cinematic spec). Nothing without a cinematic spec or a host without prepare.
+ * A prepare that throws is logged and the specs are stamped as they are, so the render goes on.
+ */
+export async function prepareCinematic(specs, { visit, targets = null, log: write = (m) => console.error(m), env = process.env } = {}) {
+  const cine = specs.filter((s) => s.cinematic === true)
+  if (!cine.length) return specs
+  const host = await scene3dHost(env)
+  if (!host || typeof host.prepare !== 'function') return specs
+  try {
+    await host.prepare(cine, { visit, targets: (targets ?? cine).filter((s) => s.cinematic === true), log: write })
+  } catch (err) {
+    write(`cinematic prepare failed, each shot as it is: ${err?.message ?? err}`)
+  }
+  return stampCinematic(specs, env)
 }
 
 /**
