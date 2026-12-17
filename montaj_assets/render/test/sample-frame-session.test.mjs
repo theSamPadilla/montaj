@@ -2,11 +2,12 @@
 // A contact sheet of eight 3D times went from about 44 s (a browser, a bundle and a scene load per time) to about 8 s.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createSampleSession, lanesFor, sampleInSessions, scenesAlone, SHEET_LANES } from '../sample-frame.js'
+import { bakeRunning } from '../scene3d.js'
 
 const SCRIPT = new URL('../sample-frame.js', import.meta.url).pathname
 const tick = () => new Promise((r) => setTimeout(r, 5))
@@ -323,6 +324,92 @@ test('sampleInSessions: lanes run side by side, each its own session over a cont
   // each lane takes two neighbours of the order, in that order
   const byLane = made.map((s) => seen.filter(([, id]) => id === s.id).map(([k]) => k))
   assert.deepEqual(byLane, [[7, 6], [5, 4], [3, 2], [1, 0]])
+})
+
+// §899: while a physics bake runs, the bake goes first: one lane draws, and when it lands the others take over half of what is left.
+function yieldRig(count) {
+  const drawn = [], opened = []
+  let baking = true, seq = 0
+  const newSession = () => { const id = seq++; opened.push(id); return { id, abort: async () => {}, close: async () => {} } }
+  const sampleWith = async (k, session) => { drawn.push([k, session.id, baking]); await new Promise((r) => setTimeout(r, 10)); return k }
+  return { drawn, opened, newSession, sampleWith, yields: () => baking, land: () => { baking = false }, args: { count, sampleWith, newSession, lanes: 2, yields: () => baking, yieldOver: 0, yieldPollMs: 2 } }
+}
+
+test('sampleInSessions: while a bake runs only the first lane draws; after it lands both do, every frame once', async () => {
+  const f = yieldRig(40)
+  setTimeout(f.land, 105)
+  const out = await sampleInSessions(f.args)
+  assert.deepEqual(out, [...Array(40).keys()])
+  assert.deepEqual(f.drawn.map(([k]) => k).sort((a, b) => a - b), [...Array(40).keys()])
+  const during = f.drawn.filter(([, , b]) => b), after = f.drawn.filter(([, , b]) => !b)
+  assert.deepEqual([...new Set(during.map(([, lane]) => lane))], [0], 'one lane beside the bake')
+  assert.deepEqual(during.map(([k]) => k), during.map((_, i) => i), 'in order from the first frame')
+  const by = [0, 1].map((lane) => after.filter(([, l]) => l === lane).length)
+  assert.ok(Math.abs(by[0] - by[1]) <= 3, `the rest is shared about evenly, got ${by}`)
+})
+
+test('sampleInSessions: a lane holding back when the bake outlasts the draw leaves it all to the first, and the call still ends', async () => {
+  const f = yieldRig(9)
+  const out = await sampleInSessions({ ...f.args, count: 9, lanes: 3 })
+  assert.deepEqual(out, [...Array(9).keys()])
+  assert.deepEqual(f.drawn.map(([k]) => k), [...Array(9).keys()])
+})
+
+test('sampleInSessions: a bake that starts after the draw did holds the second lane at its next frame', async () => {
+  const drawn = []
+  let baking = false, seq = 0
+  const newSession = () => { const id = seq++; return { id, abort: async () => {}, close: async () => {} } }
+  const sampleWith = async (k, session) => { drawn.push([k, session.id, baking]); await new Promise((r) => setTimeout(r, 10)); return k }
+  setTimeout(() => { baking = true }, 25)
+  const out = await sampleInSessions({ count: 20, sampleWith, newSession, lanes: 2, yields: () => baking, yieldOver: 0, yieldPollMs: 2 })
+  assert.deepEqual(out, [...Array(20).keys()])
+  assert.ok(drawn.some(([, lane, b]) => lane === 1 && !b), 'the second lane drew before the bake')
+  assert.ok(drawn.filter(([, , b]) => b).every(([, lane]) => lane === 0), 'and not beside it')
+})
+
+test('sampleInSessions: a short draw never holds back, and a long one stops holding once it is nearly done', async () => {
+  const draw = async (count) => {
+    const f = yieldRig(count)
+    await sampleInSessions({ ...f.args, yieldOver: 10 })
+    assert.deepEqual(f.drawn.map(([k]) => k).sort((a, b) => a - b), [...Array(count).keys()])
+    return f.drawn
+  }
+  const short = await draw(10)
+  assert.deepEqual([0, 1].map((l) => short.filter(([, lane]) => lane === l).length), [5, 5])
+  const long = await draw(30), first = long.findIndex(([, lane]) => lane === 1)
+  assert.ok(first >= 18 && first <= 22, `the second lane starts with about 10 frames left, started after ${first}`)
+})
+
+test('sampleInSessions: with no bake the lanes keep their own runs, as ever', async () => {
+  const drawn = []
+  let seq = 0
+  const newSession = () => { const id = seq++; return { id, abort: async () => {}, close: async () => {} } }
+  await sampleInSessions({ count: 12, newSession, lanes: 2, yields: () => false, yieldOver: 0, sampleWith: async (k, s) => { drawn.push([k, s.id]); await new Promise((r) => setTimeout(r, s.id ? 15 : 1)); return k } })
+  assert.deepEqual(drawn.filter(([, l]) => l === 0).map(([k]) => k), [0, 1, 2, 3, 4, 5])
+  assert.deepEqual(drawn.filter(([, l]) => l === 1).map(([k]) => k), [6, 7, 8, 9, 10, 11])
+})
+
+test('sampleInSessions: a frame that fails beside a bake still fails the call, with no lane left waiting', async () => {
+  const opened = [], ended = []
+  const newSession = () => { const id = opened.length; opened.push(id); return { id, abort: async () => { ended.push(id) }, close: async () => { ended.push(id) } } }
+  await assert.rejects(sampleInSessions({ count: 8, newSession, lanes: 2, yields: () => true, yieldOver: 0, yieldPollMs: 2, sampleWith: async (k) => { if (k === 1) throw new Error('broken frame'); return k } }), /at 1s: broken frame/)
+  assert.deepEqual([...new Set(ended)].sort(), opened, 'every session ended')
+})
+
+test('bakeRunning: a fresh progress file beside any of the project\'s scenes, never a stale one', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bake-running-')), own = join(dir, 'models', 'bake'), scene = join(dir, 'models', 'scenes', 'sea', 'bake')
+  assert.equal(bakeRunning(dir), false, 'no models')
+  mkdirSync(own, { recursive: true }); mkdirSync(scene, { recursive: true })
+  writeFileSync(join(scene, `${'a'.repeat(32)}.mjbk`), 'x')
+  assert.equal(bakeRunning(dir), false, 'a bake that landed')
+  const at = join(scene, '.progress.g3.4242.tmp')
+  writeFileSync(at, '{}')
+  assert.equal(bakeRunning(dir), true, 'a scene of its own')
+  assert.equal(bakeRunning(dir, Date.now() + 60_000), false, 'left by a crash: a minute without a write')
+  rmSync(at)
+  assert.equal(bakeRunning(dir), false)
+  writeFileSync(join(own, '.progress.g1.4242.tmp'), '{}')
+  assert.equal(bakeRunning(dir), true, "the project's own 3D")
 })
 
 test('a sheet over two overlays in four lanes matches each time sampled alone, pixel for pixel', { skip: !canSample && 'no browser' }, () => {

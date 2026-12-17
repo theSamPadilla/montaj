@@ -29,7 +29,7 @@
  * to the overlay's file), and takes that file's bake the same way (overlayBakeScene).
  */
 import { createHash } from 'crypto'
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'fs'
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'fs'
 import { dirname, join, resolve, sep } from 'path'
 import { trackItems } from './project-tracks.js'
 
@@ -387,6 +387,22 @@ function physicsBakeOf(sceneFile, key, { exists, readBytes, log }) {
   if (b64.length === 0) return null
   if (stamp !== null) bakeTexts.set(file, { stamp, b64 })
   return b64
+}
+
+/** While the app bakes a scene it keeps `bake/.progress.g<n>.<pid>.tmp` beside the scene's file, written at least every few seconds. */
+const BAKE_PROGRESS = /^\.progress\.g\d+\.\d+\.tmp$/
+const BAKE_PROGRESS_FRESH_MS = 10_000
+
+/**
+ * §899: whether a physics bake of one of the project's scenes is running now. One quiet for BAKE_PROGRESS_FRESH_MS doesn't
+ * count: a crash left it, or the bake is in a long step of its own, and then nothing waits for it.
+ */
+export function bakeRunning(projectDir, now = Date.now()) {
+  const models = join(projectDir, 'models'), dirs = [join(models, 'bake')]
+  try { for (const name of readdirSync(join(models, 'scenes'))) dirs.push(join(models, 'scenes', name, 'bake')) } catch { /* no scenes */ }
+  return dirs.some((dir) => {
+    try { return readdirSync(dir).some((f) => BAKE_PROGRESS.test(f) && now - statSync(join(dir, f)).mtimeMs < BAKE_PROGRESS_FRESH_MS) } catch { return false }
+  })
 }
 
 /** Where a scene file's frames file is: `bake/<key>.fx` beside its bake (the Montaj app's; its fires). */
