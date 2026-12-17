@@ -330,7 +330,7 @@ setTimeout(() => __mountDone(), 5000)
   const bakeOpen  = bakeGeometry ? '<div style={__bakeStyle(frame)}>' : ''
   const bakeClose = bakeGeometry ? '</div>' : ''
   return `
-import React, { useState${awaitMount ? ', useLayoutEffect' : ''} } from 'react'
+import React, { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import { makeOverlayGlobals, drawThreeFrame, threeCaptureCheck, averageThreeFrames } from 'montaj-overlay-runtime'
@@ -380,7 +380,7 @@ function App() {
   __setFrame = setFrame
   __setEpoch = setEpoch
   window.frame = frame  // keep global in sync with React state during render
-${awaitMount ? '  useLayoutEffect(() => { __mountDone() }, [])\n' : ''}  return (
+${awaitMount ? '  React.useLayoutEffect(() => { __mountDone() }, [])\n' : ''}  return (
     <div style={{ position: 'absolute', inset: 0 }}>
       ${bakeOpen}<Component
         key={epoch}
