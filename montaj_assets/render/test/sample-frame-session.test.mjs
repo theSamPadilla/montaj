@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { createSampleSession, lanesFor, sampleInSessions, scenesAlone, SHEET_LANES } from '../sample-frame.js'
+import { createSampleSession, lanesFor, runComposite, sampleInSessions, scenesAlone, SHEET_LANES } from '../sample-frame.js'
 
 const SCRIPT = new URL('../sample-frame.js', import.meta.url).pathname
 const tick = () => new Promise((r) => setTimeout(r, 5))
@@ -395,4 +395,19 @@ test('sampleInSessions: a lane that fails waits for the other lanes to close the
   }
   await assert.rejects(sampleInSessions({ count: 6, sampleWith, newSession, lanes: 3 }), /at 0s: broken frame/)
   assert.ok(made.every((s) => s.closed), made.map((s) => `${s.id}:${s.closed}`).join(' '))
+})
+
+test('runComposite leaves the process free while ffmpeg runs, and reports as spawnSync does', async () => {
+  const node = { command: process.execPath }
+  let ticks = 0
+  const timer = setInterval(() => { ticks += 1 }, 10)
+  const ok = await runComposite(['-e', 'setTimeout(() => {}, 300)'], node)
+  clearInterval(timer)
+  assert.deepEqual(ok, { status: 0, stderr: '' })
+  assert.ok(ticks > 0, 'nothing else ran while it composited: the other lanes wait')
+  assert.deepEqual(await runComposite(['-e', 'process.stderr.write("bad graph"); process.exitCode = 3'], node), { status: 3, stderr: 'bad graph' })
+  const missing = await runComposite([], { command: '/nonexistent/ffmpeg' })
+  assert.equal(missing.status, null)
+  assert.match(missing.stderr, /ENOENT/)
+  assert.equal((await runComposite(['-e', 'setTimeout(() => {}, 20000)'], { ...node, timeoutMs: 200 })).status, null)
 })

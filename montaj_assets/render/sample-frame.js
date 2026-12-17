@@ -32,7 +32,7 @@ import puppeteer from 'puppeteer'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, copyFileSync, rmSync, renameSync } from 'fs'
 import { resolve, join, dirname, basename, extname } from 'path'
 import { fileURLToPath } from 'url'
-import { spawnSync } from 'child_process'
+import { spawn, spawnSync } from 'child_process'
 import { tmpdir } from 'os'
 import { createHash } from 'crypto'
 import { createInterface } from 'readline'
@@ -2247,8 +2247,10 @@ async function sampleFrameAt({
   // The masks are files the composite reads as inputs: write them first.
   await Promise.all(maskJobs.map((job) => writeItemMask(job)))
 
-  // Write output PNG
+  // Write output PNG, under this frame's own name first: the composite no longer holds the process, so a frame given up
+  // on (sampleInSessions' timeout) can still be compositing while the same time is sampled again to the same outPath.
   mkdirSync(dirname(outPath), { recursive: true })
+  const composited = join(workDir, `composite${extname(outPath) || '.png'}`)
 
   const ffmpegArgs = [
     '-y', '-v', 'error',
@@ -2257,7 +2259,7 @@ async function sampleFrameAt({
     '-map', videoLabel,
     '-frames:v', '1',
     '-update', '1',
-    outPath,
+    composited,
   ]
 
   log(`compositing frame (${actualWidth}×${actualHeight})`)
@@ -2266,10 +2268,7 @@ async function sampleFrameAt({
   let compResult
   const script = externalizeFilterGraph(ffmpegArgs, workDir)
   try {
-    compResult = spawnSync(FFMPEG, script.args, {
-      encoding: 'utf8',
-      timeout: 120_000,
-    })
+    compResult = await runComposite(script.args)
   } finally {
     script.cleanup()
   }
@@ -2277,6 +2276,7 @@ async function sampleFrameAt({
   if (compResult.status !== 0) {
     throw new Error(`ffmpeg composite failed:\n${ffmpegErrorTail(compResult.stderr)}`)
   }
+  placeFile(composited, outPath)
 
   // Cleanup temp files
   try { rmSync(workDir, { recursive: true, force: true }) } catch {}
@@ -2387,6 +2387,26 @@ export async function sampleScenes({ projectJson, scene, times, outPaths, sdrCur
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * One ffmpeg run, as spawnSync reports it ({ status, stderr }), without holding the process: a call samples its frames
+ * in lanes side by side, and a blocking composite stopped every lane for its length.
+ */
+export function runComposite(args, { command = FFMPEG, timeoutMs = 120_000 } = {}) {
+  return new Promise((done) => {
+    const proc = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'], timeout: timeoutMs })
+    let stderr = ''
+    proc.stderr.setEncoding('utf8')
+    proc.stderr.on('data', (d) => { stderr += d })
+    proc.on('error', (err) => done({ status: null, stderr: stderr || err.message }))
+    proc.on('close', (status) => done({ status, stderr }))
+  })
+}
+
+/** Move a finished file into place; a copy when the two are on different disks. */
+function placeFile(from, to) {
+  try { renameSync(from, to) } catch { copyFileSync(from, to) }
+}
 
 /**
  * Resolve the best available cached file for `src` (audioclean > normalized >
