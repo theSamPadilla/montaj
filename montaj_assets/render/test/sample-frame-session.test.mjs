@@ -326,58 +326,63 @@ test('sampleInSessions: lanes run side by side, each its own session over a cont
   assert.deepEqual(byLane, [[7, 6], [5, 4], [3, 2], [1, 0]])
 })
 
-// §899: while a physics bake runs, the bake goes first: one lane draws, and when it lands the others take over half of what is left.
-function yieldRig(count) {
-  const drawn = [], opened = []
-  let baking = true, seq = 0
-  const newSession = () => { const id = seq++; opened.push(id); return { id, abort: async () => {}, close: async () => {} } }
-  const sampleWith = async (k, session) => { drawn.push([k, session.id, baking]); await new Promise((r) => setTimeout(r, 10)); return k }
-  return { drawn, opened, newSession, sampleWith, yields: () => baking, land: () => { baking = false }, args: { count, sampleWith, newSession, lanes: 2, yields: () => baking, yieldOver: 0, yieldPollMs: 2 } }
+// §899: while a physics bake runs, the bake goes first: every lane but the first rests after each frame.
+function yieldRig(count, { baking = true, ms = 12 } = {}) {
+  const drawn = [], opened = [], ended = [], state = { baking }
+  const newSession = () => { const id = opened.length; opened.push(id); return { id, abort: async () => { ended.push(id) }, close: async () => { ended.push(id) } } }
+  const sampleWith = async (k, session) => { drawn.push({ k, lane: session.id, baking: state.baking }); await new Promise((r) => setTimeout(r, ms)); return k }
+  return { drawn, opened, ended, state, args: { count, sampleWith, newSession, lanes: 2, yields: () => state.baking, yieldOver: 0, yieldPollMs: 2 } }
 }
+const perLane = (drawn, lanes = 2) => Array.from({ length: lanes }, (_, l) => drawn.filter((d) => d.lane === l).map((d) => d.k))
+const all = (n) => [...Array(n).keys()]
 
-test('sampleInSessions: while a bake runs only the first lane draws; after it lands both do, every frame once', async () => {
-  const f = yieldRig(40)
-  setTimeout(f.land, 105)
-  const out = await sampleInSessions(f.args)
-  assert.deepEqual(out, [...Array(40).keys()])
-  assert.deepEqual(f.drawn.map(([k]) => k).sort((a, b) => a - b), [...Array(40).keys()])
-  const during = f.drawn.filter(([, , b]) => b), after = f.drawn.filter(([, , b]) => !b)
-  assert.deepEqual([...new Set(during.map(([, lane]) => lane))], [0], 'one lane beside the bake')
-  assert.deepEqual(during.map(([k]) => k), during.map((_, i) => i), 'in order from the first frame')
-  const by = [0, 1].map((lane) => after.filter(([, l]) => l === lane).length)
-  assert.ok(Math.abs(by[0] - by[1]) <= 3, `the rest is shared about evenly, got ${by}`)
+test('sampleInSessions: beside a bake the second lane draws about two frames to the first lane\'s three, every frame once', async () => {
+  const f = yieldRig(60)
+  assert.deepEqual(await sampleInSessions(f.args), all(60))
+  assert.deepEqual(f.drawn.map((d) => d.k).sort((a, b) => a - b), all(60))
+  const until = f.drawn.findIndex((d) => d.k === 29), [a, b] = perLane(f.drawn.slice(0, until)).map((x) => x.length) // while both are in their own runs
+  assert.ok(b / a > 0.5 && b / a < 0.85, `expected about 0.67, got ${b} to ${a}`)
 })
 
-test('sampleInSessions: a lane holding back when the bake outlasts the draw leaves it all to the first, and the call still ends', async () => {
-  const f = yieldRig(9)
-  const out = await sampleInSessions({ ...f.args, count: 9, lanes: 3 })
-  assert.deepEqual(out, [...Array(9).keys()])
-  assert.deepEqual(f.drawn.map(([k]) => k), [...Array(9).keys()])
+test('sampleInSessions: when the bake lands the second lane draws at full speed, and the lane that runs out first helps it', async () => {
+  const f = yieldRig(60)
+  setTimeout(() => { f.state.baking = false }, 200)
+  assert.deepEqual(await sampleInSessions(f.args), all(60))
+  const [first, second] = perLane(f.drawn)
+  assert.ok(Math.abs(first.length - second.length) < 12, `shared, got ${first.length} and ${second.length}`)
+  assert.ok(first.some((k) => k >= 30), 'the first lane took over part of the second lane\'s run')
+  for (const run of [first, second]) assert.deepEqual(run, [...run].sort((a, b) => a - b), 'a lane only goes forward in time')
+  assert.deepEqual(f.drawn.map((d) => d.k).sort((a, b) => a - b), all(60))
 })
 
-test('sampleInSessions: a bake that starts after the draw did holds the second lane at its next frame', async () => {
-  const drawn = []
-  let baking = false, seq = 0
-  const newSession = () => { const id = seq++; return { id, abort: async () => {}, close: async () => {} } }
-  const sampleWith = async (k, session) => { drawn.push([k, session.id, baking]); await new Promise((r) => setTimeout(r, 10)); return k }
-  setTimeout(() => { baking = true }, 25)
-  const out = await sampleInSessions({ count: 20, sampleWith, newSession, lanes: 2, yields: () => baking, yieldOver: 0, yieldPollMs: 2 })
-  assert.deepEqual(out, [...Array(20).keys()])
-  assert.ok(drawn.some(([, lane, b]) => lane === 1 && !b), 'the second lane drew before the bake')
-  assert.ok(drawn.filter(([, , b]) => b).every(([, lane]) => lane === 0), 'and not beside it')
+test('sampleInSessions: a bake that starts after the draw did slows the second lane from its next frame', async () => {
+  const f = yieldRig(60, { baking: false })
+  setTimeout(() => { f.state.baking = true }, 130)
+  assert.deepEqual(await sampleInSessions(f.args), all(60))
+  const before = perLane(f.drawn.filter((d) => !d.baking)).map((x) => x.length)
+  assert.ok(Math.abs(before[0] - before[1]) <= 1, `level before the bake, got ${before}`)
+  const beside = perLane(f.drawn.slice(0, f.drawn.findIndex((d) => d.k === 29)).filter((d) => d.baking)).map((x) => x.length)
+  assert.ok(beside[1] < beside[0], `slower beside it, got ${beside}`)
 })
 
-test('sampleInSessions: a short draw never holds back, and a long one stops holding once it is nearly done', async () => {
-  const draw = async (count) => {
-    const f = yieldRig(count)
-    await sampleInSessions({ ...f.args, yieldOver: 10 })
-    assert.deepEqual(f.drawn.map(([k]) => k).sort((a, b) => a - b), [...Array(count).keys()])
-    return f.drawn
-  }
-  const short = await draw(10)
-  assert.deepEqual([0, 1].map((l) => short.filter(([, lane]) => lane === l).length), [5, 5])
-  const long = await draw(30), first = long.findIndex(([, lane]) => lane === 1)
-  assert.ok(first >= 18 && first <= 22, `the second lane starts with about 10 frames left, started after ${first}`)
+test('sampleInSessions: the first picture never waits for a rest, and a rest ends when the bake lands', async () => {
+  const f = yieldRig(8, { ms: 1 })
+  const slowFirst = async (k, session) => { f.drawn.push({ k, lane: session.id }); await new Promise((r) => setTimeout(r, k === 4 ? 1000 : 1)); return k }
+  setTimeout(() => { f.state.baking = false }, 1020)
+  const t0 = performance.now()
+  assert.deepEqual(await sampleInSessions({ ...f.args, sampleWith: slowFirst }), all(8))
+  assert.ok(f.drawn.findIndex((d) => d.k === 4) <= 1, 'the second lane opens at once')
+  assert.ok(performance.now() - t0 < 1450, 'a rest of 500 ms was cut short')
+})
+
+test('sampleInSessions: a short draw never rests, and a long one stops resting once it is nearly done', async () => {
+  const short = yieldRig(10)
+  await sampleInSessions({ ...short.args, yieldOver: 10 })
+  assert.deepEqual(perLane(short.drawn), [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]])
+  const long = yieldRig(60)
+  await sampleInSessions({ ...long.args, yieldOver: 59 })
+  const [a, b] = perLane(long.drawn).map((x) => x.length)
+  assert.ok(Math.abs(a - b) <= 2, `one frame in, nothing rests any more, got ${a} and ${b}`)
 })
 
 test('sampleInSessions: with no bake the lanes keep their own runs, as ever', async () => {
@@ -389,11 +394,10 @@ test('sampleInSessions: with no bake the lanes keep their own runs, as ever', as
   assert.deepEqual(drawn.filter(([, l]) => l === 1).map(([k]) => k), [6, 7, 8, 9, 10, 11])
 })
 
-test('sampleInSessions: a frame that fails beside a bake still fails the call, with no lane left waiting', async () => {
-  const opened = [], ended = []
-  const newSession = () => { const id = opened.length; opened.push(id); return { id, abort: async () => { ended.push(id) }, close: async () => { ended.push(id) } } }
-  await assert.rejects(sampleInSessions({ count: 8, newSession, lanes: 2, yields: () => true, yieldOver: 0, yieldPollMs: 2, sampleWith: async (k) => { if (k === 1) throw new Error('broken frame'); return k } }), /at 1s: broken frame/)
-  assert.deepEqual([...new Set(ended)].sort(), opened, 'every session ended')
+test('sampleInSessions: a frame that fails beside a bake still fails the call, and every session ends', async () => {
+  const f = yieldRig(8)
+  await assert.rejects(sampleInSessions({ ...f.args, sampleWith: async (k) => { if (k === 1) throw new Error('broken frame'); return k } }), /at 1s: broken frame/)
+  assert.deepEqual([...new Set(f.ended)].sort(), f.opened)
 })
 
 test('bakeRunning: a fresh progress file beside any of the project\'s scenes, never a stale one', () => {

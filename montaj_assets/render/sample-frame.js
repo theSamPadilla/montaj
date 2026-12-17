@@ -241,6 +241,8 @@ export const SESSION_CLOSE_CAP_MS = 10_000
 export const SHEET_LANES = 4
 /** §899: a draw with more frames than this to go gives way to a physics bake (sampleInSessions). */
 export const YIELD_OVER = 40
+/** §899: how long a lane giving way rests after a frame, as a share of the time that frame took. */
+export const YIELD_REST = 0.5
 /** The lanes for `count` frames: one per three frames, at least 1, at most SHEET_LANES. */
 export const lanesFor = (count) => Math.min(SHEET_LANES, Math.max(1, Math.floor(count / 3)))
 /**
@@ -795,10 +797,11 @@ export function frameErrorCode(err) {
  * new session. Only a frame that fails alone too fails the call, named by `label(k)` seconds. Results by index.
  * With `keepGoing`, a frame that fails alone fails only itself (§668): its result is `{ error }`, the error named by
  * its time, and the frames after it are sampled as usual.
- * §899: while `yields()` (a physics bake is running, bakeRunning) and more than `yieldOver` frames are left, only the first lane
- * draws: the others hold before their next frame, so the bake beside them is not slowed. A short draw (a sheet, a short shot) is
- * over before it costs a bake anything that shows, and one lane would only make it late. The first lane takes over a held lane's run when its own is done, and a lane
- * that goes on again takes the back half of the longest run left. With nothing to yield to, each lane keeps its own run.
+ * §899: while `yields()` (a physics bake is running, bakeRunning) and more than `yieldOver` frames are left, the bake goes
+ * first: every lane but the first rests after each frame, YIELD_REST of the time that frame took, so the bake beside them is
+ * not slowed. One lane alone would finish the draw too late. A short draw (a sheet, a short shot) never rests: it is over
+ * before it costs a bake anything that shows. A lane that has run out then takes the back half of a resting lane's run, so
+ * they end together; it only ever goes forward in time. With nothing to yield to, each lane keeps its own run.
  */
 export async function sampleInSessions({ count, sampleWith, order = [...Array(count).keys()], label = (k) => k, newSession = () => createSampleSession(), frameTimeoutMs = SESSION_FRAME_TIMEOUT_MS, lanes = 1, keepGoing = false, yields = null, yieldOver = YIELD_OVER, yieldPollMs = 250 }) {
   const out = new Array(count)
@@ -810,8 +813,8 @@ export async function sampleInSessions({ count, sampleWith, order = [...Array(co
   // PL89f: every lane settles (and closes its session) before a failure propagates, so none is left open.
   // Without keepGoing the first failure stops every lane from drawing another frame.
   let halted = false
-  const held = new Set()
-  let shared = false // a lane has held once: from then on a lane with nothing left helps the others
+  const began = runs.map(() => 0) // when each lane's last frame began; 0 before its first
+  let rested = false // a lane has rested: from then on a lane that has run out helps the ones after it
   const settled = await Promise.allSettled(runs.map((_, lane) => sampleLane(lane)))
   const failed = settled.find((r) => r.status === 'rejected')
   if (failed) throw failed.reason
@@ -820,14 +823,15 @@ export async function sampleInSessions({ count, sampleWith, order = [...Array(co
   /** The lane's next frame, or undefined when there is none. */
   async function nextOf(lane) {
     const giveWay = () => runs.reduce((n, r) => n + r.length, 0) > yieldOver && yields()
-    if (lane > 0 && yields && giveWay()) {
-      held.add(lane); shared = true
-      while (!halted && giveWay()) await new Promise((r) => setTimeout(r, yieldPollMs))
-      held.delete(lane)
+    if (lane > 0 && began[lane] && runs[lane].length && yields && giveWay()) {
+      rested = true
+      const now = performance.now(), until = now + (now - began[lane]) * YIELD_REST
+      for (let left; !halted && (left = until - performance.now()) > 0 && giveWay();) await new Promise((r) => setTimeout(r, Math.min(left, yieldPollMs)))
     }
-    if (!runs[lane].length && shared) {
-      const from = runs.reduce((a, r, i) => (r.length > runs[a].length ? i : a), 0)
-      runs[lane] = runs[from].splice(held.has(from) ? 0 : Math.ceil(runs[from].length / 2))
+    if (!runs[lane].length && rested) {
+      let from = lane
+      for (let i = lane + 1; i < runs.length; i++) if (runs[i].length > runs[from].length) from = i
+      if (from !== lane) runs[lane] = runs[from].splice(Math.floor(runs[from].length / 2))
     }
     return halted ? undefined : runs[lane].shift()
   }
@@ -836,6 +840,7 @@ export async function sampleInSessions({ count, sampleWith, order = [...Array(co
     let session = newSession()
     try {
       for (let k; (k = await nextOf(lane)) !== undefined;) {
+        began[lane] = performance.now()
         let timer
         const inSession = Promise.resolve().then(() => sampleWith(k, session))
         inSession.catch(() => {}) // past the timeout its failure is no one's
