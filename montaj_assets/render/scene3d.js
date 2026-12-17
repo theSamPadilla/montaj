@@ -286,23 +286,38 @@ function packInline(sceneData) {
   return { packed: { pieces: { v: PIECES_V, meshes: out.meshes, textures: out.textures }, ...sceneData, model, ...(sceneData.scene !== undefined ? { scene } : {}) }, repeats: out.repeats }
 }
 
-const piecesByStage = new Map()
-/**
- * Whether the stage fills a packed scene: its header (the first three lines) says "SCENE_PIECES v1" (the Montaj app's scene
- * stage from engine 46). Read once per stage file and version. An unreadable stage is no.
- */
-export function stageTakesPieces(stage) {
+const headByStage = new Map()
+/** A stage file's header (its first three lines), read once per file and version; '' when it cannot be read. */
+function stageHeader(stage) {
   let key
-  try { const st = statSync(stage); key = `${stage}:${st.size}:${st.mtimeMs}` } catch { return false }
-  if (piecesByStage.has(key)) return piecesByStage.get(key)
+  try { const st = statSync(stage); key = `${stage}:${st.size}:${st.mtimeMs}` } catch { return '' }
+  if (headByStage.has(key)) return headByStage.get(key)
   let head = ''
   try {
     const fd = openSync(stage, 'r')
     try { const b = Buffer.alloc(8192); head = b.subarray(0, readSync(fd, b, 0, b.length, 0)).toString('utf8') } finally { closeSync(fd) }
   } catch { head = '' }
-  const yes = /SCENE_PIECES v1\b/.test(head.split('\n').slice(0, 3).join('\n'))
-  piecesByStage.set(key, yes)
-  return yes
+  head = head.split('\n').slice(0, 3).join('\n')
+  headByStage.set(key, head)
+  return head
+}
+
+/**
+ * Whether the stage fills a packed scene: its header says "SCENE_PIECES v1" (the Montaj app's scene stage from engine 46).
+ * An unreadable stage is no.
+ */
+export function stageTakesPieces(stage) {
+  return /SCENE_PIECES v1\b/.test(stageHeader(stage))
+}
+
+/**
+ * Whether `componentPath` is the host's own 3D stage and its header says "SCENE_READY v1": each frame it draws waits for
+ * everything the stage loads, so its page needs no idle wait after it has loaded, and it uses no icon, so its page is built
+ * without the icon packages. Any other overlay is no, whatever its header says: nothing is known about what it loads.
+ */
+export function isReadyStage(componentPath, { env = process.env } = {}) {
+  const stage = env[SCENE3D_STAGE_ENV]
+  return typeof stage === 'string' && stage !== '' && resolve(stage) === resolve(componentPath) && /SCENE_READY v1\b/.test(stageHeader(stage))
 }
 
 const readText = (f) => readFileSync(f, 'utf8')

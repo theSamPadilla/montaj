@@ -58,6 +58,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
  *   fonts.googleapis.com. Unset (the default, and every OSS caller) ⇒ the page is
  *   byte-identical to before. See `vendoredFontsHref` for the shape and the why.
  * @param {boolean} [opts.stubIcons]  Leave the icon packages out of the bundle (an exported page whose overlay uses none).
+ * @param {boolean} [opts.awaitMount]  The first frame waits for the overlay's mount: for a page opened without an idle wait.
  * @param {string} [opts.projectDir]
  *   The project's directory, a root of the read boundary (overlay-build.js).
  * @returns {Promise<{ htmlPath: string, workDir: string, inputs: string[],
@@ -73,7 +74,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 // keyframes only `scale` at its static size. Left undefined, they drop out of
 // the bake's JSON and geometryAt falls back to the animated `scale`, exactly as
 // the preview does.
-export async function bundleComponent({ componentPath, props, fps, durationFrames, width, height, offsetX = 0, offsetY = 0, scale = 1, scaleX, scaleY, rotation = 0, opacity = 1, keyframes = null, opaque = false, googleFonts = [], fontsBaseDir = '', projectDir = null, stubIcons = false }) {
+export async function bundleComponent({ componentPath, props, fps, durationFrames, width, height, offsetX = 0, offsetY = 0, scale = 1, scaleX, scaleY, rotation = 0, opacity = 1, keyframes = null, opaque = false, googleFonts = [], fontsBaseDir = '', projectDir = null, stubIcons = false, awaitMount = false }) {
   const id      = randomBytes(8).toString('hex')
   const workDir = join(tmpdir(), `montaj-bundle-${id}`)
   mkdirSync(workDir, { recursive: true })
@@ -105,7 +106,7 @@ export async function bundleComponent({ componentPath, props, fps, durationFrame
   // §734: big props (a 3D shot's scene) go into the page, not the bundle.
   const propsJson = shimPropsJson(props)
   const propsInPage = Buffer.byteLength(propsJson) >= PROPS_IN_PAGE_MIN_BYTES
-  writeFileSync(shimPath, generateShim(componentPath, props, fps, durationFrames, bakeGeometry, { propsJson, propsInPage }))
+  writeFileSync(shimPath, generateShim(componentPath, props, fps, durationFrames, bakeGeometry, { propsJson, propsInPage, awaitMount }))
 
   // Same resolution as every other overlay bundle (overlay-build.js): the
   // carousel renderer and the editor preview (preview-bundle.js) share these
@@ -274,7 +275,7 @@ export function withPropsDataBlock(html, json) {
 // Exported for test/shim-bake.test.mjs only — nothing else calls it directly.
 // The byte-identity of the un-baked shim is a hard contract, and the only way to
 // pin a contract about generated SOURCE is to read the source.
-export function generateShim(componentPath, props, fps, durationFrames, bakeGeometry = null, { propsJson = null, propsInPage = false } = {}) {
+export function generateShim(componentPath, props, fps, durationFrames, bakeGeometry = null, { propsJson = null, propsInPage = false, awaitMount = false } = {}) {
   // `fps` and `durationFrames` are the only values interpolated RAW into the
   // generated JS (everything else goes through JSON.stringify, which quotes and
   // escapes). They originate in project.json — `settings.fps || 30` in
@@ -314,10 +315,21 @@ function __bakeStyle(f) {
 }
 `
     : ''
+  // awaitMount: the first __setFrame waits until React has put the overlay on the page. React mounts in a task of its own, and a
+  // frame set before it finds no canvas to wait for and would be captured empty. A page opened with an idle wait is mounted long
+  // before its first frame; without one only the font wait below happens to outlast the mount, which is no promise. An error ends
+  // the wait (the caller reads the page's errors), and so do 5 s.
+  const mountDecls = awaitMount
+    ? `let __mountDone
+const __mounted = new Promise(resolve => { __mountDone = resolve })
+window.addEventListener('error', () => __mountDone())
+setTimeout(() => __mountDone(), 5000)
+`
+    : ''
   const bakeOpen  = bakeGeometry ? '<div style={__bakeStyle(frame)}>' : ''
   const bakeClose = bakeGeometry ? '</div>' : ''
   return `
-import React, { useState } from 'react'
+import React, { useState${awaitMount ? ', useLayoutEffect' : ''} } from 'react'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import { makeOverlayGlobals, drawThreeFrame, threeCaptureCheck, averageThreeFrames } from 'montaj-overlay-runtime'
@@ -348,7 +360,7 @@ __propsBlock.remove()`
 window.props       = __props
 window.frame       = 0
 
-${bakeDecls}let __setFrame
+${bakeDecls}${mountDecls}let __setFrame
 let __setEpoch
 
 // Set whenever a webfont finishes loading; __setFrame clears it by remounting
@@ -367,7 +379,7 @@ function App() {
   __setFrame = setFrame
   __setEpoch = setEpoch
   window.frame = frame  // keep global in sync with React state during render
-  return (
+${awaitMount ? '  useLayoutEffect(() => { __mountDone() }, [])\n' : ''}  return (
     <div style={{ position: 'absolute', inset: 0 }}>
       ${bakeOpen}<Component
         key={epoch}
@@ -453,7 +465,7 @@ function __remount() {
   __setEpoch?.(e => e + 1)
 }
 window.__setFrame = async (n) => {
-  await __waitForFonts()
+${awaitMount ? '  await __mounted\n' : ''}  await __waitForFonts()
   window.frame = n  // update global before React re-renders
   flushSync(() => {
     __setFrame?.(n)

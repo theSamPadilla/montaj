@@ -69,7 +69,7 @@ import { writeItemMask } from './item-mask.js'
 import { resolveAt, sourceWindow, opaqueReplacesPicture, isFullCanvasPlacement, opacityAt, maskAt, blendModeOf, blurOf, blurTypeOf, blurAngleOf, blurCenterOf, trackLayerPositions, RESOLVER_VERSION } from '@bycrux/timeline-core'
 import { enabledTrackItems, trackItems, withEnabledItemTracks } from './project-tracks.js'
 import { captionOverlayFields } from './caption-spec.js'
-import { materializeScene3d, Scene3dError, SCENE3D_SRC, isScene3dItem } from './scene3d.js'
+import { materializeScene3d, Scene3dError, SCENE3D_SRC, isReadyStage, isScene3dItem } from './scene3d.js'
 import { SCENE3D_MAX_WORKERS } from './memory.js'
 import { resolveProjectSrc, resolveDerivedSrc } from './project-paths.js'
 
@@ -855,6 +855,9 @@ export async function sampleInSessions({ count, sampleWith, order = [...Array(co
  * open; without one it is this page's own, and the caller closes it. On a failure what it opened is closed.
  */
 async function openOverlayPage({ componentPath, props, fps, effectiveDuration, width, height, googleFonts, projectDir, session = null, deviceScaleFactor = 1 }) {
+  // The host's own 3D stage that says it is ready by itself (scene3d.js isReadyStage): about 1.6 s of a new page's 2 to 3 s
+  // was building icons it never uses and waiting out a quiet half second after it had loaded.
+  const readyStage = isReadyStage(componentPath) && !(googleFonts && googleFonts.length)
   const { htmlPath, workDir, inputs: bundleInputs, boundary, needsGoogleFonts } = await bundleComponent({
     componentPath,
     props,
@@ -865,6 +868,8 @@ async function openOverlayPage({ componentPath, props, fps, effectiveDuration, w
     googleFonts,
     fontsBaseDir: MONTAJ_FONTS_DIR,
     projectDir,
+    stubIcons: readyStage,
+    awaitMount: readyStage,
   })
   // Record mtimes now, right after the bundle. A file edited DURING the bundle
   // (after esbuild read it, before this stat) is recorded with its new mtime
@@ -914,8 +919,8 @@ async function openOverlayPage({ componentPath, props, fps, effectiveDuration, w
 
     // networkidle0 is critical for font loading — fonts are not loaded until
     // React commits to DOM, and we need the woff2 fetches to complete before
-    // we measure text layout.
-    await page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' })
+    // we measure text layout. A ready stage has no page font and holds each frame for what it loads itself.
+    await page.goto(toFileHref(htmlPath), { waitUntil: readyStage ? 'load' : 'networkidle0' })
 
     // Verify the component mounted
     const ready = await page.evaluate(() => typeof window.__setFrame === 'function')
