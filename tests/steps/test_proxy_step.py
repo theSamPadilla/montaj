@@ -101,8 +101,9 @@ def test_proxy_endpoint_missing_input_400(client):
     assert resp.json()["detail"]["error"] == "missing_input"
 
 
-def test_proxy_endpoint_job_lifecycle(client, test_video, tmp_path):
+def test_proxy_endpoint_job_lifecycle(client, test_video, tmp_path, monkeypatch):
     """POST /api/proxy -> 202 + job_id -> poll GET /api/steps/jobs/{id} -> done."""
+    monkeypatch.setenv("MONTAJ_WORKSPACE_DIR", str(tmp_path))  # `out` is written only inside the workspace
     out = tmp_path / "endpoint_proxy.mp4"
     resp = client.post("/api/proxy", json={"input": str(test_video), "out": str(out)})
     assert resp.status_code == 202, resp.text

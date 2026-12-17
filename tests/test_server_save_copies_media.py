@@ -375,11 +375,15 @@ def test_relative_src_is_left_alone(this, other, ws, monkeypatch):
 def test_non_string_src_is_left_alone(this):
     pid, folder = this
     resp = _put(pid, tracks=_tracks(_video("clip-0", None), _image("img-0", 7)),
-                assets=[{"id": "asset-0", "src": ["x"]}], audio={"tracks": [{"id": "a", "src": {"p": 1}}]})
+                assets=[{"id": "asset-0", "src": ["x"]}])
     assert resp.status_code == 200, resp.text
     items = _items(folder)
     assert items[0]["src"] is None and items[1]["src"] == 7
     assert "copied" not in resp.json()
+    # an audio track is stricter: its src must be a path, or nothing is saved (§559)
+    resp = _put(pid, tracks=_tracks(_video("clip-1", None)), audio={"tracks": [{"id": "a", "src": {"p": 1}}]})
+    assert resp.status_code == 400 and resp.json()["detail"]["error"] == "invalid_audio_tracks", resp.text
+    assert _items(folder)[0]["id"] == "clip-0"
 
 
 # ---------------------------------------------------------------------------
@@ -1845,9 +1849,18 @@ def test_a_delete_starting_during_a_copy_stops_it_before_it_is_named_or_recorded
 
 
 def test_a_delete_whose_folder_is_not_empty_yet_is_tried_again(this, monkeypatch):
-    """An entry landed in the folder while it was being removed (a copy, any
-    writer): the delete tries again rather than leaving half a project."""
+    """A folder that can't be moved aside is removed in place (§682). An entry
+    landed in it while it was being removed (a copy, any writer): the delete
+    tries again rather than leaving half a project."""
     pid, folder = this
+    move = os.rename
+
+    def stuck(src, dst, *a, **k):
+        if Path(src) == folder:
+            raise OSError(errno.EBUSY, "Resource busy", str(src))
+        return move(src, dst, *a, **k)
+
+    monkeypatch.setattr(projects_mod.os, "rename", stuck)
     real = projects_mod.rmtree_force
     calls = []
 

@@ -14,7 +14,6 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import sys
 import uuid
 from pathlib import Path
@@ -573,22 +572,26 @@ def test_delete_kills_the_download_before_removing_the_folder(tmp_path, monkeypa
     _write_project(project_dir, pid)
     procs = _stub_spawn_sleeper(monkeypatch)
 
-    real_rmtree = shutil.rmtree
+    # §682: a delete moves the folder aside in one step, then removes it in the background: the download is dead before the move
+    monkeypatch.setenv("MONTAJ_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setattr(projects_mod, "get_project_dir", lambda _pid: project_dir)
+    real_rename = os.rename
     seen = {}
 
-    def spy_rmtree(path, *args, **kwargs):
-        if Path(path) == project_dir:
+    def spy_rename(src, dst, *args, **kwargs):
+        if Path(src) == project_dir:
             seen["returncode"] = procs[0].returncode
             seen["alive"] = pid_alive(procs[0].pid)
-        return real_rmtree(path, *args, **kwargs)
+        return real_rename(src, dst, *args, **kwargs)
 
-    monkeypatch.setattr(projects_mod.shutil, "rmtree", spy_rmtree)
+    monkeypatch.setattr(projects_mod.os, "rename", spy_rename)
 
     async def go():
         projects_mod._start_source_download(pid, project_dir, URL, VID, None)
         proc = await _wait_for_proc(pid)
         task = projects_mod._source_download_tasks[pid]
-        resp = await projects_mod.delete_project(pid, preserve_assets=False, project_dir=project_dir)
+        resp = await projects_mod.delete_project(pid, preserve_assets=False)
+        await asyncio.gather(*projects_mod._deleting_tasks)
         return proc, task, resp
 
     try:
@@ -597,11 +600,12 @@ def test_delete_kills_the_download_before_removing_the_folder(tmp_path, monkeypa
         _reap_own(procs)
 
     assert resp.status_code == 204
-    assert seen, "the project folder was never removed"
+    assert seen, "the project folder was never moved aside"
     assert seen["returncode"] is not None, "yt-dlp was still running when the folder was removed"
     assert seen["alive"] is False
     assert task.done()
     assert not project_dir.exists()
+    assert list((tmp_path / projects_mod.DELETING_DIR).iterdir()) == []
     assert pid not in projects_mod._source_download_procs
 
 

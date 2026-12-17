@@ -138,7 +138,9 @@ def test_trim_500_ranges_reads_graph_from_file(tmp_path, monkeypatch):
     from trim_spec import extract_audio_at_keeps
     keeps = [[i * 2.0, i * 2.0 + 1.5] for i in range(500)]
     out = str(tmp_path / "out.wav")
-    extract_audio_at_keeps("/a.mov", keeps, out)
+    src = tmp_path / "a.mov"
+    src.write_bytes(b"")   # a missing input is refused before ffmpeg runs (§563)
+    extract_audio_at_keeps(str(src), keeps, out)
     graph = ";".join(
         [f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[a{i}]" for i, (s, e) in enumerate(keeps)]
         + ["".join(f"[a{i}]" for i in range(500)) + "concat=n=500:v=0:a=1[aout]"])

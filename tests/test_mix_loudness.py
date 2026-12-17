@@ -8,6 +8,7 @@ import json
 import math
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -67,7 +68,9 @@ def _write(d: Path, doc: dict) -> None:
 
 
 @pytest.fixture
-def client(project):
+def client(project, monkeypatch):
+    # serve's exit closes the module's pool for good, so a test that started and stopped the server leaves none to run on
+    monkeypatch.setattr(ml, "_pool", ThreadPoolExecutor(max_workers=ml.MAX_JOBS))
     ml._reset()
     app.dependency_overrides[get_project_dir] = lambda: project
     try:

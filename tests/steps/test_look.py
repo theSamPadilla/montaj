@@ -500,7 +500,9 @@ def test_the_real_pass_runs_one_measure_process_for_all_its_overlays(tmp_path, m
     monkeypatch.setattr(look, "_run_group", lambda cmd, timeout: (spawned.append(cmd), real(cmd, timeout))[1])
     out = look.run(str(path), detail=True)
     assert out["overlays"] == 3, out
-    assert len(spawned) == 1 and "--jobs" in spawned[0], spawned
+    # one process a pass, never one an overlay: the measure, then the end frames (§642)
+    jobs = [os.path.basename(cmd[cmd.index("--jobs") + 1]) for cmd in spawned]
+    assert len(jobs) == 2 and jobs[1] == "look-end-jobs.json", spawned
 
 
 # ── review 1: a measure that times out ends its whole process group ──────────────────────────────────────────────
