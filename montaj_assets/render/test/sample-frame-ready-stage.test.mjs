@@ -75,7 +75,7 @@ test('a frame set before React has mounted the overlay waits for the mount, what
   } finally { await browser.close() }
 })
 
-test('a ready stage draws the frame the idle wait drew, and its page leaves the icon packages out', async () => {
+test('a ready stage draws the frame the idle wait drew, and its page is built without the icon packages', async () => {
   const project = join(dir, 'p'); mkdirSync(join(project, 'models'), { recursive: true })
   writeFileSync(join(project, 'models', 'active.json'), JSON.stringify({ model: { name: 'm' }, moves: {}, scene: {} }))
   const pj = join(project, 'project.json')
@@ -88,6 +88,13 @@ test('a ready stage draws the frame the idle wait drew, and its page leaves the 
     return readFileSync(out)
   }
   assert.ok(draw(ready, 'ready').equals(draw(plain, 'plain')), 'the late picture is in both')
+  // Guards a page open of 0.1 s against 1.3 s: the stage paints one colour when the real packages (thousands of icons) are in its page,
+  // another when they are not, and the whole sample path is what is asked.
+  const COUNT = `export default function Stage() { return <div style={{ position: 'absolute', inset: 0, background: Object.keys(Ph).length > 100 ? 'red' : 'lime' }} /> }\n`
+  const FLAT = (c) => `export default function Stage() { return <div style={{ position: 'absolute', inset: 0, background: '${c}' }} /> }\n`
+  const lime = draw(write('lime.jsx', HEAD('') + FLAT('lime')), 'lime'), red = draw(write('red.jsx', HEAD('') + FLAT('red')), 'red')
+  assert.ok(draw(write('count-ready.jsx', HEAD('SCENE_READY v1: x.') + COUNT), 'count-ready').equals(lime), 'the icon packages are back in the ready stage\'s page')
+  assert.ok(draw(write('count-plain.jsx', HEAD('') + COUNT), 'count-plain').equals(red), 'any other stage keeps its icons')
   const size = async (stubIcons) => { const b = await bundleComponent({ componentPath: ready, props: {}, fps: 30, durationFrames: 30, width: 64, height: 64, projectDir: dir, stubIcons }); try { return statSync(join(b.workDir, 'bundle.js')).size } finally { cleanupBundle(b.workDir) } }
   assert.ok(await size(true) < 0.5 * await size(false))
 })

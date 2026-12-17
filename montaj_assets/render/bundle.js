@@ -57,7 +57,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
  *   page links that one stylesheet over `file://` instead of reaching
  *   fonts.googleapis.com. Unset (the default, and every OSS caller) ⇒ the page is
  *   byte-identical to before. See `vendoredFontsHref` for the shape and the why.
- * @param {boolean} [opts.stubIcons]  Leave the icon packages out of the bundle (an exported page whose overlay uses none).
+ * @param {boolean} [opts.stubIcons]  Leave the icon packages out of the bundle (for an overlay known to use none).
  * @param {boolean} [opts.awaitMount]  The first frame waits for the overlay's mount: for a page opened without an idle wait.
  * @param {string} [opts.projectDir]
  *   The project's directory, a root of the read boundary (overlay-build.js).
@@ -117,7 +117,8 @@ export async function bundleComponent({ componentPath, props, fps, durationFrame
   // engine, no generated shim); the sample cache records them so it can notice
   // an edited import.
   const options = overlayEsbuildOptions({ boundary })
-  // Opt-in, off for every render and sample: an exported page whose overlay uses no icon leaves the icon packages out.
+  // Opt-in: an exported page whose overlay uses no icon, and a sample of the host's own ready 3D stage (scene3d.js isReadyStage), leave the
+  // icon packages out. Off for every render and every other sample.
   if (stubIcons) {
     // `overlay-runtime/icons.js` re-exports whole packages (5 MB of Phosphor, 1.5 MB of Font Awesome); a stub in the
     // bundle's own work dir (inside the read boundary) stands in for them.
