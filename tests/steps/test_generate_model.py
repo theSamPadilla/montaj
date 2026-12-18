@@ -671,3 +671,36 @@ def test_validate_step_accepts_the_model_output_type():
     sys.path.insert(0, str(REPO_ROOT / "engine"))
     import validate_step
     assert "model" in validate_step.VALID_OUTPUT_TYPES
+
+
+@pytest.mark.parametrize("argv,code", [
+    (["--prompt", "a robot", "--out", "{t}/m.fbx"], "invalid_out"),
+    (["--out", "{t}/m.glb"], "invalid_args"),
+    (["--prompt", " ", "--out", "{t}/m.glb"], "invalid_args"),
+    (["--prompt", "a robot", "--image", "x.png", "--out", "{t}/m.glb"], "invalid_args"),
+    (["--image", "{t}/missing.png", "--out", "{t}/m.glb"], "file_not_found"),
+])
+def test_step_argument_refusals_are_known_not_charged(step_module, monkeypatch, capsys, calls, tmp_path, argv, code):
+    with pytest.raises(SystemExit):
+        _run(step_module, monkeypatch, [a.replace("{t}", str(tmp_path)) for a in argv])
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"] == code and err["charged"] is False and calls["generate"] == []
+
+
+def test_step_existing_out_is_known_not_charged(step_module, monkeypatch, capsys, calls, tmp_path):
+    (tmp_path / "m.glb").write_bytes(b"x")
+    with pytest.raises(SystemExit):
+        _run(step_module, monkeypatch, ["--prompt", "a robot", "--out", str(tmp_path / "m.glb")])
+    assert json.loads(capsys.readouterr().err)["charged"] is False
+
+
+def test_step_missing_key_is_known_not_charged(step_module, monkeypatch, capsys, tmp_path):
+    from lib.credentials import MissingCredentialError
+
+    def boom(**kw):
+        raise MissingCredentialError("no key", "tripo", "api_key")
+
+    monkeypatch.setattr(tripo, "generate_model", boom)
+    with pytest.raises(SystemExit):
+        _run(step_module, monkeypatch, ["--prompt", "a robot", "--out", str(tmp_path / "m.glb")])
+    assert json.loads(capsys.readouterr().err)["charged"] is False

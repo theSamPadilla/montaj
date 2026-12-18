@@ -55,6 +55,42 @@ class TestGenerateImageConnectorErrorMapping:
         assert err["error"] == "invalid_api_key"
         assert "Connectors" in err["message"]
 
+    def test_gemini_invalid_key_keeps_the_charge_the_connector_set(
+        self, step_module, monkeypatch, capsys, tmp_path
+    ):
+        def boom(**kwargs):
+            raise ConnectorError("denied", reason="invalid_api_key", charged=False)
+
+        monkeypatch.setattr(gemini_mod, "generate_image", boom)
+        monkeypatch.setattr(sys, "argv", ["generate_image.py", "--prompt", "a cat",
+                                          "--out", str(tmp_path / "out.png"), "--provider", "gemini"])
+        with pytest.raises(SystemExit):
+            step_module.main()
+        err = json.loads(capsys.readouterr().err)
+        assert err["error"] == "invalid_api_key" and err["charged"] is False
+
+    @pytest.mark.parametrize("provider,mod", [("gemini", gemini_mod), ("openai", openai_mod), ("kinovi", kinovi_mod)])
+    def test_a_missing_key_is_known_not_charged(self, step_module, monkeypatch, capsys, tmp_path, provider, mod):
+        from lib.credentials import MissingCredentialError
+
+        def boom(**kwargs):
+            raise MissingCredentialError("no key", provider, "api_key")
+
+        monkeypatch.setattr(mod, "generate_image_result" if provider == "kinovi" else "generate_image", boom)
+        monkeypatch.setattr(sys, "argv", ["generate_image.py", "--prompt", "a cat",
+                                          "--out", str(tmp_path / "out.png"), "--provider", provider])
+        with pytest.raises(SystemExit):
+            step_module.main()
+        assert json.loads(capsys.readouterr().err)["charged"] is False
+
+    def test_a_missing_reference_file_is_known_not_charged(self, step_module, monkeypatch, capsys, tmp_path):
+        monkeypatch.setattr(sys, "argv", ["generate_image.py", "--prompt", "a cat", "--out", str(tmp_path / "o.png"),
+                                          "--ref-image", str(tmp_path / "nope.png")])
+        with pytest.raises(SystemExit):
+            step_module.main()
+        err = json.loads(capsys.readouterr().err)
+        assert err["error"] == "file_not_found" and err["charged"] is False
+
     def test_gemini_invalid_key_appends_google_detail(
         self, step_module, monkeypatch, capsys, tmp_path
     ):

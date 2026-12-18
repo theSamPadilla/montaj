@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import fail, require_file
 from connectors import ConnectorError
 from connectors.gemini import invalid_api_key_message
-from _fail_reasons import fail_for
+from _fail_reasons import fail_for, charge_of
 
 
 def main():
@@ -26,7 +26,7 @@ def main():
     args = p.parse_args()
 
     for ref in args.ref_image:
-        require_file(ref)
+        require_file(ref, charged=False)
 
     kwargs = {
         "prompt": args.prompt,
@@ -66,10 +66,10 @@ def main():
             out_path = kinovi_result["path"]
             credits_used = kinovi_result.get("creditsUsed")
         else:
-            fail("bad_provider", f"Unknown provider: {args.provider}")
+            fail("bad_provider", f"Unknown provider: {args.provider}", charged=False)
     except ConnectorError as e:
         if args.provider == "gemini" and e.reason == "invalid_api_key":
-            fail("invalid_api_key", invalid_api_key_message(e))
+            fail("invalid_api_key", invalid_api_key_message(e), **charge_of(e))
         fail_for(e, {"openai": "OpenAI", "kinovi": "Kinovi"}.get(args.provider, "Gemini"))
 
     if credits_used is not None:

@@ -53,33 +53,37 @@ def main():
     views = {v: getattr(args, f"view_{v}") for v in VIEWS}
     given_views = {v: path for v, path in views.items() if path}
 
+    def refuse(code, message):
+        # Checked before any request: nothing was sent, so nothing was charged.
+        fail(code, message, charged=False)
+
     if os.path.lexists(args.out):
-        fail("invalid_out", f"{args.out} already exists. Montaj does not overwrite a model: choose a new --out.")
+        refuse("invalid_out", f"{args.out} already exists. Montaj does not overwrite a model: choose a new --out.")
     if not args.out.lower().endswith(".glb"):
-        fail("invalid_out", f"Tripo models are GLB files: --out must end in .glb, got {args.out!r}")
+        refuse("invalid_out", f"Tripo models are GLB files: --out must end in .glb, got {args.out!r}")
 
     if not args.task_id:
         modes = [flag for flag, on in (("--prompt", args.prompt is not None), ("--image", args.image is not None),
                                        ("views", bool(given_views))) if on]
         if len(modes) != 1:
-            fail("invalid_args", "Give exactly one of --prompt, --image or views (--view-front and at least "
+            refuse("invalid_args", "Give exactly one of --prompt, --image or views (--view-front and at least "
                                  "one of --view-left, --view-back, --view-right)"
                                  + (f"; got {' and '.join(modes)}" if modes else ""))
         if args.prompt is not None and not args.prompt.strip():
-            fail("invalid_args", "--prompt must not be empty")
+            refuse("invalid_args", "--prompt must not be empty")
         if args.image is not None and not args.image.strip():
-            fail("invalid_args", "--image must not be empty")
+            refuse("invalid_args", "--image must not be empty")
         if given_views:
             if "front" not in given_views:
-                fail("invalid_args", "Multiview needs --view-front")
+                refuse("invalid_args", "Multiview needs --view-front")
             if len(given_views) < 2:
-                fail("invalid_args", "Multiview needs --view-front and at least one of --view-left, "
+                refuse("invalid_args", "Multiview needs --view-front and at least one of --view-left, "
                                      "--view-back or --view-right")
         if args.negative_prompt and args.prompt is None:
-            fail("invalid_args", "--negative-prompt goes with --prompt only")
+            refuse("invalid_args", "--negative-prompt goes with --prompt only")
         for path in [args.image, *given_views.values()]:
             if path and not _is_url(path):
-                require_file(path)
+                require_file(path, charged=False)
 
     try:
         if args.task_id:
@@ -93,7 +97,7 @@ def main():
     except tripo.UnsupportedModel as e:
         fail("unsupported_model", str(e))
     except tripo.InvalidInput as e:
-        fail("invalid_args", str(e))
+        fail("invalid_args", str(e), charged=False)
     except ConnectorError as e:
         fail_for(e, "Tripo")
 
