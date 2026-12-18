@@ -443,12 +443,12 @@ def create_task(model: str, inputs: dict) -> str:
 
 def _failed_charge(record: dict) -> tuple[bool | None, float | None]:
     """(charged, creditsUsed) from a failed task's own record. charged is False
-    only when the record says so: creditsUsed present and 0, or a field whose
-    name contains "refund" that is truthy. Otherwise None (not known)."""
+    only when the record has creditsUsed present and equal to 0; otherwise None
+    (not known). No other field is read: no captured Kinovi failed-task payload
+    names a refund field."""
     used = record.get("creditsUsed")
     used = used if isinstance(used, (int, float)) and not isinstance(used, bool) else None
-    refunded = any("refund" in str(k).lower() and v for k, v in record.items())
-    return (False if used == 0 or refunded else None), used
+    return (False if used == 0 else None), used
 
 
 def _refused(error: dict) -> ConnectorError | None:

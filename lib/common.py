@@ -69,9 +69,9 @@ def require_cmd(name: str):
         fail("missing_dependency", f"{name} not found. Run setup/install.sh")
 
 
-def require_file(path: str):
+def require_file(path: str, *, charged: bool | None = None):
     if not os.path.isfile(path):
-        fail("file_not_found", f"File not found: {path}")
+        fail("file_not_found", f"File not found: {path}", charged=charged)
 
 
 def ff_path(path) -> str:

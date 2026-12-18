@@ -399,18 +399,13 @@ def test_a_failed_record_with_zero_credits_is_not_charged(fake, tmp_path):
     assert e.value.charged is False and e.value.credits_used == 0
 
 
-def test_a_failed_record_with_a_truthy_refund_field_is_not_charged(fake, tmp_path):
-    fake.script = _failed(tmp_path, creditsRefunded=True)
+@pytest.mark.parametrize("extra", [{"creditsRefunded": True}, {"refunded": False}, {"nonRefundable": True},
+                                   {"refundStatus": "denied"}])
+def test_no_refund_field_name_ever_means_not_charged(fake, tmp_path, extra):
+    fake.script = _failed(tmp_path, **extra)
     with pytest.raises(ConnectorError) as e:
         kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
-    assert e.value.charged is False and e.value.credits_used is None
-
-
-def test_a_failed_record_with_a_falsy_refund_field_is_unknown(fake, tmp_path):
-    fake.script = _failed(tmp_path, refunded=False)
-    with pytest.raises(ConnectorError) as e:
-        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
-    assert e.value.charged is None
+    assert e.value.charged is None and e.value.credits_used is None
 
 
 def test_a_failed_record_with_neither_is_unknown_and_passes_credits(fake, tmp_path):

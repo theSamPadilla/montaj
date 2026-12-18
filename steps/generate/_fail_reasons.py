@@ -56,4 +56,11 @@ def fail_for(e: ConnectorError, vendor_label: str) -> None:
     # A missing key's message already names its Connectors tile (§549).
     if vendor_label and not isinstance(e, MissingCredentialError) and vendor_label.lower() not in message.lower():
         message = f"{vendor_label}: {message}"
-    fail(code, message, charged=getattr(e, "charged", None), credits_used=getattr(e, "credits_used", None))
+    fail(code, message, **charge_of(e))
+
+
+def charge_of(e: ConnectorError) -> dict:
+    """fail() keyword args for what the error says about the charge. A missing key
+    sent nothing, so it is certainly not charged."""
+    charged = False if isinstance(e, MissingCredentialError) else getattr(e, "charged", None)
+    return {"charged": charged, "credits_used": getattr(e, "credits_used", None)}
