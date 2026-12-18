@@ -665,11 +665,11 @@ def generate_image(
     # Extract image bytes from response
     if not resp.candidates:
         reason = getattr(resp, "prompt_feedback", None)
-        raise ConnectorError(f"Gemini returned no candidates. Feedback: {reason}")
+        raise ConnectorError(f"Gemini returned no candidates. Feedback: {reason}", reason=CONTENT_REFUSED)
     candidate = resp.candidates[0]
     if not candidate.content or not candidate.content.parts:
         finish = getattr(candidate, "finish_reason", "unknown")
-        raise ConnectorError(f"Gemini returned empty content. Finish reason: {finish}")
+        raise ConnectorError(f"Gemini returned empty content. Finish reason: {finish}", reason=CONTENT_REFUSED)
 
     for part in candidate.content.parts:
         inline = getattr(part, "inline_data", None)
@@ -679,7 +679,7 @@ def generate_image(
                 f.write(inline.data)
             return out_path
 
-    raise ConnectorError("Gemini returned no image in response")
+    raise ConnectorError("Gemini returned no image in response", reason=CONTENT_REFUSED)
 
 
 def _generate_audio(

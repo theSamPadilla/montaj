@@ -25,6 +25,7 @@ Current functions:
     build_image_inputs(model, prompt, ...) -> dict    # pure, validates
     generate_video(prompt, out_path, ...) -> dict     # {path, taskId, creditsUsed, ...}
     generate_image(prompt, out_path, ...) -> str      # the image's path
+    generate_image_result(prompt, out_path, ...) -> dict  # {path, taskId, creditsUsed, ...}
     resume(task_id, out_path) -> dict                 # wait for an already-submitted task
     upgrade_draft(draft_task_id, out_path) -> dict    # Seedance 2.5 draft -> 1080p
     check_key() -> dict
@@ -159,7 +160,14 @@ def _message(resp) -> str:
     return msg
 
 
-def _http_error(resp, what: str) -> ConnectorError:
+def _http_error(resp, what: str, *, charged: bool | None = None) -> ConnectorError:
+    """`charged=False` for a submit answered with a 4xx: that created no task."""
+    e = _http_error_inner(resp, what)
+    e.charged = charged
+    return e
+
+
+def _http_error_inner(resp, what: str) -> ConnectorError:
     status, b, msg = resp.status_code, _body(resp), _message(resp)
     if status == 402:
         need, have = b.get("required"), b.get("available")
@@ -418,13 +426,25 @@ def create_task(model: str, inputs: dict) -> str:
             raise ConnectorError(
                 f"Kinovi is already running {b.get('current', 'all')} of the "
                 f"{b.get('limit', 'allowed')} tasks this account may run at once. "
-                f"Try again when one finishes.")
+                f"Try again when one finishes.", charged=False)
         if r.status_code >= 400:
-            raise _http_error(r, "submit")
+            # A 4xx refused the request: no task. A 5xx (a gateway's 502 or 504 among them) may
+            # come after the task was made, like a timeout, so whether it was charged is not known.
+            raise _http_error(r, "submit", charged=False if r.status_code < 500 else None)
         task_id = _body(r).get("taskId")
         if not task_id:
             raise ConnectorError("Kinovi accepted the task but returned no taskId")
         return task_id
+
+
+def _failed_charge(record: dict) -> tuple[bool | None, float | None]:
+    """(charged, creditsUsed) from a failed task's own record. charged is False
+    only when the record says so: creditsUsed present and 0, or a field whose
+    name contains "refund" that is truthy. Otherwise None (not known)."""
+    used = record.get("creditsUsed")
+    used = used if isinstance(used, (int, float)) and not isinstance(used, bool) else None
+    refunded = any("refund" in str(k).lower() and v for k, v in record.items())
+    return (False if used == 0 or refunded else None), used
 
 
 def _refused(error: dict) -> ConnectorError | None:
@@ -476,9 +496,12 @@ def wait(task_id: str) -> dict:
                 return record
             if status == "fail":
                 error = record.get("error") or {}
-                raise _refused(error) or ConnectorError(
+                charged, used = _failed_charge(record)
+                e = _refused(error) or ConnectorError(
                     f"Kinovi task {task_id} failed ({error.get('code') or 'no code'}): "
                     f"{error.get('message') or 'no message'}. Its credits are refunded.")
+                e.charged, e.credits_used = charged, used
+                raise e
         time.sleep(POLL_INTERVAL_S)
         elapsed += POLL_INTERVAL_S
     raise ConnectorError(
@@ -589,6 +612,21 @@ def generate_image(
 ) -> str:
     """Validate, upload the references, submit, wait, download. Returns the
     image's path, its extension matching the bytes."""
+    return generate_image_result(prompt, out_path, model, ref_images, aspect_ratio,
+                                 resolution, quality, output_format)["path"]
+
+
+def generate_image_result(
+    prompt: str,
+    out_path: str,
+    model: str = DEFAULT_IMAGE_MODEL,
+    ref_images: list[str] = None,
+    aspect_ratio: str = None,
+    resolution: str = None,
+    quality: str = None,
+    output_format: str = None,
+) -> dict:
+    """generate_image, answering {path, taskId, model, creditsUsed, draft} (_result)."""
     if not out_path:
         raise ConnectorError("out_path is required")
     kwargs = dict(aspect_ratio=aspect_ratio, resolution=resolution, quality=quality, output_format=output_format)
@@ -596,7 +634,7 @@ def generate_image(
     inputs = build_image_inputs(model, prompt, ref_urls=_media_urls(ref_images, image=True), **kwargs)
     task_id = create_task(model, inputs)
     record = wait(task_id)
-    return _download(record, out_path, task_id, image=True)
+    return _result(record, _download(record, out_path, task_id, image=True), task_id)
 
 
 def check_key() -> dict:

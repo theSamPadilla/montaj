@@ -246,3 +246,24 @@ def test_error_without_credentials_is_not_scrubbed(leaky_step, monkeypatch):
     resp = client.post("/api/steps/leaky", json={})
     assert resp.status_code == 500
     assert "[redacted]" not in resp.text
+
+
+CHARGED_SRC = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    import json, sys
+    print(json.dumps({"error": "insufficient_credit", "message": "no credit",
+                      "charged": False, "creditsUsed": 0}), file=sys.stderr)
+    sys.exit(1)
+""")
+
+
+def test_charged_and_credits_used_pass_through_to_the_error(tmp_path, monkeypatch):
+    py_path = tmp_path / "paid.py"
+    py_path.write_text(CHARGED_SRC)
+    schema = {"name": "paid", "params": [], "output": {"type": "file"}}
+    monkeypatch.setattr(steps_mod, "scan_steps", lambda: {"paid": (schema, py_path)})
+    for body in ({}, {"credentials": {"openai": {"api_key": "planted-value"}}}):  # the scrub path keeps the keys
+        resp = client.post("/api/steps/paid", json=body)
+        assert resp.status_code == 500
+        detail = resp.json()["detail"]
+        assert detail["charged"] is False and detail["creditsUsed"] == 0

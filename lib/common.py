@@ -38,11 +38,19 @@ def quiet_failures():
         _quiet.on = before
 
 
-def fail(code: str, message: str):
-    """Print structured error to stderr and exit."""
+def fail(code: str, message: str, *, charged: bool | None = None, credits_used: float | None = None):
+    """Print structured error to stderr and exit.
+
+    A paid step may add `charged` (True/False, only when the provider said) and
+    `credits_used` (printed as "creditsUsed"); each key is absent when None."""
     if getattr(_quiet, "on", False):
         sys.exit(1)
-    print(json.dumps({"error": code, "message": message}), file=sys.stderr)
+    payload = {"error": code, "message": message}
+    if charged is not None:
+        payload["charged"] = charged
+    if credits_used is not None:
+        payload["creditsUsed"] = credits_used
+    print(json.dumps(payload), file=sys.stderr)
     sys.exit(1)
 
 

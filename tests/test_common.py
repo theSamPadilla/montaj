@@ -754,3 +754,18 @@ def test_quiet_failures_is_per_thread(capsys):
         t.start()
         t.join()
     assert out["exited"] and "other thread" in capsys.readouterr().err
+
+
+def test_fail_prints_charged_and_credits_only_when_given(capsys):
+    import json
+    import pytest
+    from lib.common import fail
+    for kwargs, expected in [
+        ({}, {"error": "e", "message": "m"}),
+        ({"charged": False}, {"error": "e", "message": "m", "charged": False}),
+        ({"charged": True, "credits_used": 3.5}, {"error": "e", "message": "m", "charged": True, "creditsUsed": 3.5}),
+        ({"credits_used": 0}, {"error": "e", "message": "m", "creditsUsed": 0}),
+    ]:
+        with pytest.raises(SystemExit):
+            fail("e", "m", **kwargs)
+        assert json.loads(capsys.readouterr().err) == expected

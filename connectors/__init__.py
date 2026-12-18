@@ -29,11 +29,18 @@ class ConnectorError(Exception):
     pattern-matching the free-text message (e.g. "invalid_api_key" for a
     rejected vendor API key). None means "no distinct reason — use the
     connector's generic api_error message as-is."
+
+    `charged` says whether the vendor billed for the failed call, only where the
+    vendor tells us: False (known not charged), True (known charged), None (not
+    known; the default). `credits_used` is the vendor-reported amount, if any.
     """
 
-    def __init__(self, message: str, reason: str | None = None):
+    def __init__(self, message: str, reason: str | None = None, *,
+                 charged: bool | None = None, credits_used: float | None = None):
         super().__init__(message)
         self.reason = reason
+        self.charged = charged
+        self.credits_used = credits_used
 
 
 INVALID_API_KEY = "invalid_api_key"

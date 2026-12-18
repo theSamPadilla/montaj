@@ -171,13 +171,13 @@ class TestGenerateImageConnectorErrorMapping:
 class TestKinoviProvider:
     """§227: --provider kinovi routes to connectors.kinovi.generate_image."""
 
-    def _run(self, step_module, monkeypatch, tmp_path, extra):
+    def _run(self, step_module, monkeypatch, tmp_path, extra, credits=None):
         seen = {}
 
         def capture(**kw):
             seen.update(kw)
-            return kw["out_path"]
-        monkeypatch.setattr(kinovi_mod, "generate_image", capture)
+            return {"path": kw["out_path"], "creditsUsed": credits}
+        monkeypatch.setattr(kinovi_mod, "generate_image_result", capture)
         monkeypatch.setattr(sys, "argv", ["generate_image.py", "--prompt", "a fox",
                                           "--out", str(tmp_path / "fox.png"), "--provider", "kinovi", *extra])
         step_module.main()
@@ -203,10 +203,37 @@ class TestKinoviProvider:
 
         def boom(**kw):
             raise ConnectorError("Kinovi's content review refused the prompt", reason=CONTENT_REFUSED)
-        monkeypatch.setattr(kinovi_mod, "generate_image", boom)
+        monkeypatch.setattr(kinovi_mod, "generate_image_result", boom)
         monkeypatch.setattr(sys, "argv", ["generate_image.py", "--prompt", "a fox",
                                           "--out", str(tmp_path / "fox.png"), "--provider", "kinovi"])
         with pytest.raises(SystemExit):
             step_module.main()
         err = json.loads(capsys.readouterr().err)
         assert err["error"] == "content_refused"
+
+
+    def test_credits_used_rides_in_the_result_with_the_path_unchanged(self, step_module, monkeypatch, capsys, tmp_path):
+        self._run(step_module, monkeypatch, tmp_path, [], credits=12.5)
+        out = json.loads(capsys.readouterr().out)
+        assert out == {"path": str(tmp_path / "fox.png"), "type": "image", "creditsUsed": 12.5}
+
+    def test_charged_false_reaches_the_failure_json(self, step_module, monkeypatch, capsys, tmp_path):
+        def boom(**kw):
+            raise ConnectorError("Kinovi: not enough credits.", reason="insufficient_credit", charged=False)
+        monkeypatch.setattr(kinovi_mod, "generate_image_result", boom)
+        monkeypatch.setattr(sys, "argv", ["generate_image.py", "--prompt", "a fox",
+                                          "--out", str(tmp_path / "fox.png"), "--provider", "kinovi"])
+        with pytest.raises(SystemExit):
+            step_module.main()
+        err = json.loads(capsys.readouterr().err)
+        assert err["charged"] is False and "creditsUsed" not in err
+
+    def test_gemini_picture_refusals_are_content_refused(self, step_module, monkeypatch, capsys, tmp_path):
+        def boom(**kw):
+            raise ConnectorError("Gemini returned no image in response", reason="content_refused")
+        monkeypatch.setattr(gemini_mod, "generate_image", boom)
+        monkeypatch.setattr(sys, "argv", ["generate_image.py", "--prompt", "a fox", "--out", str(tmp_path / "f.png")])
+        with pytest.raises(SystemExit):
+            step_module.main()
+        err = json.loads(capsys.readouterr().err)
+        assert err["error"] == "content_refused" and "charged" not in err
