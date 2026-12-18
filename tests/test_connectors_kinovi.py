@@ -367,6 +367,19 @@ def test_a_5xx_submit_leaves_charged_unknown(fake, tmp_path, status):
     assert e.value.charged is None
 
 
+def test_an_upload_failure_before_the_submit_is_known_not_charged(fake, tmp_path):
+    fake.script = [_FakeResponse(403, {"message": "no"})]
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"), image_path=_png(tmp_path / "f.png"))
+    assert e.value.charged is False
+    assert len(fake.calls) == 1 and fake.calls[0][1] == f"{API}/uploads", "createTask was never called"
+    fake.calls.clear()
+    fake.script = [_FakeResponse(403, {"message": "no"})]
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_image("a fox", str(tmp_path / "c.png"), ref_images=[_png(tmp_path / "g.png")])
+    assert e.value.charged is False
+
+
 def test_a_raised_submit_leaves_charged_unknown(fake, tmp_path):
     fake.script = [_FakeRequestException("read timed out")]
     with pytest.raises(ConnectorError) as e:
