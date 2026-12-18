@@ -875,8 +875,9 @@ class TestGenerateImageErrors:
 
         import connectors.gemini as mod
         with patch.dict("sys.modules", modules):
-            with pytest.raises(ConnectorError, match="no candidates"):
+            with pytest.raises(ConnectorError, match="no candidates") as e:
                 mod.generate_image("test", str(tmp_path / "out.png"))
+        assert e.value.reason == "content_refused" and e.value.charged is None
 
     def test_no_image_in_response_raises(self, monkeypatch, tmp_path):
         client = MagicMock()
@@ -887,8 +888,9 @@ class TestGenerateImageErrors:
 
         import connectors.gemini as mod
         with patch.dict("sys.modules", modules):
-            with pytest.raises(ConnectorError, match="no image in response"):
+            with pytest.raises(ConnectorError, match="no image in response") as e:
                 mod.generate_image("test", str(tmp_path / "out.png"))
+        assert e.value.reason == "content_refused" and e.value.charged is None
 
     def test_sdk_exception_becomes_connector_error(self, monkeypatch, tmp_path):
         client = MagicMock()

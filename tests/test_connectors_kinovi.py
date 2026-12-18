@@ -330,3 +330,116 @@ def test_check_key_rejected_and_unreachable(fake):
     with pytest.raises(ConnectorError) as e:
         kinovi.check_key()
     assert e.value.reason == UNREACHABLE
+
+
+# ---------------------------------------------------------------------------
+# charged / creditsUsed: only what Kinovi's own answer says
+# ---------------------------------------------------------------------------
+
+def test_a_402_on_submit_is_known_not_charged(fake, tmp_path):
+    fake.script = [_FakeResponse(402, {"message": "Insufficient credits", "required": 295, "available": 40})]
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is False
+
+
+def test_a_rejected_submit_status_is_known_not_charged(fake, tmp_path):
+    fake.script = [_FakeResponse(401, {"message": "bad"})]
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is False
+
+
+def test_a_lasting_concurrency_refusal_is_known_not_charged(fake, monkeypatch, tmp_path):
+    monkeypatch.setattr(kinovi, "CONCURRENCY_WAIT_S", 0)
+    fake.script = [_FakeResponse(429, {"current": 3, "limit": 3})]
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is False
+
+
+@pytest.mark.parametrize("status", [500, 502, 504])
+def test_a_5xx_submit_leaves_charged_unknown(fake, tmp_path, status):
+    # A gateway's 502 or 504 can come after the task was made, like a timeout.
+    fake.script = [_FakeResponse(status, {"message": "upstream"})]
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is None
+
+
+def test_a_raised_submit_leaves_charged_unknown(fake, tmp_path):
+    fake.script = [_FakeRequestException("read timed out")]
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is None
+
+
+def _failed(tmp_path, **extra):
+    fake_error = {"code": "500", "message": "ServiceUnavailable"}
+    return [_FakeResponse(200, {"taskId": "t-1"}), _record("fail", error=fake_error, **extra)]
+
+
+def test_a_failed_record_with_zero_credits_is_not_charged(fake, tmp_path):
+    fake.script = _failed(tmp_path, creditsUsed=0)
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is False and e.value.credits_used == 0
+
+
+def test_a_failed_record_with_a_truthy_refund_field_is_not_charged(fake, tmp_path):
+    fake.script = _failed(tmp_path, creditsRefunded=True)
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is False and e.value.credits_used is None
+
+
+def test_a_failed_record_with_a_falsy_refund_field_is_unknown(fake, tmp_path):
+    fake.script = _failed(tmp_path, refunded=False)
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is None
+
+
+def test_a_failed_record_with_neither_is_unknown_and_passes_credits(fake, tmp_path):
+    fake.script = _failed(tmp_path, creditsUsed=295)
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is None and e.value.credits_used == 295
+    fake.script = _failed(tmp_path)
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is None and e.value.credits_used is None
+
+
+def test_a_refused_failed_task_follows_the_same_rule(fake, tmp_path):
+    fake.script = [_FakeResponse(200, {"taskId": "t-1"}),
+                   _record("fail", creditsUsed=0, error={"code": "500", "message": "FaceDetectionSuspect"})]
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.reason == CONTENT_REFUSED and e.value.charged is False
+    fake.script = [_FakeResponse(200, {"taskId": "t-1"}),
+                   _record("fail", error={"code": "500", "message": "FaceDetectionSuspect"})]
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.reason == CONTENT_REFUSED and e.value.charged is None
+
+
+def test_poll_failures_and_the_poll_timeout_are_unknown(fake, monkeypatch, tmp_path):
+    fake.script = [_FakeResponse(200, {"taskId": "t-1"})] + [_FakeRequestException("down")] * 15
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is None
+    monkeypatch.setattr(kinovi, "MAX_POLL_S", 0)
+    fake.script = [_FakeResponse(200, {"taskId": "t-1"})]
+    with pytest.raises(ConnectorError) as e:
+        kinovi.generate_video("a fox", str(tmp_path / "c.mp4"))
+    assert e.value.charged is None
+
+
+def test_an_image_result_carries_credits_used_and_the_path(fake, tmp_path):
+    fake.script = [_FakeResponse(200, {"taskId": "i-1"}),
+                   _FakeResponse(200, {"taskId": "i-1", "status": "success", "creditsUsed": 12, "output": [
+                       {"url": "https://static.kinovi.ai/out/i-1.jpg", "mediaType": "image/jpeg"}]}),
+                   _FakeResponse(200, content=b"JPG")]
+    result = kinovi.generate_image_result("a fox", str(tmp_path / "fox.png"), model="nanobanana2")
+    assert result["path"] == str(tmp_path / "fox.jpg") and result["creditsUsed"] == 12

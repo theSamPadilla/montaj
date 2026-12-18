@@ -443,10 +443,16 @@ def _request(method: str, path: str, what: str, *, busy_retries: int = BUSY_RETR
                 time.sleep(_retry_after(r))
                 continue
             times = f" {attempt + 1} times in a row" if attempt else ""
-            raise _Busy(f"Tripo is busy: it refused the {what}{times} ({_message(body, text)}). "
-                        f"Wait a minute and try again.")
+            busy = _Busy(f"Tripo is busy: it refused the {what}{times} ({_message(body, text)}). "
+                         f"Wait a minute and try again.")
+            if not repeatable and r.status_code == 429:
+                busy.charged = False  # a 429 queued nothing
+            raise busy
         if r.status_code >= 400 or _code(body) not in (0, None):
-            raise _error(r.status_code, body, text, what, repeatable=repeatable)
+            err = _error(r.status_code, body, text, what, repeatable=repeatable)
+            if not repeatable and 400 <= r.status_code < 500:
+                err.charged = False  # a refused submit created no task
+            raise err
         if not body:
             unreadable = f"Tripo {what} returned an unreadable response (HTTP {r.status_code})"
             if repeatable:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate an image via Gemini, OpenAI or Kinovi."""
-import sys, os, argparse
+import sys, os, argparse, json
 
 # Make lib/ importable (for common) and project root importable (for connectors/).
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "lib"))
@@ -37,6 +37,7 @@ def main():
     if args.model:
         kwargs["model"] = args.model
 
+    credits_used = None
     try:
         if args.provider == "gemini":
             from connectors import gemini
@@ -57,11 +58,13 @@ def main():
             from connectors import kinovi
             if args.size != "1024x1024":
                 print('{"warn": "size ignored by kinovi provider; use --resolution"}', file=sys.stderr)
-            out_path = kinovi.generate_image(
+            kinovi_result = kinovi.generate_image_result(
                 prompt=args.prompt, out_path=args.out, model=args.model or kinovi.DEFAULT_IMAGE_MODEL,
                 ref_images=args.ref_image or None, aspect_ratio=args.aspect_ratio,
                 resolution=args.resolution, quality=args.quality,
             )
+            out_path = kinovi_result["path"]
+            credits_used = kinovi_result.get("creditsUsed")
         else:
             fail("bad_provider", f"Unknown provider: {args.provider}")
     except ConnectorError as e:
@@ -69,7 +72,11 @@ def main():
             fail("invalid_api_key", invalid_api_key_message(e))
         fail_for(e, {"openai": "OpenAI", "kinovi": "Kinovi"}.get(args.provider, "Gemini"))
 
-    print(out_path)
+    if credits_used is not None:
+        # serve passes JSON stdout through as the result: path stays where it was.
+        print(json.dumps({"path": out_path, "type": "image", "creditsUsed": credits_used}))
+    else:
+        print(out_path)
 
 
 if __name__ == "__main__":

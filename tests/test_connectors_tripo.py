@@ -1316,3 +1316,30 @@ def test_capture_redacts_the_accounts_upload_and_storage_ids(fake, tmp_path, mon
     assert done["response"]["data"]["output"]["model_url"] == \
         "https://tripo-data.rg1.data.tripo3d.com/tcli_<redacted>/20261018/m.glb?<query removed>"
     assert done["response"]["data"]["task_id"] == TASK_ID
+
+
+@pytest.mark.parametrize("status,body", [(401, ERR_INVALID_KEY), (403, ERR_INSUFFICIENT), (400, ERR_CONTENT)])
+def test_a_submit_answered_with_an_http_error_is_known_not_charged(fake, status, body):
+    fake.script = [_FakeResponse(status, body)]
+    with pytest.raises(ConnectorError) as e:
+        tripo.create("/generation/text-to-model", {"prompt": "x"})
+    assert e.value.charged is False
+
+
+def test_a_busy_submit_is_known_not_charged(fake, monkeypatch):
+    monkeypatch.setattr(tripo.time, "sleep", lambda s: None)
+    fake.script = [_FakeResponse(429, _error_body(1007, "busy"))] * (tripo.BUSY_RETRIES + 1)
+    with pytest.raises(ConnectorError) as e:
+        tripo.create("/generation/text-to-model", {"prompt": "x"})
+    assert e.value.charged is False
+
+
+def test_5xx_timed_out_and_unreadable_submits_leave_charged_unknown(fake):
+    fake.script = [_FakeResponse(500)]
+    with pytest.raises(ConnectorError) as e:
+        tripo.create("/generation/text-to-model", {"prompt": "x"})
+    assert e.value.charged is None
+    fake.script = [_FakeRequestException("read timed out")]
+    with pytest.raises(ConnectorError) as e:
+        tripo.create("/generation/text-to-model", {"prompt": "x"})
+    assert e.value.charged is None
