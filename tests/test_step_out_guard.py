@@ -612,3 +612,54 @@ def test_an_empty_out_reaches_the_step_empty(places, client, monkeypatch, tmp_pa
     assert r.status_code == 200, r.text
     argv = r.json()["argv"]
     assert argv[argv.index("--out") + 1] == ""
+
+
+# 3D29: the Montaj app's own character-build folder (MONTAJ_CHARBUILD_DIR), where its photo-to-character job's paid
+# views and model land. Only that exact folder, resolved like the other roots.
+
+@pytest.fixture()
+def charbuild(places, monkeypatch):
+    d = places["servehome"] / "charbuild"
+    d.mkdir()
+    monkeypatch.setenv("MONTAJ_CHARBUILD_DIR", str(d))
+    return d
+
+
+def test_the_app_charbuild_folder_is_allowed_below_it(charbuild):
+    allowed(PLAIN, {"out": str(charbuild / "job1" / "model" / "model.glb")})
+    allowed(PLAIN, {"out-dir": str(charbuild / "job1" / "views")})
+
+
+def test_a_file_out_equal_to_the_charbuild_folder_is_refused(charbuild):
+    refused(PLAIN, {"out": str(charbuild)})
+
+
+def test_the_charbuild_folder_grants_nothing_beside_or_above_it(charbuild, places):
+    refused(PLAIN, {"out": str(places["servehome"] / "model.glb")})
+    refused(PLAIN, {"out": str(places["servehome"] / "charbuild-other" / "model.glb")})
+    refused(PLAIN, {"out": str(charbuild / ".." / "model.glb")})
+
+
+def test_a_link_inside_the_charbuild_folder_that_points_out_is_refused(charbuild, places):
+    (charbuild / "job1").mkdir()
+    os.symlink(places["elsewhere"], charbuild / "job1" / "out")
+    refused(PLAIN, {"out": str(charbuild / "job1" / "out" / "model.glb")})
+
+
+def test_a_charbuild_setting_that_is_a_link_grants_nothing(places, monkeypatch):
+    link = places["servehome"] / "charbuild-link"
+    os.symlink(places["elsewhere"], link)
+    monkeypatch.setenv("MONTAJ_CHARBUILD_DIR", str(link))
+    refused(PLAIN, {"out": str(link / "model.glb")})
+    refused(PLAIN, {"out": str(places["elsewhere"] / "model.glb")})
+
+
+@pytest.mark.parametrize("value", ["", "charbuild", "~/charbuild"])
+def test_an_unset_or_relative_charbuild_setting_grants_nothing(places, monkeypatch, value):
+    (places["servehome"] / "charbuild").mkdir()
+    monkeypatch.setenv("MONTAJ_CHARBUILD_DIR", value)
+    refused(PLAIN, {"out": str(places["servehome"] / "charbuild" / "model.glb")})
+
+
+def test_the_charbuild_folder_still_refuses_a_git_component(charbuild):
+    refused(PLAIN, {"out": str(charbuild / "job1" / ".git" / "hooks" / "post-checkout")})

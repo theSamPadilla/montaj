@@ -6,8 +6,8 @@ native step write anywhere, including over code serve or node runs later (~/.cac
 ~/.montaj/steps/*.py) or a shell rc file. A denylist of such places cannot be complete, so this is an
 allowlist, checked before the step starts (sync and async alike):
 
-- every step: a write path must resolve inside the workspace root, or the folder of
-  the project the step runs on, where that folder comes from serve's own record of the project id
+- every step: a write path must resolve inside the workspace root, the Montaj app's own character-build folder
+  (MONTAJ_CHARBUILD_DIR, set only by the app; `_charbuild_root`), or the folder of the project the step runs on, where that folder comes from serve's own record of the project id
   (`find_project_dir`), never from a path the caller gave. The system temp folder is NO LONGER an allowed
   target (M11, 2026-10-21): nothing montaj ships writes a step `out` to temp, no documented MCP flow needs it,
   and allowing it reached engine caches reused without content checks. A FILE output must be STRICTLY below one of those
@@ -127,6 +127,21 @@ def _real_home() -> str:
 
 def _serve_home() -> str:
     return os.path.expanduser("~")
+
+
+def _charbuild_root() -> str | None:
+    """The Montaj app's own character-build folder, from MONTAJ_CHARBUILD_DIR, real and normcased; None when unset.
+
+    The app's photo-to-character job keeps its paid views and model there, out of the workspace (which a person may sync), and
+    serve's write check must let them land (3D29). Only that exact folder counts: an absolute path that is not itself a link,
+    resolved like the other roots, so neither its parents nor a link inside it that points out are allowed. montaj on its own
+    never sets it."""
+    raw = os.environ.get("MONTAJ_CHARBUILD_DIR") or ""
+    if not raw or not os.path.isabs(raw):
+        return None
+    if os.path.islink(raw.rstrip("/\\") or raw):
+        return None
+    return _real(raw)
 
 
 def _real(path: str) -> str:
@@ -278,6 +293,9 @@ def check_write_paths(name: str, items, body: dict, *, native: bool) -> None:
             if project_roots is None:
                 project_roots = _project_roots(body)
             if any(_within(real, r, allow_equal=is_dir) for r in project_roots):
+                continue
+            charbuild = _charbuild_root()
+            if charbuild and _within(real, charbuild, allow_equal=is_dir):
                 continue
             if export and native and _export_folder_ok(real):
                 continue
