@@ -1343,3 +1343,17 @@ def test_5xx_timed_out_and_unreadable_submits_leave_charged_unknown(fake):
     with pytest.raises(ConnectorError) as e:
         tripo.create("/generation/text-to-model", {"prompt": "x"})
     assert e.value.charged is None
+
+
+def test_a_200_submit_carrying_an_error_code_and_no_task_is_known_not_charged(fake):
+    fake.script = [_FakeResponse(200, _error_body(2010, "insufficient credit"))]
+    with pytest.raises(ConnectorError) as e:
+        tripo.create("/generation/text-to-model", {"prompt": "x"})
+    assert e.value.reason == "insufficient_credit" and e.value.charged is False
+
+
+def test_a_200_submit_with_an_unreadable_body_leaves_charged_unknown(fake):
+    fake.script = [_FakeResponse(200)]
+    with pytest.raises(ConnectorError) as e:
+        tripo.create("/generation/text-to-model", {"prompt": "x"})
+    assert e.value.charged is None

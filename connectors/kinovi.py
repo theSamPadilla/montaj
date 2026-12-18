@@ -398,7 +398,11 @@ def _media_urls(paths, *, image: bool) -> list[str]:
     """Each local path uploaded (URLs pass through as they are)."""
     out = []
     for p in paths or []:
-        out.append(p if p.startswith(("http://", "https://")) else upload(p, image=image))
+        try:
+            out.append(p if p.startswith(("http://", "https://")) else upload(p, image=image))
+        except ConnectorError as e:
+            e.charged = False  # still before createTask: nothing was sent to a paid call
+            raise
     return out
 
 

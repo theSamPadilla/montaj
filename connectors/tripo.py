@@ -452,6 +452,9 @@ def _request(method: str, path: str, what: str, *, busy_retries: int = BUSY_RETR
             err = _error(r.status_code, body, text, what, repeatable=repeatable)
             if not repeatable and 400 <= r.status_code < 500:
                 err.charged = False  # a refused submit created no task
+            elif (not repeatable and r.status_code < 300 and isinstance(body, dict)
+                  and not (isinstance(body.get("data"), dict) and body["data"].get("task_id"))):
+                err.charged = False  # a 200 whose body is an error code and names no task made none
             raise err
         if not body:
             unreadable = f"Tripo {what} returned an unreadable response (HTTP {r.status_code})"

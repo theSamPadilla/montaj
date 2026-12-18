@@ -904,6 +904,34 @@ class TestGenerateImageErrors:
             with pytest.raises(ConnectorError, match="image generation failed"):
                 mod.generate_image("test", str(tmp_path / "out.png"))
 
+    @pytest.mark.parametrize("code,status", [(429, "RESOURCE_EXHAUSTED"), (400, "FAILED_PRECONDITION"),
+                                             (403, "PERMISSION_DENIED"), (401, "UNAUTHENTICATED")])
+    def test_a_4xx_refusal_is_known_not_charged(self, monkeypatch, tmp_path, code, status):
+        client = MagicMock()
+        client.models.generate_content.side_effect = _sdk_error(real_genai_errors.ClientError, code, "refused", status)
+        monkeypatch.setattr("connectors.gemini._client", lambda: client)
+        fake_types, modules = _patch_genai_types_with_real_errors()
+        import connectors.gemini as mod
+        with patch.dict("sys.modules", modules):
+            with pytest.raises(ConnectorError) as e:
+                mod.generate_image("test", str(tmp_path / "out.png"))
+        assert e.value.charged is False
+
+    def test_a_5xx_and_a_raised_request_leave_charged_unknown(self, monkeypatch, tmp_path):
+        import connectors.gemini as mod
+        fake_types, modules = _patch_genai_types_with_real_errors()
+        # 408 and 499 are 4xx, but a timeout or a cancel can come after the work was billed.
+        for exc in (_sdk_error(real_genai_errors.ServerError, 503, "down", "UNAVAILABLE"), RuntimeError("timeout"),
+                    _sdk_error(real_genai_errors.ClientError, 408, "timeout", "DEADLINE_EXCEEDED"),
+                    _sdk_error(real_genai_errors.ClientError, 499, "cancelled", "CANCELLED")):
+            client = MagicMock()
+            client.models.generate_content.side_effect = exc
+            monkeypatch.setattr("connectors.gemini._client", lambda: client)
+            with patch.dict("sys.modules", modules):
+                with pytest.raises(ConnectorError) as e:
+                    mod.generate_image("test", str(tmp_path / "out.png"))
+            assert e.value.charged is None
+
     def test_unreadable_ref_raises(self, monkeypatch, tmp_path):
         client = MagicMock()
         monkeypatch.setattr("connectors.gemini._client", lambda: client)

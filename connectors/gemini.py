@@ -660,7 +660,13 @@ def generate_image(
     except ConnectorError:
         raise
     except Exception as e:
-        raise _wrap_sdk_error(e, "Gemini image generation failed") from e
+        err = _wrap_sdk_error(e, "Gemini image generation failed")
+        code = getattr(e, "code", None)
+        # A 4xx refused the request: nothing was generated. Not 408 or 499: a timeout or a cancel can come
+        # after the work was done and billed, so those stay unknown.
+        if isinstance(code, int) and not isinstance(code, bool) and 400 <= code < 500 and code not in (408, 499):
+            err.charged = False
+        raise err from e
 
     # Extract image bytes from response
     if not resp.candidates:
