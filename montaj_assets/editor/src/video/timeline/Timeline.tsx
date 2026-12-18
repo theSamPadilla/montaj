@@ -22,6 +22,7 @@ import { removeMarkers } from './markers'
 import { computeAutoCrossfade, computeDerivedTiming, computeVisualCrossfade, trackItems } from './timeline-model'
 import { removeAudioTracksByIds, removeVisualTrackById } from './trackRemoval'
 import TimelineCanvas, { useCanvasZoomControls, type ZoomControls } from './canvas/TimelineCanvas'
+import TimelineScrollbar from './TimelineScrollbar'
 import type { KeyframeSelection } from './canvas/pointer-machine'
 import { revealAtEdge, timeToX, useViewportStore, useViewportValue, xToTime, type ViewportStore } from './canvas/viewport'
 import { useKeymap, matchesArrowLeft, matchesArrowRight, matchesDelete, matchesModKey } from '../keymap'
@@ -1075,8 +1076,10 @@ export default function Timeline({ project, clock, onProjectChange, onOverlayEdi
           container over it. The canvas surface zooms its own px-per-second
           viewport instead and always fits the width it is given, so nothing
           in here is ever wider than the pane — this stays only as the guard
-          that keeps an unexpectedly wide child from stretching the page. */}
-      <div ref={scrollRef} className="overflow-x-auto">
+          that keeps an unexpectedly wide child from stretching the page.
+          `clip`, not `auto`: `auto` made this a scroll container, which would
+          pin the scrollbar's `sticky` to this box instead of the pane. */}
+      <div ref={scrollRef} className="overflow-x-clip">
 
       {/* Readout strip + tracks, wrapped in a relative container */}
       <div className="relative flex flex-col gap-2">
@@ -1112,11 +1115,12 @@ export default function Timeline({ project, clock, onProjectChange, onOverlayEdi
               onRemoveAudioLane={onProjectChange ? handleRemoveAudioLane : undefined}
             />
             {/* `relative` makes this column the positioning context for the
-                per-clip HTML chrome below — see `CanvasClipChrome`. It holds
-                exactly one in-flow child (the canvas surface, `w-full` with an
-                explicit height), so its content box IS that surface's box and
-                the chrome lands on the same pixels the painter does. */}
-            <div className="relative flex min-w-0 flex-1 flex-col gap-1">
+                per-clip HTML chrome below — see `CanvasClipChrome`. Its content
+                box IS the canvas surface's box (`w-full` with an explicit
+                height), so the chrome lands on the same pixels the painter
+                does: the only other in-flow child, the scrollbar, sits in the
+                `pb-4` padding below it (its `-mb-4` takes back its own flow). */}
+            <div className="relative flex min-w-0 flex-1 flex-col gap-1 pb-4">
             {/* ── Canvas track-row area — one surface carrying the visual
                 tracks, audio lanes and caption rows. It owns its own
                 zoom/scroll (px-per-second), so the readout strip above it
@@ -1180,6 +1184,7 @@ export default function Timeline({ project, clock, onProjectChange, onOverlayEdi
               subcutClipId={subcutClipId}
               setSubcutClipId={setSubcutClipId}
             />
+            <TimelineScrollbar store={viewportStore} totalDuration={totalDuration} />
             </div>
         </div>
 
