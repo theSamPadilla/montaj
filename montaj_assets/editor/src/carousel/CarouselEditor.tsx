@@ -1396,19 +1396,6 @@ export default function CarouselEditor<P extends Project = Project>({ project: i
     onSelectedSlideChangeRef.current?.(selectedSlideId)
   }, [selectedSlideId])
 
-  // Auto-create a starter slide for a non-pending project that ended up empty.
-  const initialSlideCreatedRef = useRef(false)
-  useEffect(() => {
-    if (initialSlideCreatedRef.current) return
-    if (project.status === 'pending') return
-    if (slides.length === 0) {
-      initialSlideCreatedRef.current = true
-      const slide = makeSlide()
-      void state.addSlide(slide)
-      setSelectedSlideId(slide.id)
-    }
-  }, [project.status, slides.length])
-
   // ── Slide handlers (via project-state mutators) ──
   // A crop in progress is applied first (§556 M4): its own undo step, before
   // the one these add.

@@ -402,12 +402,8 @@ describe('CarouselEditor layout="rail": stacked slides (§587 M2)', () => {
   it('with no slides the canvas shows Add slide', async () => {
     const { adapter, r } = await mount(makeProject([slide(0)]))
     await act(async () => { fireEvent.click(header('s0').getByRole('button', { name: 'Delete slide' })) })
-    // The editor puts a starter slide back the first time a project ends up empty (as before).
-    await waitFor(() => expect(sections().map((s) => s.dataset.slideSection)).not.toContain('s0'))
-    expect(sections()).toHaveLength(1)
-    const starter = sections()[0].dataset.slideSection!
-    await act(async () => { fireEvent.click(header(starter).getByRole('button', { name: 'Delete slide' })) })
     await waitFor(() => expect(lastSave(adapter).slides).toHaveLength(0))
+    // No starter slide comes back: the empty carousel stays empty until a person adds one.
     expect(sections()).toHaveLength(0)
     expect(r.queryByText(/Add one in the left panel/)).toBeNull()
     await act(async () => { fireEvent.click(r.getByRole('button', { name: 'Add slide' })) })

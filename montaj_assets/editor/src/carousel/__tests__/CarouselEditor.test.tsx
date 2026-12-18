@@ -207,6 +207,19 @@ describe('CarouselEditor — editor-core integration', () => {
     await waitFor(() => getByText('Message your agent to start'))
   })
 
+  it('an empty non-pending carousel shows Add slide and saves nothing by itself', async () => {
+    const adapter = makeFakeAdapter()
+    const { getByRole, queryAllByRole } = render(
+      <CarouselEditor project={makeProject({ status: 'draft', slides: [] })} adapter={adapter} onProjectChange={vi.fn()} layout="rail" />,
+    )
+    await waitFor(() => getByRole('button', { name: 'Add slide' }))
+    // Let any effect that would add a starter slide run and its save land.
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)) })
+    expect(adapter.saveCalls).toHaveLength(0)
+    expect(adapter.saveProject).not.toHaveBeenCalled()
+    expect(queryAllByRole('button', { name: 'Delete slide' })).toHaveLength(0)
+  })
+
   it('selecting an element, moving it, then undo reverts the position', async () => {
     const adapter = makeFakeAdapter()
     const initial = makeProject()
@@ -3478,9 +3491,10 @@ describe('CarouselEditor: a crop that keeps what you picked (§556 M4)', () => {
       push = onFrame
       return () => {}
     }
-    // An empty project gets its one starter slide at mount, and only ever that one.
+    // An empty project gets no starter slide: nothing is saved at mount.
     const r = render(<CarouselEditor project={{ ...cropProject(), slides: [] }} adapter={adapter} onProjectChange={vi.fn()} />)
-    await waitFor(() => expect(adapter.saveCalls).toHaveLength(1))
+    await waitFor(() => expect(push).toBeDefined())
+    expect(adapter.saveCalls).toHaveLength(0)
     await act(async () => { push!(cropProject()) })
     await waitFor(() => findInteractiveWrapper('el-img'))
     await plainClick('el-img')
