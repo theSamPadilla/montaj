@@ -359,7 +359,7 @@ class TestCheckKey:
         monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     def test_ok_default_model_present(self, monkeypatch):
-        body = {"data": [{"id": "gpt-image-2.5-sunburst"}, {"id": "gpt-4o"}]}
+        body = {"data": [{"id": "gpt-image-2.6-sunburst"}, {"id": "gpt-4o"}]}
         resp = _FakeResponse(200, body)
         monkeypatch.setattr("connectors.openai._http.request_with_retry", lambda *a, **kw: resp)
 
@@ -402,7 +402,7 @@ class TestCheckKey:
         def fail_if_called(*a, **kw):
             raise AssertionError("check_key must not call the real requests module")
         monkeypatch.setattr("connectors._http._require_requests", fail_if_called)
-        resp = _FakeResponse(200, {"data": [{"id": "gpt-image-2.5-sunburst"}]})
+        resp = _FakeResponse(200, {"data": [{"id": "gpt-image-2.6-sunburst"}]})
         monkeypatch.setattr("connectors.openai._http.request_with_retry", lambda *a, **kw: resp)
 
         import connectors.openai as mod
@@ -425,7 +425,7 @@ class TestCheckKey:
 class TestBestModelDefault:
     def test_default_image_model_matches_vendor_docs(self):
         import connectors.openai as mod
-        assert mod.DEFAULT_IMAGE_MODEL == "gpt-image-2.5-sunburst"
+        assert mod.DEFAULT_IMAGE_MODEL == "gpt-image-2.6-sunburst"
 
     def test_default_model_reaches_generate_without_refs(self, monkeypatch, tmp_path):
         """The default must actually flow through to images.generate, and
@@ -440,7 +440,7 @@ class TestBestModelDefault:
         mod.generate_image("a red apple", str(tmp_path / "out.png"))
 
         call_kwargs = client.images.generate.call_args
-        assert call_kwargs.kwargs.get("model") == "gpt-image-2.5-sunburst"
+        assert call_kwargs.kwargs.get("model") == "gpt-image-2.6-sunburst"
         assert "quality" not in call_kwargs.kwargs
 
     def test_default_model_reaches_edit_with_refs(self, monkeypatch, tmp_path):
@@ -457,4 +457,4 @@ class TestBestModelDefault:
         mod.generate_image("same style", str(tmp_path / "out.png"), ref_images=[str(ref)])
 
         call_kwargs = client.images.edit.call_args
-        assert call_kwargs.kwargs.get("model") == "gpt-image-2.5-sunburst"
+        assert call_kwargs.kwargs.get("model") == "gpt-image-2.6-sunburst"
