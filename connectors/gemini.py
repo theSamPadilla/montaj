@@ -56,7 +56,10 @@ DEFAULT_MODEL = "gemini-3.8-flash"
 # ("Nano Banana Pro") went GA, replacing the preview default below. Not
 # recorded as retired — still usable via --model.
 #   Old default: gemini-3-pro-image-preview
-DEFAULT_IMAGE_MODEL = "gemini-3-pro-image"
+# §920 (2026-12-20): gemini-nano-banana-2.1 is the newest stable image model (generally available; replaces gemini-3.1-flash-image).
+# Per Google's pricing, as reported by third parties (not checked on ai.google.dev here): image output $30 per 1M tokens (about $0.034
+# a 1K image, $0.050 a 2K, $0.113 a 4K), input $1.50 per 1M; no free tier. gemini-3-pro-image stays reachable through --model.
+DEFAULT_IMAGE_MODEL = "gemini-nano-banana-2.1"
 UPLOAD_POLL_INTERVAL_S = 1.0
 UPLOAD_MAX_WAIT_S = 300.0
 
@@ -75,7 +78,9 @@ INLINE_BYTE_LIMIT = 18 * 1024 * 1024  # 18 MB
 # existing request shape and returns a ~68 s track.
 DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts"
 DEFAULT_TTS_VOICE = "Kore"  # default for generate_speech when caller omits voice
-DEFAULT_MUSIC_MODEL = "lyria-3.5"
+# §920 (2026-12-20): lyria-4 (released 2026-12-15) is about $0.10 a song on the paid tier, against $0.08 for lyria-3.5 (third-party
+# reports; billing of its new edit calls is unclear, and none is used here). lyria-3.5 stays reachable through --model.
+DEFAULT_MUSIC_MODEL = "lyria-4"
 
 # Video on the Gemini API is Gemini Omni Flash, through the Interactions API
 # (§550). Google shut down every Veo 3.1 preview id on 2026-10-22 and names
@@ -820,7 +825,7 @@ def generate_music(
                    `cue.mp3`. The bytes are never re-encoded to match the request.
     instrumental — if True, ask Lyria to produce instrumental-only output
                    (suitable for background music under narration).
-    model        — Lyria model variant. Default: lyria-3.5 (~68 s tracks).
+    model        — Lyria model variant. Default: lyria-4 (§920; lyria-3.5 gave ~68 s tracks, lyria-4's length is not measured).
     seed         — optional RNG seed for reproducible outputs.
 
     Returns THE PATH WRITTEN, which may differ from out_path by extension — use

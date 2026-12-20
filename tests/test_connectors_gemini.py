@@ -1180,9 +1180,9 @@ class TestBestModelDefaults:
     def test_defaults_match_vendor_facts(self):
         import connectors.gemini as mod
         assert mod.DEFAULT_MODEL == "gemini-3.8-flash"
-        assert mod.DEFAULT_IMAGE_MODEL == "gemini-3-pro-image"
+        assert mod.DEFAULT_IMAGE_MODEL == "gemini-nano-banana-2.1"
         assert mod.DEFAULT_TTS_MODEL == "gemini-3.8-flash-tts"
-        assert mod.DEFAULT_MUSIC_MODEL == "lyria-3.5"
+        assert mod.DEFAULT_MUSIC_MODEL == "lyria-4"
         # §550: Google shut down every Veo 3.1 preview id on 2026-10-22 and names
         # this as the replacement (ai.google.dev/gemini-api/docs/deprecations).
         assert mod.DEFAULT_VIDEO_MODEL == "gemini-omni-1.1-flash"
@@ -1202,7 +1202,7 @@ class TestBestModelDefaults:
 
         call_kwargs = client.models.generate_content.call_args
         model_arg = call_kwargs.kwargs.get("model") or call_kwargs[1].get("model")
-        assert model_arg == "gemini-3-pro-image"
+        assert model_arg == "gemini-nano-banana-2.1"
 
     def test_default_image_model_reaches_request_with_refs(self, monkeypatch, tmp_path):
         """Gemini has no separate edit endpoint — ref images become extra
@@ -1223,7 +1223,7 @@ class TestBestModelDefaults:
 
         call_kwargs = client.models.generate_content.call_args
         model_arg = call_kwargs.kwargs.get("model") or call_kwargs[1].get("model")
-        assert model_arg == "gemini-3-pro-image"
+        assert model_arg == "gemini-nano-banana-2.1"
 
 
 class TestCheckKeyCapabilityDefaults:

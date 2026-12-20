@@ -15,7 +15,7 @@
      "options": ["gemini", "elevenlabs"],
      "description": "Music vendor to use. ElevenLabs music needs their paid plan."},
     {"name": "model", "type": "string", "required": false,
-     "description": "Override the vendor's default model (Gemini default: lyria-3.5, ~68s tracks)"},
+     "description": "Override the vendor's default model (Gemini default: lyria-4)"},
     {"name": "seed", "type": "int", "required": false,
      "description": "RNG seed for reproducible outputs. Gemini only; ignored for ElevenLabs."},
     {"name": "with-vocals", "type": "bool", "required": false, "default": false,
