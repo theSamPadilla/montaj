@@ -116,7 +116,7 @@ class TestRequest:
         assert kw["headers"]["x-goog-api-key"] == "test-key-0000000000"
         assert kw["timeout"] == (15, gemini.VIDEO_REQUEST_TIMEOUT_S)
         assert kw["json"] == {
-            "model": "gemini-omni-1.1-flash",
+            "model": "gemini-omni-1.2-flash",
             "input": "a red ball rolls",
             "response_format": {"type": "video", "aspect_ratio": "9:16", "resolution": "720p",
                                 "duration": "4s", "delivery": "inline"},
@@ -192,7 +192,7 @@ class TestRequest:
         fake.post_script = [_done(_inline(), usage={"total_output_tokens": 46336})]
         _gen(tmp_path, duration=8)
         lines = [json.loads(line)["progress"] for line in capsys.readouterr().err.splitlines() if line.strip()]
-        assert any("about $0.80" in line for line in lines)
+        assert any("about $0.56" in line for line in lines)
         assert any("46336 output tokens, about $0.81" in line for line in lines)
 
 

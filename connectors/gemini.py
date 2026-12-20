@@ -107,10 +107,14 @@ DEFAULT_MUSIC_MODEL = "lyria-4"
 #   2026-10-24). See _video_body.
 VIDEO_ON = True
 VIDEO_OFF_MESSAGE = "Gemini video is off in this version of Montaj. Use Kling, Seedance or Kinovi."
-DEFAULT_VIDEO_MODEL = "gemini-omni-1.1-flash"
+# §920 (2026-12-20): gemini-omni-1.2-flash (GA 2026-11-05) lowers video output from $17.50 to $12 per 1M tokens, about $0.07 a second at 720p
+# (third-party conversions, not read from ai.google.dev); clips run up to 15 s there, but this connector keeps 3 to 10 s (no request-shape
+# change here). Requests to gemini-omni-1.1-flash have been routed to 1.2 and billed at its rates since 2026-12-03, so 1.1 stays allowed.
+DEFAULT_VIDEO_MODEL = "gemini-omni-1.2-flash"
 # What each model takes. "reference_images" is whether it accepts up to
 # VIDEO_MAX_REFERENCE_IMAGES subject images.
 VIDEO_MODELS = {
+    "gemini-omni-1.2-flash": {"resolutions": ("720p",), "reference_images": True},
     "gemini-omni-1.1-flash": {"resolutions": ("720p",), "reference_images": True},
 }
 VIDEO_DURATIONS = tuple(range(3, 11))
@@ -118,7 +122,7 @@ VIDEO_ASPECT_RATIOS = ("16:9", "9:16")
 VIDEO_RESOLUTIONS = ("720p",)
 # The guide sets no limit; three keeps a request, and its upload, bounded.
 VIDEO_MAX_REFERENCE_IMAGES = 3
-VIDEO_PRICE_PER_SECOND_USD = {"720p": 0.10}
+VIDEO_PRICE_PER_SECOND_USD = {"720p": 0.07}
 VIDEO_API = "https://generativelanguage.googleapis.com/v1beta"
 # serve kills a step at 900 s. Everything from the request to the last byte of
 # the download shares one deadline under that; the request itself waits 600 s.
