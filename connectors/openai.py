@@ -31,7 +31,10 @@ from lib.credentials import get_credential
 # Old default, not deprecated ("previous-generation," still served), kept as
 # a documented fallback via --model:
 #   gpt-image-1
-DEFAULT_IMAGE_MODEL = "gpt-image-2.5-sunburst"
+# §920 (2026-12-20): gpt-image-2.6-sunburst (released 2026-11-04) succeeds 2.5 at the same token rates ($8 image input, $30 image
+# output per 1M; developers.openai.com/api/docs/models/gpt-image-2.6-sunburst). Only `size` is on the wire, as before. gpt-image-2.5-sunburst
+# stays reachable through --model.
+DEFAULT_IMAGE_MODEL = "gpt-image-2.6-sunburst"
 
 
 def _client():
