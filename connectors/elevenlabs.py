@@ -53,11 +53,13 @@ _RATE_LIMIT_STATUSES = frozenset({"too_many_concurrent_requests", "system_busy"}
 # eleven_v4_turbo (half the cost, low latency) and eleven_v3 stay reachable
 # through the step's model override. Re-check GET /v1/models before changing.
 DEFAULT_TTS_MODEL = "eleven_v4"
-DEFAULT_SFX_MODEL = "eleven_text_to_sound_v2"
-# POST /v1/music takes no model_id — the verified call (Task 0, 2026-09-28)
-# sent none. None here means generate_music's request body omits model_id
-# unless a caller explicitly passes one.
-DEFAULT_MUSIC_MODEL = None
+# §920 (2026-12-20): eleven_text_to_sound_v2 is deprecated (removed 2027-03-01); the API reference lists v2 and v3 for POST
+# /v1/sound-generation's model_id, v2 still the endpoint default. v3 follows multi-instruction prompts more closely. Looping works only
+# on v2 (elevenlabs.io/blog/sfx-v3-for-developers), and nothing here sends `loop`.
+DEFAULT_SFX_MODEL = "eleven_text_to_sound_v3"
+# §920 (2026-12-20): POST /v1/music's endpoint default is still music_v1 (to be removed 2027-01-31); music_v2_5 is the newest
+# (elevenlabs.io/docs/overview/capabilities/music). Sent explicitly so a default change on their side never moves the sound.
+DEFAULT_MUSIC_MODEL = "music_v2_5"
 
 MIN_SFX_DURATION_S = 0.5
 MAX_SFX_DURATION_S = 30.0
@@ -392,9 +394,8 @@ def generate_music(
     return value, not out_path, since they may differ.
 
     length_ms must be at least MIN_MUSIC_LENGTH_MS — validated before any
-    HTTP call. `model` is normally left unset: the verified /v1/music call
-    (Task 0) sent no model_id at all, so one is only added to the request
-    body when a caller explicitly passes one.
+    HTTP call. `model` defaults to DEFAULT_MUSIC_MODEL and is sent as
+    model_id; pass an empty string to omit it (the endpoint's own default).
 
     A plan-gated response (an account without the music entitlement) raises
     ConnectorError("ElevenLabs music needs a paid plan.",
