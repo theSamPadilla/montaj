@@ -313,7 +313,7 @@ class TestGenerateMusic:
         with open(result, "rb") as f:
             assert f.read() == b"music-bytes"
 
-    def test_request_shape_omits_model_id_by_default(self, monkeypatch, tmp_path):
+    def test_request_shape_sends_the_default_model_id(self, monkeypatch, tmp_path):
         captured = {}
 
         def fake_retry(method, url, **kwargs):
@@ -327,7 +327,7 @@ class TestGenerateMusic:
         out = str(tmp_path / "out.mp3")
         result = mod.generate_music("ambient pad", out, length_ms=5000)
         assert result == out
-        assert captured["json"] == {"prompt": "ambient pad", "music_length_ms": 5000}
+        assert captured["json"] == {"prompt": "ambient pad", "music_length_ms": 5000, "model_id": "music_v2_5"}
         assert captured["url"] == f"{mod.BASE}/v1/music"
         with open(out, "rb") as f:
             assert f.read() == b"music-bytes"
