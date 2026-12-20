@@ -1155,7 +1155,7 @@ class TestBestModelDefaults:
         assert mod.DEFAULT_MUSIC_MODEL == "lyria-4"
         # §550: Google shut down every Veo 3.1 preview id on 2026-10-22 and names
         # this as the replacement (ai.google.dev/gemini-api/docs/deprecations).
-        assert mod.DEFAULT_VIDEO_MODEL == "gemini-omni-1.1-flash"
+        assert mod.DEFAULT_VIDEO_MODEL == "gemini-omni-1.2-flash"
 
     def test_default_image_model_reaches_request_without_refs(self, monkeypatch, tmp_path):
         """The new default must actually flow through to generate_content,
