@@ -177,6 +177,8 @@ export default function RailLayout({
   const sideItem = CAROUSEL_RAIL_ITEMS.find((i) => i.id === side)
   const notesItem = CAROUSEL_RAIL_ITEMS.find((i) => i.id === 'notes')!
   const idx = Math.max(0, slideIds.indexOf(selectedSlideId ?? ''))
+  // An empty carousel is on slide 0 of 0, not 1 of 0.
+  const slideNo = slideIds.length === 0 ? 0 : idx + 1
   const g = gcd(size[0], size[1]) || 1
   const ratio = `${size[0] / g}:${size[1] / g}`
 
@@ -291,10 +293,10 @@ export default function RailLayout({
           className={railGhostBtn}
           aria-expanded={slidesOpen}
           aria-haspopup="listbox"
-          aria-label={`Slides ${idx + 1} / ${slideIds.length}`}
+          aria-label={`Slides ${slideNo} / ${slideIds.length}`}
           onClick={() => { onBeforeToggle(); setZoomOpen(false); setSlidesOpen((o) => !o) }}
         >
-          Slides {idx + 1} / {slideIds.length}
+          Slides {slideNo} / {slideIds.length}
         </button>
         <button
           type="button"

@@ -556,6 +556,17 @@ describe('CaptionListPanel toolbar actions', () => {
     expect(screen.queryByText('Regenerate captions')).toBeNull()
   })
 
+  it('both footer labels stay on one line, with their icons at full size, and wrap as whole buttons', () => {
+    renderPanel({ withRegenerate: true })
+    const regenerate = screen.getByText('Regenerate captions')
+    const remove = screen.getByText('Remove all')
+    for (const b of [regenerate, remove]) {
+      expect(b.className).toContain('whitespace-nowrap')
+      expect(b.querySelector('svg')!.getAttribute('class')).toContain('shrink-0')
+    }
+    expect(regenerate.parentElement!.className).toContain('flex-wrap')
+  })
+
   it('Remove all requires two clicks and commits captions: null on the second', () => {
     const { onCaptionEdit } = renderPanel()
     const removeBtn = screen.getByText('Remove all')

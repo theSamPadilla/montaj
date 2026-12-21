@@ -1293,16 +1293,18 @@ function CaptionListPanelBody({
               The generate / remove triggers live at the BOTTOM of the Captions
               tab, out of the way of the list. Reachable only when captions
               exist, so this is unconditional rather than re-gated on the count;
-              the empty state above keeps its own primary Generate button. */}
-          <div className="shrink-0 border-t border-[var(--editor-border)] px-3 py-2.5 flex items-center gap-2">
+              the empty state above keeps its own primary Generate button.
+              Each label stays on one line: in a narrow panel the second button
+              moves to its own row. */}
+          <div className="shrink-0 border-t border-[var(--editor-border)] px-3 py-2.5 flex flex-wrap items-center gap-2">
             {onRegenerateCaptions && (
               <button
                 type="button"
                 onClick={onRegenerateCaptions}
                 disabled={captionsGenerating}
-                className="flex-1 flex items-center justify-center gap-1.5 h-8 rounded-md border border-[var(--editor-border)] bg-[var(--editor-surface)] text-xs font-medium text-[var(--editor-text)] transition-colors hover:border-[var(--editor-accent)] hover:text-[var(--editor-accent)] disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none"
+                className="flex-auto flex items-center justify-center gap-1.5 whitespace-nowrap h-8 px-3 rounded-md border border-[var(--editor-border)] bg-[var(--editor-surface)] text-xs font-medium text-[var(--editor-text)] transition-colors hover:border-[var(--editor-accent)] hover:text-[var(--editor-accent)] disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none"
               >
-                <RefreshCw size={13} className={captionsGenerating ? 'animate-spin' : undefined} />
+                <RefreshCw size={13} className={`shrink-0${captionsGenerating ? ' animate-spin' : ''}`} />
                 Regenerate captions
               </button>
             )}
@@ -1310,7 +1312,7 @@ function CaptionListPanelBody({
               <button
                 type="button"
                 onClick={handleRemoveAllClick}
-                className={`flex items-center justify-center gap-1.5 h-8 px-3 rounded-md border text-xs font-medium transition-colors ${
+                className={`flex-auto flex items-center justify-center gap-1.5 whitespace-nowrap h-8 px-3 rounded-md border text-xs font-medium transition-colors ${
                   confirmRemove
                     ? (mode === 'light' ? 'bg-red-50 border-red-400 text-red-700' : 'bg-red-500/15 border-red-500/60 text-red-400')
                     : (mode === 'light'
@@ -1318,7 +1320,7 @@ function CaptionListPanelBody({
                         : 'border-[var(--editor-border)] bg-[var(--editor-surface)] text-[color-mix(in_srgb,var(--editor-text)_70%,transparent)] hover:border-red-500/50 hover:text-red-400')
                 }`}
               >
-                <Trash2 size={13} />
+                <Trash2 size={13} className="shrink-0" />
                 {confirmRemove ? 'Really remove?' : 'Remove all'}
               </button>
             )}

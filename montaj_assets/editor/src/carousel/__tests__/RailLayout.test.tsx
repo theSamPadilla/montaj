@@ -52,6 +52,14 @@ function mount(extra: Partial<React.ComponentProps<typeof CarouselEditor>> = {})
   const r = render(<CarouselEditor project={makeProject()} adapter={adapter} onProjectChange={vi.fn()} layout="rail" {...extra} />)
   return { adapter, ...r }
 }
+
+it('an empty carousel counts 0 / 0, and one with slides counts from 1', () => {
+  const empty = render(<CarouselEditor project={{ ...makeProject(), slides: [] }} adapter={makeAdapter()} onProjectChange={vi.fn()} layout="rail" />)
+  expect(empty.getByRole('button', { name: 'Slides 0 / 0' }).textContent).toBe('Slides 0 / 0')
+  empty.unmount()
+  mount()
+  expect(document.querySelector('[aria-label^="Slides 1 / "]')).not.toBeNull()
+})
 const rail = (r: ReturnType<typeof mount>) => r.getByRole('navigation', { name: 'Editor rail' })
 const item = (r: ReturnType<typeof mount>, name: string) => within(rail(r)).getByRole('button', { name })
 const wrapperOf = (id: string) => { const els = document.querySelectorAll(`[data-element-id="${id}"]`); return els[els.length - 1] as HTMLElement }
