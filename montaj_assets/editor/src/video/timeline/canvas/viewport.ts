@@ -282,6 +282,8 @@ export interface WheelLike {
   ctrlKey: boolean
   metaKey: boolean
   altKey: boolean
+  /** Optional so callers that never had it (tests, synthetic events) keep compiling. */
+  shiftKey?: boolean
 }
 
 /**
@@ -291,6 +293,9 @@ export interface WheelLike {
  *                   `exp(-deltaY * 0.002)` step is the DOM path's verbatim, so
  *                   a wheel tick (deltaY ≈ 100) is the same ≈18% either side.
  *   Alt + wheel     horizontal pan by deltaY pixels.
+ *   Shift + wheel   the same, for a mouse wheel with no horizontal axis. When
+ *                   the OS has already turned it horizontal (deltaX), the
+ *                   horizontally-dominant branch below takes it instead.
  *   plain wheel     NOT intercepted — the page/container must keep scrolling
  *                   vertically. The one exception is a horizontally-dominant
  *                   plain wheel (trackpad two-finger swipe), which the DOM
@@ -300,6 +305,7 @@ export interface WheelLike {
 export function wheelIntent(e: WheelLike, pivotX: number): WheelIntent {
   if (e.ctrlKey || e.metaKey) return { kind: 'zoom', factor: Math.exp(-e.deltaY * 0.002), pivotX }
   if (e.altKey) return { kind: 'pan', deltaPx: e.deltaY }
+  if (e.shiftKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) return { kind: 'pan', deltaPx: e.deltaY }
   if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return { kind: 'pan', deltaPx: e.deltaX }
   return { kind: 'none' }
 }

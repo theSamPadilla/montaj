@@ -344,6 +344,14 @@ describe('wheel semantics (ported from useTimelineZoom)', () => {
     expect(at({ deltaX: 80, deltaY: 5 })).toEqual({ kind: 'pan', deltaPx: 80 })
   })
 
+  it('Shift-wheel pans horizontally by deltaY (a mouse wheel with no horizontal axis)', () => {
+    expect(at({ shiftKey: true, deltaY: 90 })).toEqual({ kind: 'pan', deltaPx: 90 })
+  })
+
+  it('Shift-wheel the OS already turned horizontal still pans by deltaX', () => {
+    expect(at({ shiftKey: true, deltaX: 90, deltaY: 0 })).toEqual({ kind: 'pan', deltaPx: 90 })
+  })
+
   it('applies an intent to the viewport', () => {
     const v = vp({ pxPerSecond: 20, scrollSeconds: 10, widthPx: 1000 })
     const zoomed = applyWheelIntent(v, { kind: 'zoom', factor: 2, pivotX: 0 }, 600)
