@@ -2,6 +2,7 @@
 //
 // createBakeProgress (renderer.js): the bake's one overall frame counter, the
 // line the app's export bar moves on between whole chunks.
+import { SUBFRAMES_3D } from '../motion-blur.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createBakeProgress, renderAllSegments, chunkJobs } from '../renderer.js'
@@ -113,8 +114,12 @@ test('two 3D lanes: the chunk line says lanes 2 and bake left divides the queued
 })
 
 test('a motion-blur 3D chunk names its subframes', async () => {
+  // A 3D segment takes at least SUBFRAMES_3D sub-frames when blur is on (motion-blur.js subframesOf, 08f0569f), so blur 4 logs x8.
   const lines = await run([stage('a')], () => 5000, { motionBlur: 4 })
-  assert.ok(lines.includes('3d chunk a: 10 frames x4 in 5000 ms (lanes 1)'))
+  assert.ok(lines.includes(`3d chunk a: 10 frames x${SUBFRAMES_3D} in 5000 ms (lanes 1)`), lines.join(' | '))
+  // A 2D job is never raised, and blur off stays x1.
+  const off = await run([stage('a')], () => 5000)
+  assert.ok(off.includes('3d chunk a: 10 frames x1 in 5000 ms (lanes 1)'))
 })
 
 // --- seeds, whole-render tally, lane arithmetic (§737) -------------------------
