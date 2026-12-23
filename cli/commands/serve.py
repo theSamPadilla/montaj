@@ -39,12 +39,15 @@ def register(subparsers):
 
 def handle(args):
     import uvicorn
+    from cli.parent_watch import watch_parent
     from serve import save_guard
 
     # §477: the shell secret is read from stdin (and stdin closed) before the checks below
     # spawn anything, so no child inherits the shell's pipe. The server import runs it again
     # and keeps what this run took.
     save_guard.startup()
+    # Before the checks too: a host gone during them is noticed.
+    watch_parent()
     missing = check_fatal_deps()
     if missing:
         print(red("error: missing dependencies:"), file=sys.stderr)
