@@ -49,3 +49,29 @@ test('renderer.js logs each stage line once per page with the prefix the app rea
   assert.match(sample, /for \(const w of stageWarnings\) warnings\.push\(w\)/)
   assert.match(sample, /\|\| stageWarnings\.size > 0\n/)
 })
+
+import { cleanHostNotes, hostNoteLines, sceneClock } from '../stage-warnings.js'
+
+test('cleanHostNotes keeps clean text only, each once, long ones cut', () => {
+  assert.deepEqual(cleanHostNotes(undefined), [])
+  assert.deepEqual(cleanHostNotes('x'), [])
+  assert.deepEqual(cleanHostNotes([1, null, {}, '', '  ', 'a  b', 'a b']), ['a b'])
+  const long = cleanHostNotes(['x'.repeat(500)])[0]
+  assert.equal(long.length, 300)
+  assert.ok(long.endsWith('...'))
+})
+
+test('hostNoteLines: one line per note per scene with the first time, in time order, ending "and N more"', () => {
+  assert.equal(sceneClock(65.4), '1:05')
+  const lines = hostNoteLines([
+    { scene: 's', at: 12, text: 'B' }, { scene: 's', at: 3, text: 'A' }, { scene: 's', at: 30, text: 'A' }, { scene: 't', at: 40, text: 'A' },
+  ])
+  assert.deepEqual(lines, [
+    'page warning: model3d: In the 3D scene at 0:03: A',
+    'page warning: model3d: In the 3D scene at 0:12: B',
+    'page warning: model3d: In the 3D scene at 0:40: A',
+  ])
+  const many = hostNoteLines(Array.from({ length: 10 }, (_, i) => ({ scene: 's', at: i, text: `n${i}` })))
+  assert.equal(many.length, 8)
+  assert.equal(many.at(-1), 'page warning: model3d: and 3 more notes about the 3D scenes')
+})

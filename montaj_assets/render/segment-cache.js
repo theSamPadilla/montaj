@@ -69,6 +69,7 @@ import { spawnSync } from 'child_process'
 import { fileURLToPath } from 'url'
 import { createHash } from 'crypto'
 import { isScene3dSegment } from './memory.js'
+import { cleanHostNotes } from './stage-warnings.js'
 import { shutterOf } from './motion-blur.js'
 import { SCENE3D_STAGE_ENV } from './scene3d.js'
 import { softwareAllowed } from './gpu-3d.js'
@@ -502,6 +503,8 @@ export function openSegmentCache({ dir, context = {}, log = defaultLog, probe = 
         fields: fieldsOf(job).fields,
         // A cinematic chunk's camera cuts (segment frames): a reused chunk still gives its segment's filter its shots.
         ...(Array.isArray(extra?.cuts) ? { cuts: extra.cuts.filter(Number.isFinite) } : {}),
+        // What the cinematic host said about this chunk (stage-warnings.js cleanHostNotes): a reused chunk tells it again.
+        ...(Array.isArray(extra?.notes) && extra.notes.length ? { notes: cleanHostNotes(extra.notes) } : {}),
       }
       writeFileSync(tmpJson, JSON.stringify(manifest))
       renameSync(tmpJson, json)
@@ -562,6 +565,20 @@ export function openSegmentCache({ dir, context = {}, log = defaultLog, probe = 
         const key = keyOf(job)
         const hit = key ? checked.get(key) : null
         return hit && Array.isArray(hit.manifest?.cuts) ? hit.manifest.cuts : null
+      } catch {
+        return null
+      }
+    },
+
+    /**
+     * The host notes the entry this export uses for `job` was stored with, or null (an older entry, a 2D job or a miss).
+     * Never throws, and an entry without notes is still a valid hit.
+     */
+    notesOf(job) {
+      try {
+        const key = keyOf(job)
+        const hit = key ? checked.get(key) : null
+        return hit && Array.isArray(hit.manifest?.notes) ? hit.manifest.notes : null
       } catch {
         return null
       }

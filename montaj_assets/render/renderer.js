@@ -27,6 +27,7 @@ import { overlayPageLaunchOptions, installPageGuard } from './page-guard.js'
 import { installFxRead } from './fx-read.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
 import { stageWarningOf, STAGE_WARNING_PREFIX } from './stage-warnings.js'
+import { cleanHostNotes, hostNoteLines } from './stage-warnings.js'
 import { captureWithThree, isThreeBlurUnsupported } from './three-frame.js'
 import { check3dGraphics, no3dGraphicsError, softwareAllowed } from './gpu-3d.js'
 import { createReadRecorder } from './read-set.js'
@@ -382,6 +383,16 @@ export async function renderAllSegments(segments, config = {}) {
   // A cinematic segment's camera cuts (segment frames), from its chunks: each chunk's page reports the scene's whole
   // list, and a reused chunk the list it was stored with. assemble keeps the host's segment filter to each shot.
   const segmentCuts = new Map()
+  // What a cinematic host said about each 3D chunk (captureChunk's `{ notes }`), live or kept with a reused chunk: one line per
+  // note per scene with its first time, written to the log once the chunks are in (assemble), where the app reads them.
+  const sceneNotes = []
+  const noteScene = (job, notes) => {
+    if (job.cinematic !== true) return
+    const texts = cleanHostNotes(notes)
+    if (!texts.length) return
+    const at = (Number(job.startSeconds) || 0) + (Number(job.frameStart) || 0) / (Number(job.fps) > 0 ? Number(job.fps) : 30)
+    for (const text of texts) sceneNotes.push({ scene: job.id, at, text })
+  }
   const noteCuts = (job, cuts) => {
     if (job.cinematic !== true || !Array.isArray(cuts)) return
     if (!segmentCuts.has(job.id)) segmentCuts.set(job.id, new Set())
@@ -408,6 +419,7 @@ export async function renderAllSegments(segments, config = {}) {
     reusedPaths.add(hit)
     keepChunk(job, hit)
     noteCuts(job, cache.cutsOf?.(job))
+    noteScene(job, cache.notesOf?.(job))
     log(`reused ${chunkLabel(job)} (${jobsDone}/${jobs.length} done)`)
   }
   queueReady = true
@@ -595,11 +607,11 @@ export async function renderAllSegments(segments, config = {}) {
         const label = chunkLabel(job)
         log(`rendering ${label} (${job.frameEnd - job.frameStart} frames)...`)
         // `reads` (§737): what a 3D chunk's page read (read-set.js); a renderJob that gives none read nothing.
-        let webmPath, reads, cuts
+        let webmPath, reads, cuts, chunkNotes
         let lanesNow = 1
         if (is3d) lanes3dActive.add(workerIdx)
         try {
-          ({ webmPath, reads, cuts } = await renderJob(current, job, { onFrame: noteFrame, threads: encoderThreads }))
+          ({ webmPath, reads, cuts, notes: chunkNotes } = await renderJob(current, job, { onFrame: noteFrame, threads: encoderThreads }))
           lanesNow = Math.max(1, running3d)
           const took = now() - jobStart
           const frames = job.frameEnd - job.frameStart
@@ -618,7 +630,8 @@ export async function renderAllSegments(segments, config = {}) {
         jobsOnThisBrowser++
         log(`encoded ${label} (${jobsDone}/${jobs.length} done)`)
         // §737: kept for the next export. Never fails the render (segment-cache.js store).
-        if (cache && is3d) cache.store(job, webmPath, reads, { cuts })
+        if (cache && is3d) cache.store(job, webmPath, reads, { cuts, notes: chunkNotes })
+        noteScene(job, chunkNotes)
         keepChunk(job, webmPath)
         noteCuts(job, cuts)
 
@@ -674,6 +687,7 @@ export async function renderAllSegments(segments, config = {}) {
 
   // Reassemble multi-chunk segments. A reused chunk is the cache's own file: the concat leaves it in place.
   async function assemble() {
+    for (const l of hostNoteLines(sceneNotes)) log(l)
     const results = []
     for (const seg of segments) {
       const chunks = chunkResults.get(seg.id) || []
@@ -1096,7 +1110,7 @@ async function renderChunkOnce(worker, job, { onFrame, threads, recorder = null 
     // naming it, rather than exporting without it (page-guard.js).
     guard.assertPropsServed()
     await sinkFor(sinkBlursInPage ?? (job.cinematic === true || blursInPage(job))).end()
-    return { webmPath: chunkMkv, ...(recorder ? { reads: recorder.reads(guard.blocked) } : {}), ...(at.cuts ? { cuts: at.cuts } : {}) }
+    return { webmPath: chunkMkv, ...(recorder ? { reads: recorder.reads(guard.blocked) } : {}), ...(at.cuts ? { cuts: at.cuts } : {}), ...(at.notes ? { notes: at.notes } : {}) }
   } catch (err) {
     await sink?.abort()
     rmSync(chunkMkv, { force: true })
@@ -1464,13 +1478,16 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
       const host = await scene3dHost()
       if (!host) throw new CinematicUnavailableError('The path-traced renderer is not available on this machine.')
       at.phase = 'cinematic'
-      await host.captureChunk({
+      const hosted = await host.captureChunk({
         page, job, cuts, log,
         frameTimes: (frame) => frameTimes(job, frame, cuts),
         // A test frame kept as a Cinematic still (render.js --keep-frames) is the host's PNG, kept before the encode.
         write: keepingWrite(job, (png) => sinkFor(true).write(png)),
         onFrame: (info) => { reportCinematicFrame(job.id, info); onFrame?.() },
       })
+      // What the host left out or drew differently (optional `{ notes }`; nothing from an older host).
+      const hostNotes = cleanHostNotes(hosted?.notes)
+      if (hostNotes.length) at.notes = hostNotes
       return guard
     }
     at.phase = 'overlay-capture'

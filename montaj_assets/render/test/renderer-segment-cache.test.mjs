@@ -300,3 +300,69 @@ test('what a chunk\'s page read rides from renderJob to the cache: a changed rea
   assert.deepEqual(calls, ['a'])
   assert.match(again.lines.join('\n'), /segment cache: a not reused \(.*texture\.png changed\)/)
 })
+
+// ---- what a cinematic host says about its chunks (captureChunk's `{ notes }`, stage-warnings.js): one `page warning: model3d:` line
+// per note per scene with its first time, kept with the chunk so a reused chunk tells it again.
+
+const NOTE_LINE = /page warning: model3d: In the 3D scene at ([\d:]+): ([^\n]+)/g
+const noteLines = (stderr) => [...stderr.matchAll(NOTE_LINE)].map((m) => [m[1], m[2]])
+
+/** fakeRender that also returns the host's notes for a chunk (`notesFor(job)`). */
+function fakeHost(calls, notesFor) {
+  const base = fakeRender(calls)
+  return async (w, job, o) => ({ ...(await base(w, job, o)), ...(notesFor(job) !== undefined ? { notes: notesFor(job) } : {}) })
+}
+
+test('a host note from several chunks of one scene is one line with its first time, and a reused export tells it again', async () => {
+  const { cacheDir, segDir } = scratch()
+  const segs = [shot(segDir, 'shot', 9, { cinematic: true, cinematicKey: 'host-test', startSeconds: 65 })]
+  const launchWorker = async () => ({ close: async () => {} })
+  const notesFor = (j) => (j.chunkIndex === 1 ? ['The liquid was not drawn.', 'Spots are plain.'] : ['The liquid was not drawn.'])
+  const first = await exportOnce(cacheDir, [segs], { renderJob: fakeHost([], notesFor), launchWorker })
+  assert.equal(first.error, null)
+  assert.deepEqual(noteLines(first.stderr), [['1:05', 'The liquid was not drawn.'], ['1:05', 'Spots are plain.']])
+
+  const calls = []
+  const again = await exportOnce(cacheDir, [segs], { renderJob: fakeHost(calls, notesFor), launchWorker })
+  assert.equal(again.error, null)
+  assert.deepEqual(calls, [], 'every chunk reused')
+  assert.deepEqual(noteLines(again.stderr), noteLines(first.stderr), 'a reused chunk keeps its notes')
+})
+
+test('the same scene used twice in a film gets a note line for each time', async () => {
+  const { cacheDir, segDir } = scratch()
+  const segs = [shot(segDir, 'a', 3, { cinematic: true, cinematicKey: 'host-test', startSeconds: 5 }), shot(segDir, 'b', 3, { cinematic: true, cinematicKey: 'host-test', startSeconds: 20 })]
+  const run = await exportOnce(cacheDir, [segs], { renderJob: fakeHost([], () => ['The ocean was not drawn.']), launchWorker: async () => ({ close: async () => {} }) })
+  assert.deepEqual(noteLines(run.stderr), [['0:05', 'The ocean was not drawn.'], ['0:20', 'The ocean was not drawn.']])
+})
+
+test('a host that returns nothing, or garbage, changes nothing: no lines, no error', async () => {
+  for (const bad of [undefined, 'x', [1, {}, null, '', '  '], { a: 1 }]) {
+    const { cacheDir, segDir } = scratch()
+    const segs = [shot(segDir, 'shot', 3, { cinematic: true, cinematicKey: 'host-test' })]
+    const run = await exportOnce(cacheDir, [segs], { renderJob: fakeHost([], () => bad), launchWorker: async () => ({ close: async () => {} }) })
+    assert.equal(run.error, null, JSON.stringify(bad))
+    assert.deepEqual(noteLines(run.stderr), [], JSON.stringify(bad))
+  }
+})
+
+test('more notes than there are places end with "and N more"', async () => {
+  const { cacheDir, segDir } = scratch()
+  const segs = [shot(segDir, 'shot', 3, { cinematic: true, cinematicKey: 'host-test' })]
+  const run = await exportOnce(cacheDir, [segs], { renderJob: fakeHost([], () => Array.from({ length: 12 }, (_, i) => `note ${i}`)), launchWorker: async () => ({ close: async () => {} }) })
+  assert.equal(run.error, null)
+  assert.equal(noteLines(run.stderr).length, 7, 'eight places: seven notes and the rest named')
+  assert.match(run.stderr, /page warning: model3d: and 5 more notes about the 3D scenes/)
+})
+
+test('a chunk kept without notes (an older entry) is still reused, with no note and no render', async () => {
+  const { cacheDir, segDir } = scratch()
+  const segs = [shot(segDir, 'shot', 3, { cinematic: true, cinematicKey: 'host-test' })]
+  const jobs = chunkJobs(segs, baseConfig).jobs
+  assert.ok(openCache(cacheDir).store(jobs[0], fixture3))
+  const calls = []
+  const run = await exportOnce(cacheDir, [segs], { renderJob: fakeHost(calls, () => ['never asked']), launchWorker: async () => ({ close: async () => {} }) })
+  assert.equal(run.error, null)
+  assert.deepEqual(calls, [])
+  assert.deepEqual(noteLines(run.stderr), [])
+})

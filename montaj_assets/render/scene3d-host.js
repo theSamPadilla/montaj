@@ -19,7 +19,11 @@
  *       (stampCinematic) and goes into the segment-cache key (segment-cache.js),
  *       so a chunk rendered at another quality or by another renderer is never
  *       reused.
- *   export async function captureChunk({ page, job, cuts, frameTimes, write, onFrame, log }): Promise<void>
+ *   export async function captureChunk({ page, job, cuts, frameTimes, write, onFrame, log }): Promise<void | { notes?: string[] }>
+ *       `notes`: what the host left out or drew differently for this chunk, one sentence each in words a person knows (no internal
+ *       names). Each becomes a `page warning: model3d: In the 3D scene at m:ss: <note>` line in the render log (once per scene,
+ *       with the first time), and is kept with the chunk in the segment cache so a reused chunk tells it again
+ *       (stage-warnings.js hostNoteLines). Anything else returned, or nothing, is ignored.
  *       `onFrame(info?)` once per frame written. A frame the host rendered just now passes
  *       `{ frame, ms }`: its render time, without the chunk's one-off setup. That is what
  *       the 2-frame test (render.js --cinematic-test) multiplies out. A job marked
