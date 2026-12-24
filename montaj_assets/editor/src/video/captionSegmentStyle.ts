@@ -61,7 +61,7 @@ export function applyCaptionStyle(captions: Captions, patch: CaptionStylePatch, 
     const ids = new Set(scope.ids)
     return {
       ...captions,
-      segments: captions.segments.map(s => {
+      segments: (captions.segments ?? []).map(s => {
         if (!s.id || !ids.has(s.id)) return s
         const next: Record<string, unknown> = { ...s }
         for (const f of fields) {
@@ -83,7 +83,7 @@ export function applyCaptionStyle(captions: Captions, patch: CaptionStylePatch, 
 
   // All: drop this field's override from every segment that has one.
   const keys = fields.map(segmentStyleKey)
-  track.segments = captions.segments.map(s => {
+  track.segments = (captions.segments ?? []).map(s => {
     if (!keys.some(k => s[k] !== undefined)) return s
     const next: Record<string, unknown> = { ...s }
     for (const k of keys) delete next[k]

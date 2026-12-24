@@ -408,6 +408,24 @@ def _validate_audio_tracks(data):
                  f"omit 'end' to play the source's natural length")
 
 
+def _validate_captions_shape(data):
+    """The editor reads captions as an object whose segments are a list of objects. No captions, null, anything
+    empty and missing or null segments all mean "no captions"; any other shape is refused before it is saved."""
+    caps = data.get("captions")
+    if not caps:
+        return
+    if not isinstance(caps, dict):
+        fail("invalid_field", "captions must be an object with a segments list (or left out)")
+    segs = caps.get("segments")
+    if segs is None:
+        return
+    if not isinstance(segs, list):
+        fail("invalid_field", "captions.segments must be a list")
+    for i, seg in enumerate(segs):
+        if not isinstance(seg, dict):
+            fail("invalid_field", f"captions.segments[{i}] must be an object")
+
+
 def _validate_caption_word_colors(data):
     """§558: a caption word's own `color` (words[].color, read by the per-word caption styles) is optional (absent, null or
     ""), and when present a CSS colour (lib/css_color.py). Nothing else of the captions is checked
@@ -690,6 +708,7 @@ def validate_project(path):
 
         _validate_clip_extensions(data, os.path.dirname(os.path.abspath(path)))
         _validate_audio_tracks(data)
+        _validate_captions_shape(data)
         _validate_caption_word_colors(data)
 
     return {"valid": True}

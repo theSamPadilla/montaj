@@ -57,6 +57,9 @@ import {
 // comfortably grabbable and its outline clears the templates' glyph shadows.
 const BOX_PAD = 6
 
+// One array for every track without lines, so the memos keyed on it hold still.
+const NO_SEGMENTS: Captions['segments'] = []
+
 // Corner handles, as [corner, x fraction, y fraction] of the selection box.
 const CORNERS = [['nw', 0, 0], ['ne', 1, 0], ['sw', 0, 1], ['se', 1, 1]] as const
 
@@ -168,8 +171,10 @@ export default function CaptionPreview({
   manyChangeRef.current = onCaptionSegmentsChange
   // Read at release: the group's patches are relative to the geometry from
   // before the gesture, which is what the track still holds then.
-  const segmentsRef = useRef(track.segments)
-  segmentsRef.current = track.segments
+  // A project's captions can be an object without lines ({}): no captions.
+  const allSegs = track.segments ?? NO_SEGMENTS
+  const segmentsRef = useRef(allSegs)
+  segmentsRef.current = allSegs
   const selectedSet = new Set(selectedCaptionIds ?? (selectedCaptionId ? [selectedCaptionId] : []))
 
   // Scale the design-canvas layer to fit the actual player size. The player's
@@ -199,7 +204,7 @@ export default function CaptionPreview({
   }, [track.style, compileOverlay, resolveCaptionTemplate])
 
   const frame    = Math.round(currentTime * fps)
-  const lastSeg  = track.segments[track.segments.length - 1]
+  const lastSeg  = allSegs[allSegs.length - 1]
 
   // EVERY segment the template is showing, lane-ascending. `activeCaptionSegments`
   // quantizes to `frame / fps` (not raw currentTime) and applies the templates'
@@ -260,7 +265,7 @@ export default function CaptionPreview({
   // load the union then, and exactly the track's list otherwise.
   const fontsToLoad = captionFontsFor(
     track.style,
-    track.segments.some(s => s.googleFonts !== undefined) ? captionGoogleFonts(track) : googleFonts,
+    allSegs.some(s => s.googleFonts !== undefined) ? captionGoogleFonts(track) : googleFonts,
   )
   useEffect(() => { ensureGoogleFontsLoaded(fontsToLoad) }, [String(fontsToLoad)])
 
@@ -271,7 +276,7 @@ export default function CaptionPreview({
   // off the segment, so this is all it takes for the captions to follow the
   // cursor.
   const segments = live && drag
-    ? liveCaptionSegments(track.segments, drag, live, allMode).filter(s => drawn.some(d => d.id !== undefined ? d.id === s.id : d === s))
+    ? liveCaptionSegments(allSegs, drag, live, allMode).filter(s => drawn.some(d => d.id !== undefined ? d.id === s.id : d === s))
     : (drawn as CaptionSegment[])
 
   const element  = (factory && scale !== null)

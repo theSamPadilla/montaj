@@ -53,7 +53,7 @@ export function makeCaptionEdit(
 ) {
   return (patch: string | CaptionEditPatch) => {
     if (!project.captions) return
-    const segments = project.captions.segments
+    const segments = project.captions.segments ?? []
     // `target` addresses a segment by index (legacy call sites) or by `id`
     // (new callers). A non-matching target is a no-op — no update, no callback.
     const idx = typeof target === 'number' ? target : segments.findIndex((s) => s.id === target)
@@ -133,7 +133,7 @@ export function makeCaptionEditAll(
 ) {
   return (patch: CaptionEditAllPatch) => {
     const captions = project.captions
-    if (!captions || captions.segments.length === 0) return
+    if (!captions?.segments?.length) return
     const definedPatch: CaptionEditAllPatch = {}
     for (const key of ALL_SEGMENT_FIELDS) {
       if (patch[key] !== undefined) (definedPatch as Record<string, unknown>)[key] = patch[key]
@@ -171,7 +171,7 @@ export function makeCaptionEditMany(
     const captions = project.captions
     if (!captions) return
     let changed = false
-    const segments = captions.segments.map((s) => {
+    const segments = (captions.segments ?? []).map((s) => {
       // Own keys only: project.json is hand-editable, so an id like
       // `constructor` must not read through to Object.prototype.
       const patch = s.id !== undefined && Object.prototype.hasOwnProperty.call(patches, s.id) ? patches[s.id] : undefined

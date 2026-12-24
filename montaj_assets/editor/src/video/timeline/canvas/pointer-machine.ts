@@ -727,7 +727,7 @@ function replaceCaptionSegment(project: Project, id: string, patch: Partial<Capt
     ...project,
     captions: {
       ...project.captions,
-      segments: project.captions.segments.map(seg => (seg.id === id ? { ...seg, ...patch } : seg)),
+      segments: (project.captions.segments ?? []).map(seg => (seg.id === id ? { ...seg, ...patch } : seg)),
     },
   }
 }

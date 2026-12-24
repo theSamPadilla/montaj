@@ -130,7 +130,7 @@ function languageName(code: string): string {
 /** The languages a caption track has, in drawing order: the source first (keyed by its recorded `lang`, or
  *  "source" when unknown, and called "Original" then), then each translated row's language. */
 export function captionLanguages(track: Pick<Captions, 'lang' | 'segments'>): Array<{ key: string; label: string }> {
-  const langs = [...new Set(track.segments.filter(isCaptionTranslation).map(s => s.lang as string))]
+  const langs = [...new Set((track.segments ?? []).filter(isCaptionTranslation).map(s => s.lang as string))]
   return [
     { key: track.lang ?? 'source', label: track.lang ? languageName(track.lang) : 'Original' },
     ...langs.map(l => ({ key: l, label: languageName(l) })),
@@ -442,7 +442,7 @@ function CaptionListPanelBody({
   const selectedSegs = useMemo(() => {
     if (!captionTrack) return []
     const idSet = new Set(selectedIds)
-    return captionTrack.segments.filter(s => s.id && idSet.has(s.id))
+    return (captionTrack.segments ?? []).filter(s => s.id && idSet.has(s.id))
   }, [captionTrack, selectedIds])
   const selectedSeg = selectedSegs[0]
   // Where a Format-tab edit lands: every caption, the selected ones, or (off

@@ -500,7 +500,7 @@ export function applyCutToTracks<P extends Project>(project: P, cut: Cut): P {
   )
 
   const newCaptions = project.captions
-    ? { ...project.captions, segments: applyCutToCaptions(project.captions.segments, cut) }
+    ? { ...project.captions, segments: applyCutToCaptions(project.captions.segments ?? [], cut) }
     : project.captions
 
   return { ...project, tracks: newTracks, captions: newCaptions, ...cutAnchors(project, cut, 0) }
@@ -602,7 +602,7 @@ export function collapseGaps<P extends Project>(
 
   let newCaptions = project.captions
   if (remapCaptions && newCaptions) {
-    const segments = newCaptions.segments.map(seg => {
+    const segments = (newCaptions.segments ?? []).map(seg => {
       const d = applyShift(seg.start, seg.end)
       if (d === 0) return seg
       return {
@@ -687,8 +687,8 @@ export function applyCutToItem<P extends Project>(project: P, itemId: string, cu
     // everything after cutEnd, which would misalign adjacent clips.
     let newCaptions = project.captions
     if (newCaptions) {
-      const inner = newCaptions.segments.filter(s => s.end > item.start && s.start < item.end)
-      const outer = newCaptions.segments.filter(s => !(s.end > item.start && s.start < item.end))
+      const inner = (newCaptions.segments ?? []).filter(s => s.end > item.start && s.start < item.end)
+      const outer = (newCaptions.segments ?? []).filter(s => !(s.end > item.start && s.start < item.end))
       const adjusted = applyCutToCaptions(inner, clamped)
       const merged = [...adjusted, ...outer].sort((a, b) => a.start - b.start)
       newCaptions = { ...newCaptions, segments: merged }
@@ -964,7 +964,7 @@ export function rippleDelete<P extends Project>(project: P, itemId: string): P {
   const newCaptions = project.captions
     ? {
         ...project.captions,
-        segments: applyCutToCaptions(project.captions.segments, removed),
+        segments: applyCutToCaptions(project.captions.segments ?? [], removed),
       }
     : project.captions
   const audio = rippleAudio(project.audio, item.end, -duration)
@@ -1177,7 +1177,7 @@ export function slideItem<P extends Project>(project: P, itemId: string, delta: 
     ? {
         ...project.captions,
         segments: shiftCaptionsInWindow(
-          project.captions.segments,
+          project.captions.segments ?? [],
           { start: item.start, end: item.end },
           d,
         ),

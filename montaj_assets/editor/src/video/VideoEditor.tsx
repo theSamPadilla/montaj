@@ -147,7 +147,7 @@ export function backfillCaptionIds<P extends Project>(project: P): P {
   const captions = project.captions
   if (!captions) return project
   const { segments } = captions
-  if (!segments.length || segments.every((seg) => seg.id)) return project
+  if (!segments?.length || segments.every((seg) => seg.id)) return project
 
   const used = new Set(segments.map((seg) => seg.id).filter((id): id is string => !!id))
   let counter = 0
@@ -1971,7 +1971,7 @@ function ReviewSurface<P extends Project>({
     // the spread there would widen `style` back to optional and no longer
     // satisfy `Captions`.
     const captions = base.captions
-    if (!captions) return
+    if (!captions?.segments) return
     const segments = captions.segments.filter(s => s.id !== segmentId)
     if (segments.length === captions.segments.length) return
     // `normalizeCaptionLanes` (same call Timeline.tsx's Delete keymap makes)

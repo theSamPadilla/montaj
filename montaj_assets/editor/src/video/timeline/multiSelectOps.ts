@@ -396,7 +396,7 @@ function shiftCaptions(
 ): Captions | undefined {
   if (!captions) return captions
   let changed = false
-  const segments = captions.segments.map(seg => {
+  const segments = (captions.segments ?? []).map(seg => {
     if (seg.id === undefined || !targets.has(seg.id)) return seg
     changed = true
     const next: CaptionSegment = { ...seg, start: seg.start + delta, end: seg.end + delta }

@@ -81,7 +81,7 @@ export function segmentsInLane(segments: CaptionSegment[], lane: number): Captio
 export function normalizeCaptionLanes(captions: Captions | undefined): Captions | undefined {
   if (!captions) return captions
   const { segments } = captions
-  if (!segments.length) return captions
+  if (!segments?.length) return captions
 
   // Distinct lanes actually in use (after defensive coercion), ascending —
   // the lane at sorted position i renumbers to i, closing any holes. Lane 0,

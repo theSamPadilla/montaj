@@ -74,7 +74,7 @@ function repairSegment(seg: CaptionSegment): CaptionSegment {
 
 export function repairCaptionWords(captions: Captions): Captions | null {
   let changed = false
-  const repairedSegments = captions.segments.map(seg => {
+  const repairedSegments = (captions.segments ?? []).map(seg => {
     const repaired = repairSegment(seg)
     if (repaired !== seg) changed = true
     return repaired
