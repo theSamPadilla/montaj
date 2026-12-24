@@ -786,6 +786,39 @@ export async function filterSegment(input, output, { vf, ranges, pixFmt }) {
 const CHROME_EXIT_WAIT_MS = 1000
 
 /**
+ * How long a page and a browser may take to close. Puppeteer waits without a limit: a page for its tab to go, a browser
+ * for Chrome's process to exit after it said yes to closing. A Chrome whose GPU work macOS refused closed its pages and
+ * never exited, and the export stood still behind it, its own error unsaid (SEEN 2026-12-24, 26 minutes).
+ */
+const CLOSE_LIMIT_MS = 15_000
+
+/** True once `work` settles, false when it has not within `ms`. Never rejects; `work` may settle later, unheard. */
+async function settledWithin(work, ms) {
+  let timer
+  const late = new Promise(resolve => { timer = setTimeout(resolve, ms, false) })
+  try {
+    return await Promise.race([work.then(() => true, () => true), late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Closes `browser`; one still running after `ms` is ended with its helpers (Chrome has a process group of its own). */
+export async function closeBrowser(browser, ms = CLOSE_LIMIT_MS) {
+  const proc = browser.process()
+  const closed = browser.close()
+  if (await settledWithin(closed, ms)) return closed
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return
+  console.error(`[montaj render] a browser did not close within ${ms / 1000} s and was ended`)
+  try {
+    if (process.platform === 'win32') proc.kill()
+    else process.kill(-proc.pid, 'SIGKILL')
+  } catch {
+    proc.kill('SIGKILL')
+  }
+}
+
+/**
  * A stop from outside is not a kill (PL83 review). Serve cancels a render, or
  * supersedes it with a newer export, by SIGTERM to its process group (Chrome
  * runs in a group of its own). Puppeteer's own SIGTERM/SIGHUP handler (on by
@@ -920,7 +953,7 @@ export async function launchWorkerBrowser({ needsGoogleFonts = false, gpuComposi
     clearTimeout(exitWait)
     untrackWorker(worker)
     try {
-      await browser.close()
+      await closeBrowser(browser)
     } catch (err) {
       if (!dead) throw err
     }
@@ -1620,7 +1653,7 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
     }
     return guard
   } finally {
-    await page.close().catch(() => {})
+    await settledWithin(page.close(), CLOSE_LIMIT_MS)
   }
 }
 
