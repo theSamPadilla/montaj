@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from common import fail, get_duration, whisper_weight_path, DEFAULT_WHISPER_MODEL, WHISPER_MODEL_CHOICES
 from ai_video import save_project_changes
 from lib import project_revisions, speech_apply, speech_energy, speech_rehear, speech_source, speech_text, write_places
+from lib.converted import original_of
 from lib.project_tracks import normalize_tracks
 from lib.project_status import is_storyboard_stage
 from lib.project_versions import commit_version, is_own_repo
@@ -273,7 +274,7 @@ def _silence_cut(work, project_path, ti, project_dir, lineage, untranscribed_onl
             warnings.append(f"no silence cut on {cid}: it has keyframes, a speed change or a loop")
             continue
         src = _resolve(it["src"], project_dir)
-        ok, spec = _quiet(waveform_trim.process_one, src, threshold, SILENCE_MIN_S)
+        ok, spec = _quiet(waveform_trim.process_one, original_of(src), threshold, SILENCE_MIN_S)
         if not ok:
             warnings.append(f"no silence cut on {cid}: {spec.get('message', spec.get('error', ''))}"[:300])
             continue
@@ -855,6 +856,11 @@ def _sources_key(project):
     return sorted(f"{s['id']}={s['src']}" for s in project.get("sources") or [] if isinstance(s, dict) and s.get("id"))
 
 
+def _as_originals(key):
+    """A _sources_key by the files its clips were converted from: a conversion leaves the sources what they were."""
+    return sorted(f"{i}={original_of(src)}" for i, _, src in (str(k).partition("=") for k in key))
+
+
 def _unplaced(project, project_dir):
     """The ids of sources with no clip or audio item playing their file."""
     played = {os.path.realpath(_resolve(it["src"], project_dir)) for t in normalize_tracks(copy.deepcopy(project)).get("tracks", [])
@@ -870,7 +876,7 @@ def _stands(project, recut):
     m = project.get(MARKER_KEY)
     if not isinstance(m, dict) or recut:
         return False
-    return m.get("sources") is None or m["sources"] == _sources_key(project)
+    return m.get("sources") is None or _as_originals(m["sources"]) == _as_originals(_sources_key(project))
 
 
 def _over(project):
@@ -1244,7 +1250,7 @@ def _played_mismatch(b, res, project_dir, text):
 
 def _silence_stamp(b, track_id):
     items = b["work"]["tracks"][b["ti"]]["items"]
-    rows = [[os.path.basename(it.get("src") or ""), it.get("inPoint"), it.get("outPoint"), it.get("start"), it.get("end")]
+    rows = [[os.path.basename(original_of(it.get("src") or "")), it.get("inPoint"), it.get("outPoint"), it.get("start"), it.get("end")]
             for it in sorted(items, key=lambda x: float(x.get("start", 0)))]
     blob = json.dumps([track_id, rows], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()[:12]

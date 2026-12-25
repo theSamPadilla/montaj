@@ -9,6 +9,8 @@ import os
 import re
 from dataclasses import dataclass, replace
 
+from lib.converted import clips_named, source_stem
+
 LINE_BREAK_PAUSE_S = 0.6
 LINE_MAX_WORDS = 25
 SHOW_PAUSE_S = 0.15
@@ -49,12 +51,16 @@ def _sidecar_has_transcription(path: str) -> bool:
 
 def sidecar_for(item: dict, has=_sidecar_has_transcription) -> str | None:
     """The item's transcript sidecar, or None. `has` decides whether a sidecar file counts (default: it
-    holds a `transcription` key); speech_set passes a cached "holds a word" check."""
+    holds a `transcription` key); speech_set passes a cached "holds a word" check. A converted clip with none of
+    its own has its source's: it may have been transcribed before the conversion was done."""
     src = item.get("src")
     if src:
         p = os.path.splitext(src)[0] + ".json"
         if has(p):
             return p
+        stem = source_stem(src)
+        if stem and has(stem + ".json") and len(clips_named(stem)) < 2:      # two clips of that name: whose is it?
+            return stem + ".json"
     nsrc = item.get("normalizedSrc")
     if nsrc and item.get("normalizedInPoint") == 0:
         p = os.path.splitext(nsrc)[0] + ".json"
