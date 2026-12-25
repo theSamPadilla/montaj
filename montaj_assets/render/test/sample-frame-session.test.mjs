@@ -350,21 +350,26 @@ test('an overlay that opens while another is captured neither hides it nor loads
   assert.deepEqual(seen, [['visible', 'visible'], ['visible', 'visible']], 'both, when b has opened and when a is in front again')
 })
 
-// Pages of one browser wake each other, and Chrome then calls a page ready after half a second instead of two.
-test('an overlay beside others is drawn no earlier after its page has loaded than Chrome takes for one alone', { timeout: 120_000 }, async (t) => {
+// Pages of one browser wake each other, and Chrome then calls a page ready after half a second instead of two. And a tab
+// behind another gets no animation frames, so an overlay that draws a few more times after it mounts was captured half drawn.
+test('an overlay beside others is drawn no earlier after its page has loaded than Chrome takes for one alone, and as finished', { timeout: 120_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'since-'))
   const names = ['a', 'b', 'c', 'd']
-  // Says how long ago its page had loaded, and goes on by itself: after 1.2 s it has something to do.
+  // Says how long ago its page had loaded and how many of its 12 steps, one an animation frame, it has drawn. After 1.2 s it
+  // has something to do once more.
   for (const n of ['kept', ...names]) writeFileSync(join(dir, `${n}.jsx`), `export default function Since() {
+  const [steps, setSteps] = React.useState(0)
+  React.useEffect(() => { if (steps < 12) requestAnimationFrame(() => setSteps(steps + 1)) }, [steps])
   React.useEffect(() => { const t = setTimeout(() => {}, 1200); return () => clearTimeout(t) }, [])
-  return <div style={{ position: 'absolute', fontSize: 20 }}>{Math.round(performance.now() - performance.getEntriesByType('navigation')[0].loadEventEnd)}</div>
+  return <div style={{ position: 'absolute', fontSize: 20 }}>{[Math.round(performance.now() - performance.getEntriesByType('navigation')[0].loadEventEnd), steps].join(' ')}</div>
 }\n`)
   const session = createSampleSession()
   const draw = (n, measure) => sampleOverlay({ componentPath: join(dir, `${n}.jsx`), props: { call: process.pid }, frame: 5, width: 320, height: 240, measure, session, outPath: join(dir, `${n}.png`) })
   try {
     await draw('kept', false) // its page stays open, so every other one is beside it
     const drawn = await Promise.all(names.map((n) => draw(n, true)))
-    const since = drawn.map((d) => Number(d.measurements.texts[0].text))
+    const [since, steps] = [0, 1].map((i) => drawn.map((d) => Number(d.measurements.texts[0].text.split(' ')[i])))
+    assert.deepEqual(steps, [12, 12, 12, 12], 'the steps that each has drawn')
     assert.ok(since.every((ms) => ms >= 2000), `drawn ${since.join(', ')} ms after they had loaded`)
   } catch (err) {
     if (err.code === 'ERR_ASSERTION' || canSample) throw err
