@@ -32,7 +32,10 @@ before(() => {
   // The overlays below import their neighbours, which the read boundary allows inside the workspace only.
   process.env.MONTAJ_WORKSPACE_DIR = dir
 })
-after(() => { if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }) })   // Windows lets go of a folder late
+after(() => {
+  // A browser that has just ended still holds the folder it ran in on Windows: what stays then is in the temp folder.
+  try { if (dir) rmSync(dir, { recursive: true, force: true }) } catch (e) { if (process.platform !== 'win32') throw e }
+})
 
 /** Writes files into a folder of their own; returns their paths, in order. */
 function files(texts) {
