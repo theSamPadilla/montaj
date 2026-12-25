@@ -56,6 +56,8 @@ A source is decoded once for both readings (`readings`: the envelope and lib/voi
 2 bytes a sample: about 115 MB an hour for each channel); streaming it is left for long sources, if one needs it. The
 readings are then kept on disk (lib/readings_cache), so the next plan or apply does not listen again.
 """
+import bisect
+import itertools
 import math
 import os
 import subprocess
@@ -68,6 +70,7 @@ import numpy as np
 from lib import readings_cache
 from lib import voice as _voice
 from lib.common import fail, ff_path, ffmpeg_bin, run
+from lib.near import near
 from lib.speech_lines import _ends_sentence
 from steps.audio import waveform_trim
 
@@ -210,23 +213,41 @@ class Layer:
     voice: bytearray | None = None    # lib/voice: voiced frames (None: no voice check)
     noise: set = field(default_factory=set)     # frames over the line cut off from any voice (lib/voice): flat
     speech_frames: set = field(default_factory=set)   # frames of words that are speech by their own evidence (§577)
+    own: set = field(default_factory=set)       # attached and speech_frames together: sound that is never noise
     audible: float = _SILENT_DB       # the room plus PROTECT_OVER_ROOM_DB: sound joins a voice through frames over it
 
 
-def layer1(media, env, max_pause, attached=frozenset(), spectral=None, speech_frames=frozenset()):
-    """Layer 1 of `media` (see the module docstring), from its envelope `env`. attached: frames an attached word's
-    own sound holds (_attached_frames): voiced, though under the line. spectral: lib/voice.flags of the media, or None
-    (no voice check): sound over the line cut off from any voiced frame (a piece of continuously audible frames, over
-    the room plus PROTECT_OVER_ROOM_DB, holding no voiced frame, no attached frame and none of `speech_frames`, the
-    frames of words that are speech by their own evidence, `_speech_by_evidence`) is flat (§577 cut voice)."""
-    end = len(env) * FRAME_S
-    if not env:
-        return Layer(env, _SILENT_DB, _SILENT_DB, bytearray(), [], [[0.0, end]], end)
+def _speech_and_room(env, spectral):
+    """(the speech level, the room, the voiced frames or None) of an envelope: the same whatever words are attached."""
     speech = waveform_trim.speech_level(env)
     # the room: the 10th-percentile frame of the flat ones (under the line), so a soft aside filling a tenth of a
     # dense clip is never read as the room; with none flat, the 1st percentile of all
     quiet = [v for v in env if v < speech - SILENCE_BELOW_SPEECH_DB]
     room = waveform_trim.room_level(quiet) if quiet else waveform_trim.percentile(env, ROOM_DENSE_PERCENTILE)
+    if spectral is None or speech <= waveform_trim.DIGITAL_SILENCE_DB:
+        return speech, room, None
+    # voiced: pitched, its low-passed level over the low-passed room plus PROTECT_OVER_ROOM_DB (the room's own
+    # hum never counts); the low-passed room read as the room is, on the quiet frames' own 10 ms, and never over
+    # the room itself (a low-passed level is never over its own full band: a higher reading is a soft word's or
+    # an edge's sound counted in, as in dense speech with soft words and short gaps)
+    thr = speech - SILENCE_BELOW_SPEECH_DB
+    lows = [spectral.low10[k] for k, v in enumerate(env) if v < thr and k < len(spectral)]
+    low_room = waveform_trim.room_level(lows) if lows else waveform_trim.percentile(list(spectral.low10),
+                                                                                     ROOM_DENSE_PERCENTILE)
+    return speech, room, _voice.voiced(spectral, min(low_room, room) + PROTECT_OVER_ROOM_DB)
+
+
+def layer1(media, env, max_pause, attached=frozenset(), spectral=None, speech_frames=frozenset(), known=None):
+    """Layer 1 of `media` (see the module docstring), from its envelope `env`. attached: frames an attached word's
+    own sound holds (_attached_frames): voiced, though under the line. spectral: lib/voice.flags of the media, or None
+    (no voice check): sound over the line cut off from any voiced frame (a piece of continuously audible frames, over
+    the room plus PROTECT_OVER_ROOM_DB, holding no voiced frame, no attached frame and none of `speech_frames`, the
+    frames of words that are speech by their own evidence, `_speech_by_evidence`) is flat (§577 cut voice). known:
+    `_speech_and_room` of the same envelope and spectral, when it was asked before."""
+    end = len(env) * FRAME_S
+    if not env:
+        return Layer(env, _SILENT_DB, _SILENT_DB, bytearray(), [], [[0.0, end]], end)
+    speech, room, vo = known or _speech_and_room(env, spectral)
     if speech <= waveform_trim.DIGITAL_SILENCE_DB:
         # digital silence: every frame is flat (review B should-fix 4)
         ones = bytearray(b"\x01" * len(env))
@@ -235,17 +256,6 @@ def layer1(media, env, max_pause, attached=frozenset(), spectral=None, speech_fr
     thr = speech - SILENCE_BELOW_SPEECH_DB
     raw_flat = bytearray(1 if v < thr else 0 for v in env)
     audible = room + PROTECT_OVER_ROOM_DB
-    vo = None
-    if spectral is not None:
-        # voiced: pitched, its low-passed level over the low-passed room plus PROTECT_OVER_ROOM_DB (the room's own
-        # hum never counts); the low-passed room read as the room is, on the quiet frames' own 10 ms, and never over
-        # the room itself (a low-passed level is never over its own full band: a higher reading is a soft word's or
-        # an edge's sound counted in, as in dense speech with soft words and short gaps)
-        lows = [spectral.low10[k] for k, v in enumerate(env) if v < thr and k < len(spectral)]
-        low_room = waveform_trim.room_level(lows) if lows else waveform_trim.percentile(list(spectral.low10),
-                                                                                         ROOM_DENSE_PERCENTILE)
-        low_room = min(low_room, room)
-        vo = _voice.voiced(spectral, low_room + PROTECT_OVER_ROOM_DB)
     keep = set(attached) | set(speech_frames)
     noise = {k for k in _voice.noise_frames(env, audible, vo, keep) if env[k] >= thr}
     flat = bytearray(1 if v < thr and k not in attached or k in noise else 0 for k, v in enumerate(env))
@@ -266,7 +276,7 @@ def layer1(media, env, max_pause, attached=frozenset(), spectral=None, speech_fr
                 if (b - a) * FRAME_S >= MEASURED_SILENCE_S - 1e-9]
     return Layer(env, speech, thr, flat, sils, [list(k) for k in voiced], end, measured, attached=set(attached),
                  burst_of=dict(attached) if isinstance(attached, dict) else {},
-                 room=room, raw_flat=raw_flat, voice=vo, noise=noise, speech_frames=set(speech_frames),
+                 room=room, raw_flat=raw_flat, voice=vo, noise=noise, speech_frames=set(speech_frames), own=keep,
                  audible=audible)
 
 
@@ -304,7 +314,7 @@ def _noise(lay, w):
     if lay.voice is None or _speech_by_evidence(lay.env, w):
         return False
     a, b = _frames(lay.env, w.start, max(w.end, w.start + FRAME_S))
-    return _voice.noise_word(lay.env, lay.voice, lay.audible, a, b, set(lay.attached) | lay.speech_frames)
+    return _voice.noise_word(lay.env, lay.voice, lay.audible, a, b, lay.own)
 
 
 def _protected(lay, peak):
@@ -361,8 +371,8 @@ def _attached_frames(words, placed, kind, lay, max_pause, breath=BREATH_S):
     for i, w in enumerate(words):
         if kind[i] == "heard":
             continue
-        prev = max((h for h in heard if h < i), default=None)
-        nxt = min((h for h in heard if h > i), default=None)
+        h = bisect.bisect_left(heard, i)
+        prev, nxt = heard[h - 1] if h else None, heard[h] if h < len(heard) else None
         lo_t = max(w.start - DRIFT_S, placed[prev].end) if prev is not None else max(0.0, w.start - DRIFT_S)
         hi_t = min(w.end + DRIFT_S, placed[nxt].start) if nxt is not None else min(lay.end, w.end + DRIFT_S)
         if hi_t <= lo_t:
@@ -422,12 +432,13 @@ def _silence_pads(lay, words, placed, kind, breath):
     min(silence, SENTENCE_END_S) after a sentence end (the last placed word before the silence ends one). A
     silence at the source's start or end keeps one breath at its sound's side."""
     out = {}
-    order = [i for i in range(len(placed)) if kind[i] != "inaudible"]
+    by_end = sorted((placed[i].end, i) for i in range(len(placed)) if kind[i] != "inaudible")
+    ends, last = [e for e, _ in by_end], list(itertools.accumulate((i for _, i in by_end), max))
     for n, (s0, s1) in enumerate(lay.silences):
         length = s1 - s0
-        before = [i for i in order if placed[i].end <= s0 + FRAME_S + _EPS]
+        before = bisect.bisect_right(ends, s0 + FRAME_S + _EPS)
         pad = breath
-        if before and _ends_sentence(words[before[-1]].text):
+        if before and _ends_sentence(words[last[before - 1]].text):
             pad = max(breath, min(length, SENTENCE_END_S) / 2)
         pad = min(pad, length / 2) if 0 < s0 and s1 < lay.end - _EPS else min(pad, length)
         out[n] = (pad if s0 > _EPS else 0.0, pad if s1 < lay.end - _EPS else 0.0)
@@ -440,10 +451,12 @@ def _keeps(lay, words, placed, kind, breath, bounds=None):
     away from a source edge first), always leaving some of each silence cut."""
     pads = _silence_pads(lay, words, placed, kind, breath)
     sil = list(lay.silences)
+    beside = near(sil)
     keeps = []
     for a, b in lay.voiced:
         lo, hi = a, b
-        for n, (s0, s1) in enumerate(sil):
+        for n in beside(a, b):
+            s0, s1 = sil[n]
             if abs(s1 - a) <= _EPS:
                 lo = a if n in lay.held else a - pads[n][1]
                 if n in lay.held:
@@ -527,6 +540,7 @@ def place(words, lay, breath=BREATH_S):
     prom = lay.attached                    # frames of a soft word's burst: sound, but never a neighbour's onset
 
     burst_of = lay.burst_of
+    sound = near(lay.voiced)
 
     def clusters(a, b, me=None):
         out = []
@@ -554,21 +568,21 @@ def place(words, lay, breath=BREATH_S):
             return any(not flat[f] for f in range(max(a, lo), min(b, hi)))
 
         def nat_run(k, step):
-            """Voiced frames in a row from k, natural ones only (not a soft word's burst)."""
+            """Voiced frames in a row from k, natural ones only (not a soft word's burst), down to its span's start."""
             m2 = 0
-            while 0 <= k < n_fr and not flat[k] and k not in prom:
+            while a <= k < n_fr and not flat[k] and k not in prom:
                 m2, k = m2 + 1, k + step
             return m2
         m = nat_run(b - 1, -1) if b > a else 0
         if (i + 1 < n and 0 < m and b - m - 1 >= a and (flat[b - m - 1] or b - m - 1 in prom) and b < n_fr
                 and (m <= EDGE_BLEED_FRAMES or m <= drift and own_sound(a, b - m - 1))
-                and not flat[b] and _voiced_run(flat, b, 1, n_fr) >= m):
+                and not flat[b] and _voiced_run(flat, b, 1, n_fr, m) >= m):
             given[i + 1] = (b - m, b, m)
             b -= m
-        m = _voiced_run(flat, a, 1, n_fr) if b > a else 0
+        m = _voiced_run(flat, a, 1, n_fr, b - a) if b > a else 0
         if (g is None and i > 0 and kind[i - 1] == "heard" and 0 < m and a + m < b
                 and (m <= EDGE_BLEED_FRAMES or m <= drift and own_sound(a + m + 1, b))
-                and flat[a + m] and a > 0 and not flat[a - 1] and _voiced_run(flat, a - 1, -1, n_fr) >= m
+                and flat[a + m] and a > 0 and not flat[a - 1] and _voiced_run(flat, a - 1, -1, n_fr, m) >= m
                 and placed[i - 1].end >= (a - 1) * FRAME_S - _EPS):        # the sound the word before is placed on
             placed[i - 1] = replace(placed[i - 1], end=round(max(placed[i - 1].end, (a + m) * FRAME_S), 6))
             a += m
@@ -605,7 +619,7 @@ def place(words, lay, breath=BREATH_S):
             continue
         # no voiced frame (of its span, less what it gave its neighbours)
         ws0, we0 = (w.start, w.end) if w.end - w.start <= _EPS else (max(w.start, a * FRAME_S), min(w.end, b * FRAME_S))
-        over = [(min(we0, v1) - max(ws0, v0), v0, v1) for v0, v1 in lay.voiced
+        over = [(min(we0, v1) - max(ws0, v0), v0, v1) for v0, v1 in (lay.voiced[r] for r in sound(ws0, we0))
                 if v0 - _EPS <= we0 and ws0 <= v1 + _EPS]
         over = [x for x in over if x[0] > _EPS or (we0 - ws0 <= _EPS and x[1] - _EPS <= ws0 <= x[2] + _EPS)]
         if over and not _noise(lay, w):              # a word on sound of no voice is inaudible: removed (§577)
@@ -678,6 +692,10 @@ def place(words, lay, breath=BREATH_S):
     # them: cut removes them and tags them inaudible, a person who keeps them hears that breath, and no piece of
     # sound that no word holds goes with them
     keeps = _keeps(lay, words, placed, kind, breath)
+    kept = near(keeps)
+    # where the first of the words from k on starts, those not inaudible
+    first = list(itertools.accumulate((math.inf if kind[k] == "inaudible" else placed[k].start
+                                       for k in reversed(range(n))), min))[::-1]
     i = 0
     while i < n:
         if kind[i] != "inaudible":
@@ -686,12 +704,13 @@ def place(words, lay, breath=BREATH_S):
         j = i
         while j < n and kind[j] == "inaudible":
             j += 1
-        h = max((k for k in range(i) if kind[k] != "inaudible"), default=None)
-        nxt = min((placed[k].start for k in range(j, n) if kind[k] != "inaudible"), default=lay.end)
+        h = i - 1 if i else None
+        nxt = first[j] if j < n else lay.end
         need = (j - i) * INAUDIBLE_S
         t = None
         if h is not None:
-            piece = [kp for kp in keeps if kp[1] >= placed[h].end - _EPS and kp[0] <= placed[h].end + _EPS]
+            piece = [kp for kp in (keeps[k] for k in kept(placed[h].end, placed[h].end))
+                     if kp[1] >= placed[h].end - _EPS and kp[0] <= placed[h].end + _EPS]
             if piece and piece[0][1] <= nxt + _EPS and piece[0][1] - need >= placed[h].end - _EPS:
                 t = piece[0][1] - need
             elif piece and placed[h].end + need <= min(nxt, piece[0][1]) + _EPS:
@@ -728,10 +747,10 @@ def span_voiced(lay, w):
     return any(lay.env[f] >= lay.threshold and f not in lay.noise for f in range(a, b))
 
 
-def _voiced_run(flat, k, step, n):
-    """How many voiced frames in a row from frame k, going `step`."""
+def _voiced_run(flat, k, step, n, most):
+    """How many voiced frames in a row from frame k, going `step`; no more than `most` are counted."""
     m = 0
-    while 0 <= k < n and not flat[k]:
+    while m < most and 0 <= k < n and not flat[k]:
         m, k = m + 1, k + step
     return m
 
@@ -792,7 +811,7 @@ class Refiner:
                 if more == attached:
                     break
                 attached = more
-                lay = layer1(media, env, self._pause(), attached, spectral, held)
+                lay = layer1(media, env, self._pause(), attached, spectral, held, (lay.speech, lay.room, lay.voice))
                 placed, kind = place(raw, lay, self.breath)
             self.layers[key], self.raw[key] = lay, list(raw)
             self.placed[key], self.kinds[key] = placed, kind
@@ -823,11 +842,12 @@ class Refiner:
         """Word indexes that open a new line: the first word after a cut silence (layer 1's keeps), so each piece of
         a line cut at a silence has an id of its own (review A-B1)."""
         keeps = self.keeps(key)
+        around = near(keeps)
         out, prev, since = set(), None, 0
         kinds, placed = self.kinds[key], self.placed[key]
         for n, w in enumerate(placed):
             m = (w.start + w.end) / 2
-            piece = next((n for n, (a, b) in enumerate(keeps) if a - _EPS <= m <= b + _EPS), -1 - w.idx)
+            piece = next((k for k in around(m, m) if keeps[k][0] - _EPS <= m <= keeps[k][1] + _EPS), -1 - w.idx)
             if prev is not None and piece != prev:
                 out.add(w.idx)
                 since = n
@@ -887,8 +907,10 @@ class Refiner:
             self.dropped[key] = []
             kept = []
             spans = [(w.start, w.end) for w, k in zip(self.raw[key], self.kinds[key]) if k != "inaudible"]
+            mids = [(w.start + w.end) / 2 for w in ws]
+            beside = near([(m, m) for m in mids])
             for a, b in keeps:
-                if any(a - _EPS <= (w.start + w.end) / 2 <= b + _EPS for w in ws):
+                if any(a - _EPS <= mids[k] <= b + _EPS for k in beside(a, b)):
                     kept.append([a, b])
                     continue
                 fa, fb = _frames(lay.env, a, b)
@@ -946,12 +968,16 @@ def tidy(runs, derived, refiner, report=None):
     breath = getattr(refiner, "breath", BREATH_S)
     placed_of = {src: {w.idx: w for w in refiner.placed[src]} for src in layers}
     letter_of = derived.letters
+    beside = {}
     out = []
     for r in runs:
         if r.kind != "speech" or r.src not in layers or r.item_id in whole:
             out.append(r)
             continue
-        out += _cut_to(r, refiner.keeps(r.src), placed_of[r.src])
+        keeps = refiner.keeps(r.src)
+        if r.src not in beside:
+            beside[r.src] = near(keeps)
+        out += _cut_to(r, [keeps[k] for k in beside[r.src](r.s_in, r.s_out)], placed_of[r.src])
 
     def mine(r):
         return r.kind == "speech" and r.src in layers and r.item_id not in whole
