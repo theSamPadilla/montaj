@@ -1301,7 +1301,9 @@ export function cinematicEstimateKey(hostKey, { width, height, captureScale, fps
 }
 
 /** That key for a test's plan (planCinematicTest), taken before the shot's capture scale is set. */
-const testedShotKey = async (plan, look) => cinematicEstimateKey((await estimateKeysOf([plan.spec]))?.[0], look)
+async function testedShotKey(plan, look) {
+  return cinematicEstimateKey((await estimateKeysOf([plan.spec]))?.[0], look)
+}
 
 /** §845: the frames remembered under `key` (`[{ frame, ms, peakBytes?, ... }]`, as the test timed them), or null. */
 export function rememberedEstimate(file, key) {
