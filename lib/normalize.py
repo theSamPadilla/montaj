@@ -71,7 +71,7 @@ marker and are never checked."""
 
 KEYFRAME_PROBE_WINDOW_S = 10
 """How much of a source _probe_max_keyframe_interval reads. It cannot see an
-interval longer than this (fewer than two keyframes: it returns 999)."""
+interval longer than this (it returns 999)."""
 
 MAX_KEYFRAME_INTERVAL_S = 10.0
 """The longest keyframe interval a source may have and still be used as is.
@@ -85,8 +85,8 @@ keyframe"; it re-encoded a 4K60 screen recording (4.17 s GOP) for 83 s at import
 
 What a long GOP does cost is decode: each seek decodes up to one interval from
 its keyframe (4K60 H.264: about 850 frames/s in software on an M3 Pro, so under
-a second here at this bound). Past it, or with fewer than two keyframes in the
-probe window, the source is still re-encoded to ~1 s GOPs."""
+a second here at this bound). Past it, the source is still re-encoded to ~1 s
+GOPs. A clip shorter than this needs no second keyframe."""
 
 SEEK_PREROLL_S = 2.0
 """Two-stage-seek preroll for windowed reads of a source that may be open-GOP
@@ -254,29 +254,44 @@ def _probe_rotation(path):
 
 def _probe_max_keyframe_interval(path):
     """Return the max gap (seconds) between keyframes in the first
-    KEYFRAME_PROBE_WINDOW_S of the file. Returns 999 if probing fails or fewer
-    than two keyframes fall in that window (treat as non-conformant)."""
+    KEYFRAME_PROBE_WINDOW_S of the file.
+
+    A clip whose only keyframe is its first packet and which ends inside that
+    window has no gap, but a seek in it never decodes more than the clip: its
+    length is the answer. Returns 999 (treat as non-conformant) for any other
+    file with fewer than two keyframes in the window, or when it or its
+    duration cannot be read. Twin of render.js probeMaxKeyframeInterval."""
     cmd = [
         ffprobe_bin(), "-v", "quiet", "-select_streams", "v:0",
-        "-show_entries", "packet=pts_time,flags",
+        "-show_entries", "packet=pts_time,duration_time,flags:format=duration",
         "-read_intervals", f"%+{KEYFRAME_PROBE_WINDOW_S}",
         "-of", "csv=p=0", ff_path(path),
     ]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     if r.returncode != 0:
         return 999
-    kf_times = []
-    for line in r.stdout.strip().split("\n"):
-        parts = line.split(",")
-        if len(parts) >= 2 and "K" in parts[1]:
-            try:
-                kf_times.append(float(parts[0]))
-            except ValueError:
-                pass
-    if len(kf_times) < 2:
-        return 999
-    max_gap = max(kf_times[i+1] - kf_times[i] for i in range(len(kf_times) - 1))
-    return max_gap
+    rows = [line.split(",") for line in r.stdout.split()]
+    packets = [(_seconds(row[0]), _seconds(row[1]), "K" in row[2]) for row in rows if len(row) >= 3]
+    kf_times = [at for at, _, key in packets if key and at is not None]
+    if len(kf_times) >= 2:
+        return max(kf_times[i+1] - kf_times[i] for i in range(len(kf_times) - 1))
+    # One packet alone is a cover picture. The container's duration is the one
+    # line without flags; a long gap between two frames shows only there.
+    duration = next((_seconds(row[0]) for row in rows if len(row) == 1), None)
+    if duration and len(packets) > 1 and packets[0][2] and [key for *_, key in packets].count(True) == len(kf_times):
+        end = max(at + (lasts or 0) for at, lasts, _ in packets if at is not None)
+        length = max(end, duration) - kf_times[0]
+        if length <= KEYFRAME_PROBE_WINDOW_S:
+            return length
+    return 999
+
+
+def _seconds(text):
+    """A time as ffprobe prints it, or None ("N/A")."""
+    try:
+        return float(text)
+    except ValueError:
+        return None
 
 
 def is_normalized(path, info, project_color_space: ColorSpaceKey) -> bool:

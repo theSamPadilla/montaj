@@ -1753,24 +1753,35 @@ function probeSourceForNormalize(path) {
   }
 }
 
-/** Twin of lib/normalize.py _probe_max_keyframe_interval: 999 when unreadable or under two keyframes. */
+/**
+ * Twin of lib/normalize.py _probe_max_keyframe_interval: the longest gap between
+ * keyframes, a short clip's own length when its first packet is its only
+ * keyframe, 999 for anything else and when unreadable.
+ */
 function probeMaxKeyframeInterval(path) {
   const r = spawnSync(FFPROBE, [
     '-v', 'quiet', '-select_streams', 'v:0',
-    '-show_entries', 'packet=pts_time,flags',
+    '-show_entries', 'packet=pts_time,duration_time,flags:format=duration',
     '-read_intervals', `%+${KEYFRAME_PROBE_WINDOW_S}`,
     '-of', 'csv=p=0', path,
   ], { encoding: 'utf8', timeout: 30_000 })
   if (r.status !== 0) return 999
-  const times = []
-  for (const line of (r.stdout || '').trim().split('\n')) {
-    const [pts, flags] = line.split(',')
-    if (flags?.includes('K') && Number.isFinite(Number(pts)) && pts !== '') times.push(Number(pts))
+  const seconds = (text) => (text !== '' && Number.isFinite(Number(text)) ? Number(text) : null)
+  const rows = (r.stdout || '').split(/\s+/).filter(Boolean).map((line) => line.split(','))
+  const packets = rows.filter((row) => row.length >= 3)
+    .map(([at, lasts, flags]) => ({ at: seconds(at), lasts: seconds(lasts) ?? 0, key: flags.includes('K') }))
+  const times = packets.filter((p) => p.key && p.at !== null).map((p) => p.at)
+  if (times.length >= 2) {
+    let gap = 0
+    for (let i = 1; i < times.length; i++) gap = Math.max(gap, times[i] - times[i - 1])
+    return gap
   }
-  if (times.length < 2) return 999
-  let gap = 0
-  for (let i = 1; i < times.length; i++) gap = Math.max(gap, times[i] - times[i - 1])
-  return gap
+  // One packet alone is a cover picture. The container's duration is the one
+  // line without flags; a long gap between two frames shows only there.
+  const duration = seconds(rows.find((row) => row.length === 1)?.[0] ?? '')
+  if (!duration || packets.length < 2 || !packets[0].key || packets.filter((p) => p.key).length !== times.length) return 999
+  const end = packets.reduce((last, p) => (p.at === null ? last : Math.max(last, p.at + p.lasts)), duration)
+  return end - times[0] <= KEYFRAME_PROBE_WINDOW_S ? end - times[0] : 999
 }
 
 /**
@@ -3170,7 +3181,7 @@ function fail(code, message, extra = {}) {
 export { normalizeIfNeeded, killNormalizeTree, failLine, stampSourceProbes, getTotalDurationSeconds, collectPuppeteerSegments, collectAllItems, resolveFilePath, shouldSkipNormalize, buildNormalizedOutputPath,
          EXPORT_MODES, resolveExportMode, resolvePictureColorSpace, fillsFrameOpaquely, resolveSdrCurve, planExport, captureScaleFor,
          // §213: the disk estimate's planning, for its tests.
-         resolveEstimateOverrides, resolveEstimateRates, planVideoItemWrites, isConformant, normalizedMasterCache, estimateMain, planSlicing,
+         resolveEstimateOverrides, resolveEstimateRates, planVideoItemWrites, isConformant, probeMaxKeyframeInterval, normalizedMasterCache, estimateMain, planSlicing,
          UNTAGGED_MASTER_MARKER, originalOfSdrMaster,
          // glass-plate.js renders the base composite through the export's own item preparation.
          resolveProjectPaths, validateProjectFiles, audioTrackNoSrcMessage, repointStaleUntaggedMasters, prepareVideoItems, prepareSdrPass, outputSize,
