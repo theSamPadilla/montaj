@@ -862,12 +862,14 @@ def _as_originals(key):
 
 
 def _unplaced(project, project_dir):
-    """The ids of sources with no clip or audio item playing their file."""
-    played = {os.path.realpath(_resolve(it["src"], project_dir)) for t in normalize_tracks(copy.deepcopy(project)).get("tracks", [])
+    """The ids of sources with no clip or audio item playing their file (a converted clip's is the one it was made from)."""
+    def file(src):
+        return os.path.realpath(original_of(_resolve(src, project_dir)))
+    played = {file(it["src"]) for t in normalize_tracks(copy.deepcopy(project)).get("tracks", [])
               for it in _media(t) if isinstance(it.get("src"), str)}
     audio = (project.get("audio") or {}).get("tracks") if isinstance(project.get("audio"), dict) else None
-    played |= {os.path.realpath(_resolve(a["src"], project_dir)) for a in audio or [] if isinstance(a, dict) and isinstance(a.get("src"), str)}
-    return [s["id"] for s in _picked(project, None) if os.path.realpath(_resolve(s["src"], project_dir)) not in played]
+    played |= {file(a["src"]) for a in audio or [] if isinstance(a, dict) and isinstance(a.get("src"), str)}
+    return [s["id"] for s in _picked(project, None) if file(s["src"]) not in played]
 
 
 def _stands(project, recut):

@@ -94,6 +94,18 @@ def test_a_cut_stands_when_its_clip_is_converted_after_it(tmp_path, stub_transcr
     assert recut["mode"] == "plan" and not recut.get("silence") and len(calls) == 1
 
 
+def test_a_clip_placed_by_its_original_is_not_left_out_when_its_source_was_converted(tmp_path, stub_transcribe, monkeypatch):
+    stub_transcribe(retake_transcript())
+    d = make_project(tmp_path)
+    out = convert(d)
+    p = project(d)
+    p["tracks"][0]["items"][0]["src"] = str(d / "speech.mp4")
+    p["sources"] = [{"id": "s1", "type": "video", "src": str(out), "sourceDuration": tc.SOURCE_S}]
+    assert cc._unplaced(p, str(d)) == []
+    p["sources"][0]["src"] = str(d / "other.mp4")
+    assert cc._unplaced(p, str(d)) == ["s1"]
+
+
 def test_a_plan_is_refused_as_before_when_two_clips_have_the_name(tmp_path, stub_transcribe, monkeypatch, capsys):
     stub_transcribe(retake_transcript())
     d = make_project(tmp_path)
