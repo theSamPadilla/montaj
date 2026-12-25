@@ -8,6 +8,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from lib import converted, speech_text  # noqa: E402
+from lib.look import MASTER_LOOK  # noqa: E402
 from lib.normalize import normalized_output_path  # noqa: E402
 from lib.speech_lines import sidecar_for  # noqa: E402
 
@@ -35,7 +36,9 @@ def test_every_name_a_conversion_gets_leads_back_to_its_source(tmp_path, how):
     assert speech_text._media_for({"src": out}, transcript) == str(src)      # heard where the plan was measured
 
 
-@pytest.mark.parametrize("name", ["talk.mp4", "talk_normalized_loud.mp4", "talk_normalized_sdr_bt709.mov", "talk_nobg.mov"])
+@pytest.mark.parametrize("name", ["talk.mp4", "talk_normalized_loud.mp4", "talk_normalized_sdr_bt709.mov", "talk_nobg.mov",
+                                  "talk_normalized_sdr_bt709_cut.mp4", f"talk_normalized_sdr_bt709_{MASTER_LOOK}_cut.mp4",
+                                  "talk_normalized_hdr_hlg_w203_cut.mp4", "talk_normalized_sdr_bt709_clip2.mp4"])
 def test_any_other_file_is_its_own_source(tmp_path, name):
     (tmp_path / "talk.mov").touch()
     words(tmp_path / "talk.json") if name != "talk.mp4" else None
