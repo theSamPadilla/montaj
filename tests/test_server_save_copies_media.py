@@ -1159,6 +1159,18 @@ def test_dangling_symlink_in_assets_gets_a_numbered_copy(this, other, tmp_path, 
     assert os.path.islink(folder / "assets" / "clip.wav")
 
 
+def test_two_videos_of_one_name_get_a_stem_each(this, other):
+    """Their converted files and previews are named after it (lib.converted.stem_is_taken)."""
+    pid, folder = this
+    srcs = [_file(other / n) for n in ("harbour.mov", "harbour.mp4", "harbour.png")]
+
+    resp = _put(pid, tracks=_tracks(_video("clip-0", srcs[0]), _video("clip-1", srcs[1]), _image("img-0", srcs[2])))
+
+    assert resp.status_code == 200, resp.text
+    assert [Path(i["src"]).name for i in _items(folder)] == ["harbour.mov", "harbour_asset2.mp4", "harbour.png"]
+    assert [Path(i["src"]).read_bytes() for i in _items(folder)] == [Path(s).read_bytes() for s in srcs]
+
+
 def test_copy_into_workspace_skips_a_dangling_symlink(tmp_path):
     (tmp_path / "dest").mkdir()
     target = tmp_path / "nowhere.mov"

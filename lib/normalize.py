@@ -717,7 +717,8 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
     encode takes depends on the computer as much as on the clip, and a limit on
     the whole of it threw long clips away part-way. Same rule as the render's
     around this module (render.js runNormalize). An encode whose folder is gone
-    (its project was deleted) ends at once.
+    (its project was deleted) ends at once, and so does one whose process is
+    gone: nobody would rename its temp, and the next serve starts it anew.
 
     ``priority``: called with ``cmd``, returns the command and the subprocess
     arguments that run it at another priority.
@@ -735,7 +736,7 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
 
     try:
         cmd, popen = priority(cmd) if priority else (cmd, {})
-        r = run(cmd, timeout=timeout, check=False, done=written, **popen)
+        r = run(cmd, timeout=timeout, check=False, done=written, with_us=True, **popen)
         if r.returncode != 0:
             fail("encode_error", f"{label} failed:\n{ffmpeg_error_tail(r.stderr)}")
         os.replace(tmp_path, out_path)

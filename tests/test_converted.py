@@ -1,6 +1,7 @@
 """lib/converted.py: a converted clip, the file it was made from, and that file's transcript."""
 import json
 import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -95,3 +96,26 @@ def test_the_transcript_outlives_its_source(tmp_path):
     transcript = words(tmp_path / "talk.json")
     assert sidecar_for({"src": out}) == transcript
     assert speech_text._media_for({"src": out, "normalizedSrc": "other.mp4"}, transcript) == out
+
+
+@pytest.mark.parametrize("beside, name, for_a_new_file, for_one_in_place", [
+    ("harbour.mov", "harbour.mp4", True, True),
+    ("Harbour.MOV", "harbour.mts", True, True),                             # one stem on macOS and Windows
+    (unicodedata.normalize("NFD", "h\u00e4fen.mov"), "h\u00e4fen.mp4", True, True),
+    ("harbour.mp4", "harbour.mp4", True, False),                            # the file itself
+    ("harbour_normalized_sdr_bt709.mp4", "harbour.mp4", True, False),       # its own, or of a clip that is gone
+    ("harbour_proxy_hlg_h264.mp4", "harbour.mp4", True, False),
+    *((n, "harbour.mp4", False, False) for n in (
+        "harbour.json", "harbour.srt", "harbour.jpg", "harbour.wav", "harbour_roll.mov", "harbour_clip2.mov",
+        "harbour2.mov", "old harbour.mov", "harbour_roll_normalized_sdr_bt709.mp4", "harbour.mov.part")),
+    ("harbour.mov", "harbour.jpg", False, False),
+])
+def test_a_stem_belongs_to_one_clip(tmp_path, beside, name, for_a_new_file, for_one_in_place):
+    (tmp_path / beside).touch()
+    assert converted.stem_is_taken(tmp_path, name) is for_a_new_file
+    (tmp_path / name).touch()
+    assert converted.stem_is_taken(str(tmp_path), name, in_place=True) is for_one_in_place
+
+
+def test_nothing_is_taken_in_a_folder_that_is_not_there(tmp_path):
+    assert converted.stem_is_taken(tmp_path / "gone", "harbour.mp4") is False

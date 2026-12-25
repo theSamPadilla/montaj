@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import lib.ingest as ingest_mod
 import serve.routes.projects as projects_mod
 from lib.normalize import normalized_output_path
 from lib.project_tracks import track_items
@@ -290,6 +291,35 @@ def test_a_converted_file_of_that_name_is_never_taken_for_this_clips(project, en
     assert clip["src"] == _swapped(path, SDR)
     assert Path(clip["src"]).read_bytes() == b"converted inline"
     assert BACKGROUND_NORMALIZE_KEY not in clip
+
+
+@pytest.mark.parametrize("together", [True, False])
+def test_two_clips_of_one_name_show_their_own_footage(project, encodes, probes, monkeypatch, tmp_path, together):  # noqa: F811
+    """`harbour.mov` and `harbour.mp4`, through the real `ingest_source`: a converted file is named after the stem."""
+    probes["transfer"] = "arib-std-b67"
+    monkeypatch.setattr(ingest_mod, "probe_video", lambda _p: {
+        "color_transfer": "arib-std-b67", "codec": "h264", "pix_fmt": "yuv420p", "display_width": 3840, "display_height": 2160})
+    monkeypatch.setattr(ingest_mod, "get_duration", lambda _p: 5.0)
+    monkeypatch.setattr(ingest_mod, "is_silent_audio", lambda _p: False)
+    monkeypatch.setattr(ingest_mod, "normalize", lambda src, out, *a, **kw: Path(out).write_bytes(b"converted inline"))
+    outside = [_clip(tmp_path, "harbour.mov"), _clip(tmp_path, "harbour.mp4")]
+
+    async def run():
+        if together:
+            clips = await asyncio.gather(*(_add(project, p) for p in outside))
+        else:
+            clips = []
+            for p in outside:
+                clips.append(await _add(project, p))
+                await _settle()
+        await _settle()
+        return clips
+
+    first, second = asyncio.run(run())
+    came_as = [Path(project / n) for n in ("harbour.mov", "harbour_clip2.mp4")]
+    assert [first["src"], second["src"]] == [str(p) for p in came_as]
+    assert sorted(encodes.normalize) == sorted((str(p), _swapped(p, SDR)) for p in came_as)
+    assert [_source(project, c)["src"] for c in (first, second)] == [_swapped(p, SDR) for p in came_as]
 
 
 def test_the_converted_file_came_from_where_the_clip_did(project, encodes, ingests):  # noqa: F811
