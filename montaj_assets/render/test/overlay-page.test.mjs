@@ -1,14 +1,15 @@
 // render/test/overlay-page.test.mjs
 //
-// overlay-page.js: a page holds only the libraries its overlay uses. What must never happen is an overlay that drew
-// before and does not now, so most of this is about the pages that stay as they were, with every library, and about the
-// picture of an overlay the search was wrong about:
+// overlay-page.js: a page holds only the libraries its overlay uses, and one with nothing left to do opens without Chrome's
+// 2 s. What must never happen is an overlay that drew before and does not now, so most of this is about the pages that stay
+// as they were, with every library and the whole wait, and about the picture of an overlay the search was wrong about:
 //
 //   (a) the search: every name an overlay is handed belongs to a library or to every page, every library is found by
 //       each of its names, and every way to reach one without naming it, or to go on by itself, asks for them all;
 //   (b) the page that is built: what it weighs, what it reports as its inputs, how it fails;
 //   (c) what it draws, in a real browser;
-//   (d) an overlay that reaches a library the search missed: a sample, a sheet, an export and a slide all show it.
+//   (d) an overlay that reaches a library the search missed: a sample, a sheet, an export and a slide all show it;
+//   (e) how long a page is waited for: one that goes on by itself as long as before, whatever its files say.
 import { test, describe, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -16,10 +17,13 @@ import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import puppeteer, { HTTPRequest } from 'puppeteer'
 import { bundleComponent, cleanupBundle } from '../bundle.js'
 import { exportPages } from '../export-pages.js'
 import { FFMPEG } from '../ffmpeg-bin.js'
-import { LIBRARIES, lacksLibrary, librariesUsed, wholePage } from '../overlay-page.js'
+import { toFileHref } from '../file-url.js'
+import { LIBRARIES, lacksLibrary, librariesUsed, openPage, wholePage } from '../overlay-page.js'
+import { installPageGuard, overlayPageLaunchOptions } from '../page-guard.js'
 import { launchWorkerBrowser, renderAllSegments, renderChunk } from '../renderer.js'
 import { createSampleSession, sampleOverlay } from '../sample-frame.js'
 
@@ -89,7 +93,7 @@ describe('which libraries a page holds', () => {
       `const cs = doc.defaultView && doc.defaultView.getComputedStyle ? doc.defaultView.getComputedStyle(el) : null`,
       `const faces = new Set(['serif', 'script']), own = word.accent === 'script'`,
       `const c = new OffscreenCanvas(1, 1), type = 'HTMLCanvasElement'`,
-      `const once = 1, one = { on: true, only: 2, icon: 3 }, off = x.once === null, said = 'and then it was on'`,
+      `const once = 1, one = { on: true, only: 2, icon: 3 }, off = x.once === null, said = 'and then it was on'`, `const shop = { online: true, ongoing: 2 }`,
       `requestAnimationFrame(f)`, `document.fonts.ready.then(f)`, `document.fonts?.ready?.then(f)`,
       `import { interpolate, spring } from 'montaj/render'\nconst o = interpolate(0, [0, 1], [0, 1]) + spring({ frame: 0, fps: 30 })`,
     ]) assert.deepEqual(await used(text), [], text)
@@ -110,8 +114,9 @@ describe('which libraries a page holds', () => {
     for (const text of [
       `setTimeout(f, 1200)`, `const t = window.setInterval(f, 50)`, `requestIdleCallback(f)`,
       `const f = async () => {}`, `const x = await y`, `p.then(f)`, `p?.then(f)`, `p.finally(f)`, `const p = new Promise(f)`, `const p = fetch(url)`, `const d = React.use(Promise.all(ps))`, `use(img.decode())`,
-      `new Worker(url).onmessage = f`, `const w = new SharedWorker(url)`, `const o = new ResizeObserver(f)`,
+      `new Worker(url).onmessage = f`, `const w = new SharedWorker(url)`, `CSS.paintWorklet.addModule(url)`, `const o = new ResizeObserver(f)`,
       `const x = <img onLoad={f} />`, `const x = <img onLoad={onLoad} />`, `h('img', { 'onLoad': f })`, `img.onload = f`, `el.addEventListener('ended', f)`, `canvas.toBlob(f)`, `document.fonts.load('9px X').then(f)`,
+      `Object.assign(new Image(), { onload() { f() } })`, `const on = { onended: f }`, `scheduler.postTask(f, { delay: 900 })`, `video.requestVideoFrameCallback(f)`, `sound.decodeAudioData(bytes, f)`, `document.startViewTransition(f)`,
     ]) assert.deepEqual(await used(text), EVERY, text)
   })
 
@@ -416,5 +421,261 @@ describe('an overlay that reaches a library the search missed', () => {
       const { dir: out, pages } = await exportPages({ projectPath: join(own, 'project.json'), outDir: join(own, 'pages') })
       assert.ok(statSync(join(out, pages[0].file)).size > 600_000, 'three.js is in the page')
     } finally { process.chdir(cwd) }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// (e) how long a page is waited for
+// ---------------------------------------------------------------------------
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const DOT = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+/** What a script can start that goes on after the page has drawn, by names the search does not see. */
+const HIDDEN = {
+  'a timer': `get('set', 'Timeout')(() => {}, 1200)`,
+  'a timer without a delay': `get('set', 'Timeout')(() => {})`,
+  'an interval': `get('set', 'Interval')(() => {}, 1200)`,
+  'an animation frame': `get('request', 'AnimationFrame')(() => {})`,
+  'an idle callback': `get('request', 'IdleCallback')(() => {})`,
+  'a task': `get('sche', 'duler')[['post', 'Task'].join('')](() => {}, { delay: 1200 })`,
+  'a look at its size': `new (get('ResizeObs', 'erver'))(() => {})`,
+  'a look at what is in view': `new (get('IntersectionObs', 'erver'))(() => {})`,
+  'a worker': `new (get('Wor', 'ker'))('data:text/javascript,0')`,
+  'a promise': `get('create', 'ImageBitmap')(new ImageData(1, 1))['then'](() => {})`,
+  'a canvas made a file': `document.createElement('canvas')[['to', 'Blob'].join('')](() => {})`,
+  'a video\'s next frame': `document.createElement('video')[['request', 'VideoFrameCallback'].join('')](() => {})`,
+  'a shadow tree': `document.createElement('p').attachShadow({ mode: 'open' })`,
+}
+/** What goes on with no script at all: markup that an overlay is handed as a prop. */
+const MARKUP = {
+  'a CSS animation that starts late': `<style>@keyframes go { to { opacity: 0 } } p { animation: go 1s 1s }</style><p>x</p>`,
+  'a ticker': `<marquee>x</marquee>`,
+  'a CSS picture': `<p style="background-image: url(${DOT})">x</p>`,
+  'a CSS picture in a style element': `<style>@media all { p { background: url("${DOT}") } }</style><p>x</p>`,
+  'a CSS picture in a file': `<link rel="stylesheet" href="own.css"><p>x</p>`,
+  'a picture that is a button': `<input type="image" src="${DOT}">`,
+  'an SVG picture': `<svg><image href="${DOT}"></image></svg>`,
+  'a picture in an SVG filter': `<svg><filter id="f"><feImage href="${DOT}"></feImage></filter></svg>`,
+  'an SVG animation': `<svg><rect><animate attributeName="x" to="9" dur="9s"></animate></rect></svg>`,
+  'an SVG animation that starts late': `<svg><rect><set attributeName="x" to="9" begin="1s"></set></rect></svg>`,
+  'a video': `<video></video>`,
+  'a page of its own': `<iframe srcdoc="x"></iframe>`,
+  'a picture that loads when it is seen': `<img loading="lazy" src="${DOT}">`,
+  'a GIF': `<img src="data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==">`,
+  'an SVG file': `<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E">`,
+}
+const FROM_PROPS = `export default ({ html }) => <div style={{ ${FILL} }} dangerouslySetInnerHTML={{ __html: html }} />\n`
+
+describe('a page that is opened', () => {
+  let browser
+  before(async () => { browser = await puppeteer.launch(overlayPageLaunchOptions({ disableWebSecurity: true })) })
+  after(async () => { await browser?.close() })
+
+  /** Builds the first file's page and hands `work` a tab for it, as renderer.js makes one. */
+  async function withPage(texts, work, props = {}, googleFonts = []) {
+    const [componentPath] = files(texts)
+    const b = await bundleComponent({ componentPath, ...PAGE, props, googleFonts, projectDir: dirname(componentPath) })
+    const page = await browser.newPage()
+    try {
+      await installPageGuard(page, { boundary: b.boundary, needsGoogleFonts: b.needsGoogleFonts })
+      return await work(page, b.htmlPath, dirname(componentPath))
+    } finally {
+      await page.close()
+      cleanupBundle(b.workDir)
+    }
+  }
+  /** Whether the page still ticks 450 ms after it has loaded. If not, Chrome has not looked at the clock because of it: it waits as it always did. */
+  async function ticks(page, htmlPath) {
+    let ticking, times = 0
+    const still = await openPage(page, htmlPath, async () => {
+      times++
+      await page.goto(toFileHref(htmlPath), { waitUntil: 'load' })
+      await sleep(450)
+      ticking = await page.evaluate(() => typeof window.__montajTicks === 'function')
+    })
+    assert.equal(times, 1, 'what goes on is noticed while the page opens, not after')
+    assert.equal(still, ticking, 'what whoever opened it is told')
+    return ticking
+  }
+
+  test('is a still one when it is quiet for half a second: it ticks until then, and never again', { timeout: 120_000 }, async () => {
+    const runs = []
+    for (let i = 0; i < 3; i++) {
+      runs.push(await withPage({ 'o.jsx': draws('plain') }, async (page, htmlPath) => {
+        await page.evaluateOnNewDocument(() => {
+          const every = window.setInterval
+          window.setInterval = (f, ms) => every(() => { window.ran = (window.ran ?? 0) + 1; f() }, ms)
+          window.own = { setTimeout: window.setTimeout, then: Promise.prototype.then }
+        })
+        await openPage(page, htmlPath, () => page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' }))
+        const now = () => page.evaluate(() => ({
+          ran: window.ran, left: '__montajTicks' in window, own: setTimeout === window.own.setTimeout && Promise.prototype.then === window.own.then,
+          ms: performance.now() - performance.getEntriesByType('navigation')[0].domContentLoadedEventEnd,
+        }))
+        const opened = await now()
+        await sleep(350)
+        return { ...opened, later: (await now()).ran }
+      }))
+    }
+    for (const { ran, later, left, own, ms } of runs) {
+      assert.ok(ran >= 4, `${ran} ticks`)
+      assert.equal(later, ran, 'nothing ticks while its frames are drawn')
+      assert.equal(left, false)
+      assert.equal(own, true, 'the browser\'s own functions are back')
+      assert.ok(ms >= 450, `opened ${ms} ms after the document: before the half second was over`)
+    }
+    assert.ok(runs.some(({ ms }) => ms < 1500), `opened ${runs.map(({ ms }) => Math.round(ms))} ms after the document`)
+  })
+
+  test('is waited for as it always was when its files say it goes on, draws by a clock, or uses 3D or a chart: the caller\'s own goto and nothing besides', { timeout: 120_000 }, async () => {
+    const still = async (text) => {
+      const [componentPath] = files({ 'o.jsx': text }), b = await bundleComponent({ componentPath, ...PAGE })
+      // A tab that can do nothing: whoever asks it for something gets an error.
+      try { return await openPage({}, b.htmlPath, () => {}) } catch { return true } finally { cleanupBundle(b.workDir) }
+    }
+    for (const text of [draws('plain'), draws('<Ph.Heart />'), draws(`{new Date('2026-01-02').getUTCDate()}`), `// Date, and performance\n${draws('plain')}`, `document.fonts.ready.then(() => {})\n${draws('plain')}`]) assert.equal(await still(text), true, text)
+    for (const text of [`setTimeout(() => {}, 1200)\n${draws('plain')}`, draws('{performance.now()}'), draws('{Date.now()}'), draws('{new Date().getDate()}'), `const { now } = Date\n${draws('{now()}')}`, draws(`<p ref={(el) => el?.scrollIntoView({ behavior: 'smooth' })} />`), draws('{THREE.REVISION}'), draws('<PieChart />'), draws(`{String(window['Ph'])}`)]) assert.equal(await still(text), false, text)
+  })
+
+  test('is waited for as it always was when it is the page with every library, in the same tab too', { timeout: 60_000 }, async () => {
+    await withPage({ 'o.jsx': `${MISSED}${MISSES.Ph[0]}\n` }, async (page, htmlPath) => {
+      assert.equal(await ticks(page, htmlPath), true)
+      assert.equal(await ticks(page, await wholePage(htmlPath)), false)
+      assert.equal(await ticks(page, htmlPath), false, 'the search was wrong about this overlay once')
+    })
+  })
+
+  test('is waited for as it always was when it starts something that goes on, by whatever name', { timeout: 120_000 }, async () => {
+    for (const [name, code] of Object.entries(HIDDEN)) {
+      const text = `${MISSED}export default () => { React.useEffect(() => { ${code} }, []); return null }\n`
+      assert.deepEqual(await used(text), [], `${name}: the search sees this one, so it is not what is tested here`)
+      assert.equal(await withPage({ 'o.jsx': text }, ticks), false, name)
+    }
+  })
+
+  test('is waited for as it always was when it moves by itself or shows a picture that nothing else waits for, wherever that came from', { timeout: 120_000 }, async () => {
+    for (const [name, html] of Object.entries(MARKUP)) {
+      const [css] = files({ 'own.css': `p { background: url("${DOT}") }` })
+      assert.equal(await withPage({ 'o.jsx': FROM_PROPS }, ticks, { html: html.replace('own.css', toFileHref(css)) }), false, name)
+    }
+  })
+
+  test('is opened again, as it always was, when it moves by itself and no tick got to see it', { timeout: 60_000 }, async () => {
+    const opened = (html) => withPage({ 'o.jsx': FROM_PROPS }, async (page, htmlPath) => {
+      let times = 0
+      await page.evaluateOnNewDocument(() => { window.setInterval = () => 0 })
+      const still = await openPage(page, htmlPath, async () => {
+        times++
+        await page.goto(toFileHref(htmlPath), { waitUntil: 'load' })
+        await page.waitForSelector('p')
+      })
+      assert.equal(await page.evaluate(() => '__montajTicks' in window), false)
+      return { times, still }
+    }, { html })
+    assert.deepEqual(await opened('<p>x</p>'), { times: 1, still: true })
+    assert.deepEqual(await opened(MARKUP['a CSS animation that starts late']), { times: 2, still: false })
+  })
+
+  test('is a still one with pictures, a gradient, a font of its own, and something to do once its fonts are ready', { timeout: 60_000 }, async () => {
+    for (const html of [
+      `<img src="${DOT}">`,
+      `<svg><defs><linearGradient id="g"></linearGradient></defs><rect style="fill: url(#g)" width="9" height="9"></rect></svg>`,
+      `<style>@font-face { font-family: X; src: url(data:font/woff2;base64,AAAA) }</style><p style="font-family: X">x</p>`,
+    ]) assert.equal(await withPage({ 'o.jsx': FROM_PROPS }, ticks, { html }), true, html)
+    assert.equal(await withPage({ 'o.jsx': `export default () => { React.useEffect(() => { document.fonts.ready.then(() => {}) }, []); return null }\n` }, ticks), true)
+  })
+
+  test('keeps a function that its overlay has put in the place of the browser\'s', { timeout: 60_000 }, async () => {
+    await withPage({ 'o.jsx': `window.requestAnimationFrame = () => 'its own'\n${draws('plain')}` }, async (page, htmlPath) => {
+      assert.equal(await ticks(page, htmlPath), true)
+      assert.equal(await page.evaluate(() => requestAnimationFrame(() => {})), 'its own')
+    })
+  })
+
+  test('is a still one, with no error on it, in a browser that lacks what would be watched', { timeout: 60_000 }, async () => {
+    await withPage({ 'o.jsx': draws('plain') }, async (page, htmlPath) => {
+      const errors = []
+      page.on('pageerror', (err) => errors.push(err.message))
+      await page.evaluateOnNewDocument(() => { delete window.Worker; delete window.Scheduler })
+      assert.equal(await ticks(page, htmlPath), true)
+      assert.deepEqual(errors, [])
+    })
+  })
+
+  test('is open once its web font is there, however late that comes', { timeout: 60_000 }, async (t) => {
+    // Stands in for the two servers that a web font comes from: the stylesheet, and then the file it names, 0.7 s each.
+    const go = HTTPRequest.prototype.continue, font = readFileSync(join(RENDER, 'test', 'fixtures', 'fonts', 'bebas-neue-400-latin.woff2'))
+    t.mock.method(HTTPRequest.prototype, 'continue', async function (...args) {
+      const [, server] = /^https:\/\/fonts\.(googleapis|gstatic)\.com\//.exec(this.url()) ?? []
+      if (!server) return go.apply(this, args)
+      await sleep(700)
+      const answer = server === 'googleapis' ? { contentType: 'text/css', body: '@font-face { font-family: Late; src: url(https://fonts.gstatic.com/late.woff2) }' } : { contentType: 'font/woff2', body: font }
+      return this.respond({ status: 200, headers: { 'access-control-allow-origin': '*' }, ...answer })
+    })
+    await withPage({ 'o.jsx': draws(`<p style={{ fontFamily: 'Late' }}>x</p>`) }, async (page, htmlPath) => {
+      assert.equal(await openPage(page, htmlPath, () => page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' })), true)
+      assert.deepEqual(await page.evaluate(() => [...document.fonts].map((face) => face.status)), ['loaded'])
+    }, {}, ['Late:wght@400'])
+  })
+
+  test('says why when it never gets quiet, as it always did', { timeout: 60_000 }, async (t) => {
+    // Never answered, as image-load-wait.integration.test.mjs holds a picture back.
+    const go = HTTPRequest.prototype.continue, [never] = files({ 'never.png': '' })
+    t.mock.method(HTTPRequest.prototype, 'continue', function (...args) { return this.url().endsWith('/never.png') ? new Promise(() => {}) : go.apply(this, args) })
+    await withPage({ 'o.jsx': FROM_PROPS }, async (page, htmlPath) => {
+      const goto = () => page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0', timeout: 1500 })
+      await assert.rejects(openPage(page, htmlPath, goto), { name: 'TimeoutError', message: 'Navigation timeout of 1500 ms exceeded' })
+    }, { html: `<img src="${toFileHref(never)}">` })
+  })
+
+  /** Draws the overlay on a slide, with a picture over all of it if `src` is one; returns the colour of the slide's centre. */
+  function slide(text, src) {
+    const [overlay, project] = files({ 'o.jsx': text, 'project.json': '' }), own = dirname(overlay)
+    const at = { x: 0, y: 0, w: 1080, h: 1080 }
+    writeFileSync(project, JSON.stringify({ version: '0.2', id: 'c', name: 'c', projectType: 'carousel', settings: { aspect: '1:1', resolution: [1080, 1080] }, slides: [{ id: 's', background: { type: 'color', color: '#ffffff' }, elements: [...(src ? [{ id: 'p', type: 'image', src, ...at }] : []), { id: 'e', type: 'overlay', ...at, overlay: { template: overlay, props: {} } }] }] }))
+    const r = spawnSync(process.execPath, [join(RENDER, 'render-carousel.js'), '--project-json', project, '--out', join(own, 'out')], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, MONTAJ_WORKSPACE_DIR: dir } })
+    assert.equal(r.status, 0, r.stderr)
+    return centres(join(own, 'out', 'slide_01.png'))[0]
+  }
+
+  test('is opened this way by an export, a slide and a sample', { timeout: 120_000 }, async () => {
+    const text = `const ticked = typeof window.__montajTicks === 'function'\n${paints(`ticked ? '#00ff00' : '#ff0000'`)}`
+    assert.deepEqual(await centre({ 'o.jsx': text }), [0, 255, 0])
+    assert.deepEqual(slide(text), [0, 255, 0])
+    const { frames } = await film(text, { frameCount: 2 })
+    assert.ok(frames.every((c) => near(c, [0, 255, 0])), JSON.stringify(frames))
+  })
+
+  test('has its pictures decoded before a slide is taken of it', { timeout: 60_000 }, async () => {
+    const [picture] = files({ 'p.png': '' })
+    const made = spawnSync(FFMPEG, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=red:s=64x64', '-frames:v', '1', picture], { encoding: 'utf8' })
+    assert.equal(made.status, 0, made.stderr)
+    // Green once its page has been given two animation frames after a picture was decoded: then what was decoded is on the screen.
+    const text = `const decode = HTMLImageElement.prototype.decode, frame = window.requestAnimationFrame, seen = []
+let decoded = false, frames = 0
+HTMLImageElement.prototype.decode = function () { const done = decode.call(this); done['then'](() => { decoded = true }); return done }
+window.requestAnimationFrame = (f) => frame((t) => { if (decoded && ++frames === 2) for (const el of seen) el.style.background = '#00ff00'; f(t) })
+export default () => <div ref={(el) => { if (el) seen.push(el) }} style={{ ${FILL}, background: '#0000ff' }} />\n`
+    assert.deepEqual(slide(text, picture), [0, 255, 0])
+  })
+
+  test('is taken for a slide even if its overlay has stopped the animation frames', { timeout: 90_000 }, () => {
+    assert.deepEqual(slide(`window.requestAnimationFrame = () => 0\n${paints(`'#00ff00'`)}`), [0, 255, 0])
+  })
+
+  test('is not waited for 2 s beside others in a sheet either, unless it goes on', { timeout: 120_000 }, async () => {
+    // Says how long ago its page had loaded, by a clock the search does not see.
+    const age = (more = '') => `${MISSED}export default () => { ${more}; const clock = get('perfor', 'mance'); return <p>{Math.round(clock.now() - clock.getEntriesByType('navigation')[0].loadEventEnd)}</p> }\n`
+    const session = createSampleSession(), [still, goesOn] = files({ 'still.jsx': age(), 'goes-on.jsx': age(HIDDEN['a timer']) })
+    const draw = (componentPath, measure) => sampleOverlay({ componentPath, props: { call: ++n }, frame: 1, fps: 30, width: 200, height: 200, durationFrames: 30, outPath: join(dir, `s${n}.png`), measure, session })
+    const drawn = async (componentPath) => Number((await draw(componentPath, true)).measurements.texts[0].text)
+    try {
+      await draw(still, false) // its page stays open, so every other one is beside it
+      const ages = [await drawn(still), await drawn(still), await drawn(still)]
+      assert.ok(ages.some((ms) => ms < 1500), `drawn ${ages} ms after they had loaded`)
+      assert.ok(ages.every((ms) => ms >= 400), `drawn ${ages} ms after they had loaded: before the half second was over`)
+      const late = await drawn(goesOn)
+      assert.ok(late >= 2000, `drawn ${late} ms after it had loaded`)
+    } finally { await session.close() }
   })
 })

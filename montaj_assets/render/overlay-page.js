@@ -1,5 +1,5 @@
 /**
- * overlay-page.js — which libraries an overlay page holds.
+ * overlay-page.js — which libraries an overlay page holds, and how long it is waited for.
  *
  * makeOverlayGlobals (montaj-overlay-runtime) hands every overlay the icon packages, three.js and Recharts: 95% of a
  * page's text, built, read and started again for every overlay, and most overlays use none of it. So a page is first
@@ -12,7 +12,8 @@
  * with every library (wholePage).
  *
  * bundle.js (an overlay, the captions, a sampled frame) and render-carousel.js (a slide) build through buildPage. Whoever
- * takes a picture of a page asks lacksLibrary before using it: renderer.js, render-carousel.js, sample-frame.js.
+ * takes a picture of a page opens it through openPage and asks lacksLibrary before using it: renderer.js,
+ * render-carousel.js, sample-frame.js.
  */
 import { readFileSync, writeFileSync } from 'fs'
 import { dirname, extname, join } from 'path'
@@ -56,9 +57,12 @@ const UNSURE = [
   // What it brings comes back through a promise, an event or a callback, so these are the words for those. An overlay
   // that keeps to its contract (docs/schemas/overlay.md: drawn from `frame` alone) has none. document.fonts.ready is
   // not one: every capture waits for it as well.
-  /\b(?:async|await|Promise|fetch|setTimeout|setInterval|requestIdleCallback|addEventListener|toBlob|\w*Worker|\w*Observer)\b|\buse\(/,
-  /(?<!\bfonts\??\.ready\??)\.(?:then|catch|finally)\(|\bon[A-Z]\w*"?[:,}]|\.on[a-z]+=(?!=)/,
+  /\b(?:async|await|Promise|fetch|setTimeout|setInterval|requestIdleCallback|requestVideoFrameCallback|postTask|addEventListener|toBlob|decodeAudioData|startViewTransition|\w*Work(?:er|let)|\w*Observer)\b|\buse\(/,
+  /(?<!\bfonts\??\.ready\??)\.(?:then|catch|finally)\(|\bon[A-Z]\w*"?[:,}]|\.on[a-z]+=(?!=)|\bon(?!line|going|board)[a-z]{3,}"?[:(]/,
 ]
+
+/** Code that may draw by a clock, so by how long its page has been open: a smooth scroll does, the date of something, Date(x), does not. */
+const CLOCK = /\bperformance\b|\bDate\b(?!\s*\(\s*[^)\s])|\bsmooth\b/
 
 /** What stands in for a package left out: what the overlay runtime imports from it. One that is used after all is noted as the name an overlay calls it by. */
 const STAND_INS = { FontAwesomeIcon: 'FaIcon', Canvas: 'Canvas', useThree: 'useThreeFrame', ...Object.fromEntries(LIBRARIES.charts.names.map((name) => [name, name])) }
@@ -72,7 +76,7 @@ const tripwire = (names) => `for (const name of ${JSON.stringify(names)}) {
   Object.defineProperty(window, name, { configurable: true, enumerable: true, get() { window.__montajLacks ??= name; return value }, set(v) { value = v } })
 }`
 
-/** The pages built in this process by their folder: how to build each with every library, and its path once that was asked for. */
+/** The pages built in this process by their folder: how to build each with every library, its path once that was asked for, and whether it is still (openPage). */
 const pages = new Map()
 
 /**
@@ -97,13 +101,16 @@ export async function buildPage(options, workDir, build, { stubIcons = false, ev
       ...(names.length > 0 && !everyLibrary ? { footer: { js: tripwire(names) } } : {}),
     }, join(workDir, file))
   }
-  pages.set(workDir, { build: () => buildWith(every, 'whole.js'), whole: null })
+  const built = { build: () => buildWith(every, 'whole.js'), whole: null, still: false }
+  pages.set(workDir, built)
   let page = null
   let used = every
   if (!everyLibrary) {
     try {
       page = await buildWith([])
-      used = await librariesUsed(overlayInputsFromMetafile(page.metafile, options.absWorkingDir, { exclude: [workDir] }))
+      const files = overlayInputsFromMetafile(page.metafile, options.absWorkingDir, { exclude: [workDir] })
+      used = await librariesUsed(files)
+      built.still = used.every((key) => key === 'icons') && !(await Promise.all(files.map(codeOf))).some((code) => CLOCK.test(code))
     } catch {
       // It does not build this way. The build with every library says what is wrong with it, or finds nothing wrong.
     }
@@ -162,6 +169,76 @@ export async function pageToOpen(htmlPath) {
 /** Call when a page's folder is removed. */
 export function forgetPage(workDir) {
   pages.delete(workDir)
+}
+
+/**
+ * Opens `htmlPath`'s page by `goto`, the caller's own page.goto until `networkidle0`. True when it is a still one.
+ *
+ * `networkidle0` is half a second without a request, but Chrome looks at the clock for it only when the page runs
+ * something, and otherwise after 2 s. A page that has drawn runs nothing, so it waited the 2 s (0.6 to 0.8 s on a Mac with
+ * an Apple chip). A still page, one with nothing left to do, ticks while it opens (tickWhileOpening), so its half second is
+ * noticed, and not once it is open.
+ *
+ * Every other page waits as it did, because the 2 s may be what its timer or its animation gets done in: one whose files
+ * say that it goes on by itself (UNSURE) or draws by a clock (CLOCK), one with 3D or a chart, and the page with every library.
+ */
+export async function openPage(page, htmlPath, goto) {
+  const { still, whole } = pages.get(dirname(htmlPath)) ?? {}
+  if (!still || whole) {
+    await goto()
+    return false
+  }
+  const { identifier } = await page.evaluateOnNewDocument(tickWhileOpening)
+  await goto()
+  // Asked once more now that it is open: on a machine so busy that no tick ran in that half second, this is the first look.
+  const [goesOn] = await Promise.all([page.evaluate(() => window.__montajTicks?.()), page.removeScriptToEvaluateOnNewDocument(identifier)])
+  if (goesOn) await goto()
+  return goesOn === false
+}
+
+/**
+ * Runs in a page before anything of its own. The tick ends as soon as the page goes on by itself after all, whatever its
+ * files say: well inside the half second, so Chrome has not looked yet and the page is waited for as it was.
+ */
+function tickWhileOpening() {
+  if (window !== window.top) return
+  const undo = [], every = window.setInterval
+  const end = () => { for (const back of undo.splice(0)) back() }
+
+  // What a script starts that goes on with no request to see it by: noticed as it is started, whatever name it is called by.
+  // React schedules its own work by message channels and microtasks, which are done in time.
+  const watch = (object, name, harmless = () => false) => {
+    const own = object?.[name]
+    if (!own) return // this browser has none, and an error here would be taken for the overlay's own
+    const note = (how) => (f, ...args) => { if (!harmless(args[0])) end(); return Reflect[how](f, ...args) }
+    const watched = object[name] = new Proxy(own, { apply: note('apply'), construct: note('construct') })
+    undo.push(() => { if (object[name] === watched) object[name] = own }) // not if the overlay has put one of its own there
+  }
+  for (const name of ['setTimeout', 'setInterval', 'requestAnimationFrame', 'requestIdleCallback', 'ResizeObserver', 'IntersectionObserver', 'Worker']) watch(window, name)
+  watch(window.Scheduler?.prototype, 'postTask')
+  watch(HTMLCanvasElement.prototype, 'toBlob')
+  watch(HTMLVideoElement.prototype, 'requestVideoFrameCallback')
+  watch(Element.prototype, 'attachShadow') // goesOn does not see into a shadow tree
+  watch(Promise.prototype, 'then', (promise) => promise === document.fonts.ready) // every capture waits for the fonts as well
+
+  // What goes on with no script is looked for at every tick. A picture that is not an <img> counts: nothing else waits until
+  // it is decoded (settleImages, page-guard.js).
+  const picture = (css) => /url\((?!["']?#)/.test(css)
+  const pictured = (sheet) => {
+    try {
+      return [...sheet.cssRules].some((rule) => !(rule instanceof CSSFontFaceRule) && picture(rule.cssText))
+    } catch {
+      return !sheet.href?.startsWith('https:') // cannot be read; from the web only Google's sheets get in, and they hold fonts alone
+    }
+  }
+  const goesOn = () => document.getAnimations().length > 0
+    || document.querySelector('marquee, video, iframe, object, embed, input[type="image" i], image, feImage, animate, animateMotion, animateTransform, set, img[loading="lazy" i], img[src*="gif" i], img[src*="svg" i]') !== null
+    || [...document.querySelectorAll('[style*="url("]')].some((el) => picture(el.getAttribute('style')))
+    || [...document.styleSheets, ...document.adoptedStyleSheets].some(pictured)
+  const tick = every(() => { if (goesOn()) end() }, 100)
+  // There as long as the page ticks (sample-frame.js aloneIdle): ends that, and says whether the page goes on.
+  window.__montajTicks = () => { const on = goesOn(); end(); return on }
+  undo.push(() => { clearInterval(tick); delete window.__montajTicks })
 }
 
 /** Which of LIBRARIES the user's own files of a page use: all of them when a file cannot be read or is UNSURE. */

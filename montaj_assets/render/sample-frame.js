@@ -38,7 +38,7 @@ import { createHash } from 'crypto'
 import { createInterface } from 'readline'
 
 import { bundleComponent, cleanupBundle, resolveFilePath } from './bundle.js'
-import { lacksLibrary, wholePage } from './overlay-page.js'
+import { lacksLibrary, openPage, wholePage } from './overlay-page.js'
 import { overlayPageLaunchOptions, installPageGuard, prefetchPropsUrls } from './page-guard.js'
 import { installFxRead, keyProps } from './fx-read.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
@@ -215,6 +215,9 @@ const SHORT_EDGE_TARGET = 1080
  *    contained.
  * 31: each page of a sheet has a window of its own; 30's entries can hold an
  *    overlay half drawn, from a page behind another.
+ * 32: a page with nothing left to do opens after half a second (openPage);
+ *    31's entries can hold a picture file that moves (an animated PNG) as it
+ *    was up to 1.5 s later.
  *
  * PV49 (the `.inputs.json` manifest, see "Input manifests" below) needs no
  * bump of its own: a cached PNG with no manifest is a miss, which already
@@ -222,7 +225,7 @@ const SHORT_EDGE_TARGET = 1080
  * its own, as its note says; the two do not depend on each other. A further
  * bump would only rekey what this build writes, for no pixel change.
  */
-const SAMPLE_CACHE_VERSION = 31
+const SAMPLE_CACHE_VERSION = 32
 
 // The still's composite canvas (`format=rgba`), which a blend mode converts from and back to.
 const SAMPLE_CANVAS_PIX_FMT = 'rgba'
@@ -639,9 +642,9 @@ if (isMain) {
 // sampleOverlay
 // ---------------------------------------------------------------------------
 
-/** Until `page` has been loaded for ALONE_IDLE_MS, on its own clock. */
+/** Until `page` has been loaded for ALONE_IDLE_MS, on its own clock. At once when it ticks: it is a still one (openPage). */
 async function aloneIdle(page) {
-  const since = await page.evaluate(() => performance.now() - performance.getEntriesByType('navigation')[0].loadEventEnd)
+  const since = await page.evaluate(() => (window.__montajTicks ? Infinity : performance.now() - performance.getEntriesByType('navigation')[0].loadEventEnd))
   if (since < ALONE_IDLE_MS) await new Promise((r) => setTimeout(r, ALONE_IDLE_MS - since))
 }
 
@@ -701,7 +704,8 @@ export function createSampleSession({ maxPages = SESSION_MAX_PAGES, closeCapMs =
      * Chrome looks whether the network is idle when the page has a task, else after 2 s. Windows of one browser give each
      * other tasks as they open, close and come to the front, so beside another a page's `networkidle0` waits out those 2 s:
      * an overlay that goes on by itself (a timer) is never drawn earlier than alone. On a Mac one alone is ready after 0.6
-     * to 0.8 s, so new pages beside each other start about 1.3 s later there.
+     * to 0.8 s, so new pages beside each other start about 1.3 s later there. A still page (openPage) has nothing to wait
+     * for: half a second, alone or beside another.
      */
     async windowFor(key, launch) {
       const browser = await this.browserFor(key, launch)
@@ -994,7 +998,7 @@ async function openOverlayPage({ componentPath, props, fps, effectiveDuration, w
     // React commits to DOM, and we need the woff2 fetches to complete before
     // we measure text layout. A ready stage has no page font and holds each frame for what it loads itself.
     const load = async (path) => {
-      await page.goto(toFileHref(path), { waitUntil: readyStage ? 'load' : 'networkidle0' })
+      await openPage(page, path, () => page.goto(toFileHref(path), { waitUntil: readyStage ? 'load' : 'networkidle0' }))
 
       // Verify the component mounted
       const ready = await page.evaluate(() => typeof window.__setFrame === 'function')
