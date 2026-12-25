@@ -8,12 +8,16 @@
 export const STAGE_WARNING_PREFIX = 'page warning: '
 export const STAGE_WARNING_SOURCES = Object.freeze(['model3d: ', 'overlay: '])
 const MAX_LEN = 300
+// The stage's own report that all went well: how many meshes got levels of detail, and how fast. It counted as a warning, so a sound
+// export was said to draw less than asked and such a sample was never cached. Kept here, not only in the stage, because a project
+// can carry an older copy of the stage. "levels of detail could not be made" stays a warning.
+const NOT_A_WARNING = 'model3d: levels of detail for '
 
 /** A page console message `{ type, text }` -> its line (trimmed, at most 300 characters), or null. */
 export function stageWarningOf({ type, text } = {}) {
   if (type !== 'warning' && type !== 'warn' && type !== 'info' && type !== 'log') return null
   const t = String(text ?? '').trim()
-  if (!STAGE_WARNING_SOURCES.some((p) => t.startsWith(p))) return null
+  if (t.startsWith(NOT_A_WARNING) || !STAGE_WARNING_SOURCES.some((p) => t.startsWith(p))) return null
   return t.length > MAX_LEN ? `${t.slice(0, MAX_LEN - 3)}...` : t
 }
 
