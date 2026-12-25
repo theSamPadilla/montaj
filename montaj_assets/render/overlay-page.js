@@ -1,5 +1,5 @@
 /**
- * overlay-page.js — which libraries an overlay page holds.
+ * overlay-page.js — which libraries an overlay page holds, and how long its opening waits.
  *
  * makeOverlayGlobals (montaj-overlay-runtime) hands every overlay the icon packages, three.js and Recharts: 95% of a
  * page's text, built, read and started again for every overlay, and most overlays use none of it. So a page is first
@@ -8,10 +8,10 @@
  * Where that is not sure to tell (UNSURE), the page stays as it always was.
  *
  * bundle.js (an overlay, the captions, a sampled frame, an exported page) and render-carousel.js (a slide) build
- * through buildPage.
+ * through buildPage; renderer.js and render-carousel.js open a page through openPage.
  */
-import { readFileSync, writeFileSync } from 'fs'
-import { extname, join } from 'path'
+import { existsSync, readFileSync, writeFileSync } from 'fs'
+import { dirname, extname, join } from 'path'
 import esbuild from 'esbuild'
 import { overlayInputsFromMetafile } from './overlay-build.js'
 
@@ -35,8 +35,8 @@ export const LIBRARIES = {
 }
 
 /**
- * Code whose page stays as it always was, with every library. It can reach a library without naming it, it runs code none
- * of the page's files hold, or what it draws depends on how soon the page started.
+ * Code whose page stays as it always was, with every library and with Chrome's own wait. It can reach a library without
+ * naming it, it runs code none of the page's files hold, or what it draws depends on how soon the page started.
  */
 const UNSURE = [
   // the global object for anything but one thing it is asked for by name: window[key], {...window}, globals = window
@@ -55,6 +55,9 @@ const UNSURE = [
   /\b(?:async|await|Promise|fetch|setTimeout|setInterval|requestIdleCallback|addEventListener|toBlob|\w*Worker|\w*Observer)\b|\buse\(/,
   /(?<!\bfonts\??\.ready\??)\.(?:then|catch|finally)\(|\bon[A-Z]\w*"?[:,}]|\.on[a-z]+=(?!=)/,
 ]
+
+/** The file in a page's folder that says the page is still: once it has drawn, nothing in it goes on. */
+const STILL = 'still'
 
 /** What stands in for a package left out. Should one be used after all, the render log and a sample's warnings say so (stage-warnings.js). */
 const STAND_IN = `const leftOut = (name) => () => { console.warn('overlay: ' + name + ' drew nothing: no file of this overlay names it, so its page was built without it'); return null }
@@ -83,6 +86,8 @@ export async function buildPage(options, workDir, build, { stubIcons = false } =
   try {
     page = await buildWith([])
     used = await librariesUsed(overlayInputsFromMetafile(page.metafile, options.absWorkingDir, { exclude: [workDir] }))
+    // three.js and Recharts go on by themselves: a canvas starts late, a chart grows its bars.
+    if (!used.some((key) => key !== 'icons')) writeFileSync(join(workDir, STILL), '')
   } catch {
     // It does not build this way. The build with every library says what is wrong with it, or finds nothing wrong.
   }
@@ -113,4 +118,29 @@ async function codeOf(file) {
   const text = readFileSync(file, 'utf8')
   const loader = SCRIPTS[extname(file).toLowerCase()]
   return loader ? (await esbuild.transform(text, { loader, jsx: 'automatic', minifyWhitespace: true, legalComments: 'none' })).code : text
+}
+
+/**
+ * Opens a page: `goto` is the caller's own page.goto of `htmlPath`, waiting for 'networkidle0'.
+ *
+ * That is half a second without a request, but Chrome looks at the clock only when the page runs something, and
+ * otherwise after 2 s. A page that has drawn runs nothing, so each one waited the 2 s. In a still page a tick gives
+ * Chrome something to look at the clock by, and is gone once the page is open. Any other page waits as it always did:
+ * the 2 s may be what its timer or its worker was done in.
+ */
+export async function openPage(page, htmlPath, goto) {
+  if (!existsSync(join(dirname(htmlPath), STILL))) return goto()
+  await page.evaluateOnNewDocument(() => {
+    if (window !== window.top) return
+    // What props can bring to a still page: something that moves by itself, or a CSS or SVG picture, which is decoded
+    // late and which nothing waits for (settleImages waits for <img>).
+    const goesOn = () => document.getAnimations().length > 0
+      || document.querySelector('video, iframe, object, embed, img[src*="gif" i], image, feImage, animate, animateMotion, animateTransform, set') !== null
+      || [...document.querySelectorAll('[style*="url("], style')].some((el) =>
+        /url\((?!["']?#)/.test((el.getAttribute('style') ?? el.textContent).replace(/@font-face\s*\{[^}]*\}/g, '')))
+    const tick = setInterval(() => { if (goesOn()) clearInterval(tick) }, 100)
+    window.__montajOpened = () => clearInterval(tick)
+  })
+  await goto()
+  await page.evaluate(() => { window.__montajOpened?.(); delete window.__montajOpened })
 }
