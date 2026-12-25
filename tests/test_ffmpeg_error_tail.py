@@ -1,7 +1,6 @@
 """ffmpeg errors carry ffmpeg's last lines, not its banner."""
 import json
 import os
-import subprocess
 import sys
 import types
 
