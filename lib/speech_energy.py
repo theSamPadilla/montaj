@@ -52,16 +52,17 @@ whisper span holds, at the guard's level, is that word's and stays). Layer 1 dro
 cut uses this through `Refiner`, which speech_text.derive calls in place of speech_lines.refine (in the plan and in
 its apply alike) and whose `tidy` cleans the apply's runs. speech_edit is unchanged.
 
-The envelope reads the whole source into memory (16 kHz, 2 bytes a sample a channel: about 115 MB an hour of
-stereo); streaming it is left for long sources, if one needs it.
+A source is decoded once for both readings (`readings`: the envelope and lib/voice's) and held in memory whole (16 kHz,
+2 bytes a sample: about 115 MB an hour for each channel); streaming it is left for long sources, if one needs it.
 """
 import math
 import os
 import subprocess
 import tempfile
 import wave
-from array import array
 from dataclasses import dataclass, field, replace
+
+import numpy as np
 
 from lib import voice as _voice
 from lib.common import fail, ff_path, ffmpeg_bin, run
@@ -102,10 +103,11 @@ DECODE_TIMEOUT_S = 600
 DEFAULT_MAX_PAUSE_S = 0.45       # speech_build's natural feel, when the refiner was given none
 _SILENT_DB = -120.0
 _EPS = 1e-6
+_BLOCK = 1000                    # frames whose samples are squared at once (memory)
 
 
-def envelope(media: str) -> list:
-    """dB (RMS) of each FRAME_S of the first audio stream of `media` at RATE: the louder channel of each frame."""
+def _decode(media: str):
+    """The first audio stream of `media` at RATE: 16-bit samples, a row a moment, a column a channel."""
     fd, wav_path = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     name = os.path.basename(media)
@@ -124,21 +126,36 @@ def envelope(media: str) -> list:
                  "-c:a", "pcm_s16le", wav_path], timeout=DECODE_TIMEOUT_S)        # fails with ffmpeg's own words
         with wave.open(wav_path, "rb") as w:
             ch = max(1, w.getnchannels())
-            samples = array("h", w.readframes(w.getnframes()))
+            samples = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
     finally:
         if os.path.exists(wav_path):
             os.unlink(wav_path)
-    hop = int(RATE * FRAME_S)
-    step = hop * ch
-    out = []
-    for i in range(0, len(samples) - step + 1, step):
-        best = 0.0
-        for c in range(ch):
-            chunk = samples[i + c:i + step:ch]
-            ms = sum(v * v for v in chunk) / hop
-            best = max(best, ms)
-        out.append(20 * math.log10(math.sqrt(best) / 32768) if best > 0 else _SILENT_DB)
+    return samples[:len(samples) // ch * ch].reshape(-1, ch)
+
+
+def _levels(samples) -> list:
+    """dB (RMS) of each FRAME_S of `_decode`'s samples, the louder channel of each frame. numpy only adds the squares up,
+    as whole numbers, which rounds nothing; the rest is Python's own arithmetic a frame at a time (numpy's log10 can
+    differ from math's in the last bit), so the levels are the ones a walk over every sample gives."""
+    hop, out = int(RATE * FRAME_S), []
+    n = len(samples) // hop
+    for k in range(0, n, _BLOCK):
+        x = samples[k * hop:min(n, k + _BLOCK) * hop].astype(np.int64)
+        loudest = (x * x).reshape(-1, hop, samples.shape[1]).sum(axis=1).max(axis=1)
+        out += [20 * math.log10(math.sqrt(s / hop) / 32768) if s else _SILENT_DB for s in loudest.tolist()]
     return out
+
+
+def envelope(media: str) -> list:
+    """dB (RMS) of each FRAME_S of the first audio stream of `media` at RATE: the louder channel of each frame."""
+    return _levels(_decode(media))
+
+
+def readings(media: str):
+    """(`envelope`, lib/voice's Reading) of `media`: the two readings layer 1 goes by, from one decode."""
+    samples = _decode(media)
+    env = _levels(samples)
+    return env, _voice.flags(samples, len(env))
 
 
 def _frames(env, start, end):
@@ -750,9 +767,8 @@ class Refiner:
 
     def __call__(self, key, media, raw):
         if key not in self.layers:
-            env = envelope(media)
-            spectral = _voice.flags(media, len(env))        # §577 cut voice: which frames sound like a voice
-            held = speech_frames(raw, env) if spectral is not None else frozenset()
+            env, spectral = readings(media)        # spectral, §577 cut voice: which frames sound like a voice
+            held = speech_frames(raw, env)
             lay = layer1(media, env, self._pause(), spectral=spectral, speech_frames=held)
             placed, kind = place(raw, lay, self.breath)
             attached = {}

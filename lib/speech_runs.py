@@ -40,7 +40,7 @@ from pathlib import Path
 
 from lib.common import (_absolute_whisper_paths, fail, ff_path, ffmpeg_bin, find_whisper_bin, quiet_failures, run,
                         run_whisper, whisper_language)
-from lib import speech_energy, voice
+from lib import speech_energy
 
 VERSION = "speech-runs v1"
 BLIP_S = 0.1                     # a run with less voice than this is a blip: no clip (whisper writes "Thank you." on it)
@@ -67,8 +67,8 @@ def voiced_runs(media, max_pause=speech_energy.DEFAULT_MAX_PAUSE_S):
 
 def _runs_and_shares(media, max_pause=speech_energy.DEFAULT_MAX_PAUSE_S):
     """(voiced_runs, the share of each run's frames lib/voice reads as voiced, or None with no voice check)."""
-    env = speech_energy.envelope(media)
-    lay = speech_energy.layer1(media, env, max_pause, spectral=voice.flags(media, len(env)))
+    env, spectral = speech_energy.readings(media)
+    lay = speech_energy.layer1(media, env, max_pause, spectral=spectral)
     runs = [(float(a), float(b)) for a, b in lay.voiced if b - a >= BLIP_S]
     if lay.voice is None:
         return runs, [None] * len(runs)
