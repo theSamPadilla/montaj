@@ -6,6 +6,7 @@ long CPU transcription is not killed part-way and a stuck one fails as the
 step's structured transcription_timeout rather than a bare 504.
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -70,6 +71,24 @@ def test_montaj_step_timeout_still_raises_every_step(monkeypatch, duration):
     duration["value"] = 10
     assert steps._step_timeout(PLAIN, {}) == 99999
     assert steps._step_timeout(WHISPER, {"input": "/a.mp4"}) == 99999
+
+
+def test_a_whisper_step_may_declare_a_longer_ceiling_too(monkeypatch, duration):
+    declared = {**WHISPER, "timeout_s": 5000}
+    duration["value"] = 600     # sized: 2400 + 300
+    assert steps._step_timeout(declared, {"input": "/a.mp4"}) == 5000
+    duration["value"] = 6000    # sized: more than it declares
+    assert steps._step_timeout(declared, {"input": "/a.mp4"}) == 24000 + steps.WHISPER_STEP_OVERHEAD_S
+    monkeypatch.setattr(steps, "STEP_TIMEOUT_S", 99999)
+    assert steps._step_timeout(declared, {"input": "/a.mp4"}) == 99999
+
+
+def test_transcribe_has_time_for_a_long_talk_in_short_phrases(duration):
+    """`transcribe` goes phrase by phrase, and whisper encodes 30 s for each. A 10 minute talk with 110 phrases takes
+    68 minutes at 37 s a phrase; sized from its 10 minutes it was stopped after 45."""
+    schema = json.loads((Path(__file__).parent.parent / "steps/speech/transcribe.json").read_text(encoding="utf-8"))
+    duration["value"] = 600
+    assert steps._step_timeout(schema, {"input": "/talk.mp4"}) == lib_common.WHISPER_PHRASES_BACKSTOP_S > 110 * 37
 
 
 @pytest.mark.parametrize("declared", [float("inf"), float("-inf"), float("nan"), 0, -5])

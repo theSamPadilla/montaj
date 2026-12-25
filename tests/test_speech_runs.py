@@ -49,8 +49,8 @@ class FakeWhisper:
         self.detected = detected
         self.calls = []
 
-    def __call__(self, cmd, audio_path, check=False, duration_s=None):
-        self.calls.append({"cmd": list(cmd), "duration_s": duration_s, "audio": audio_path})
+    def __call__(self, cmd, audio_path, check=False, duration_s=None, done=None):
+        self.calls.append({"cmd": list(cmd), "duration_s": duration_s, "audio": audio_path, "done": [done()]})
         files = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-f"]
         lang = cmd[cmd.index("-l") + 1]
         for f in files:
@@ -60,6 +60,7 @@ class FakeWhisper:
                 "result": {"language": self.detected if lang == "auto" else lang},
                 "transcription": [{"text": " " + t, "offsets": {"from": round(a * 1000), "to": round(b * 1000)}}
                                   for t, a, b in self.plan.get(idx, [])]}))
+            self.calls[-1]["done"].append(done())
 
 
 @pytest.fixture
@@ -127,6 +128,16 @@ def test_the_guard_gets_the_summed_clip_length(tmp_path, fake):
     sr.transcribe_runs(media, str(tmp_path / "out"), "model.bin", "en")
     # a run of 1 s or more has no context: each clip is its run plus 0.2 s of pad each side, 2 x 1.9 s
     assert f.calls[0]["duration_s"] == pytest.approx(3.8, abs=0.15)
+
+
+def test_the_guard_hears_of_every_finished_clip(tmp_path, fake, monkeypatch):
+    """Whisper encodes 30 s for every phrase, so 40 short ones take longer than their guard on a slow computer: it
+    starts again with each clip whisper-cli has written."""
+    monkeypatch.setattr(sr, "BATCH", 3)
+    f = fake()
+    media = make_wav(tmp_path / "a.wav", [(0.5 + 1.5 * k, 1.2 + 1.5 * k) for k in range(5)], 9.0)
+    sr.transcribe_runs(media, str(tmp_path / "out"), "model.bin", "en")
+    assert [c["done"] for c in f.calls] == [[0, 1, 2, 3], [0, 1, 2]]
 
 
 # ── words: context dropped, clamped in order ────────────────────────────────

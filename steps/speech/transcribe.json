@@ -1,6 +1,7 @@
 {
   "name": "transcribe",
   "description": "Transcribe audio or video to SRT and word-level JSON using whisper.cpp",
+  "timeout_s": 43200,
   "input": {
     "type": "video",
     "description": "Video or audio file to transcribe"

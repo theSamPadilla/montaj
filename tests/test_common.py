@@ -442,7 +442,7 @@ def test_transcribe_words_fails_when_whisper_errors(tmp_path, monkeypatch, capsy
     (wdir / "ggml-base.en.bin").write_bytes(b"x")
     monkeypatch.setattr(common, "find_whisper_bin", lambda: "/fake/whisper-cpp")
 
-    def fake_run(cmd, timeout=300, check=True, cwd=None):
+    def fake_run(cmd, timeout=300, check=True, cwd=None, done=None):
         # Simulate whisper crashing: non-zero exit, no JSON written.
         return _sp.CompletedProcess(cmd, returncode=1, stdout="", stderr="ggml: CUDA boom")
 
@@ -523,6 +523,52 @@ def test_run_whisper_passes_through_a_normal_run(monkeypatch):
     monkeypatch.setattr(common, "whisper_runaway_timeout_for", lambda _path: 30)
     r = common.run_whisper([sys.executable, "-c", "print('ok')"], "audio.wav")
     assert r.returncode == 0 and r.stdout.strip() == "ok"
+
+
+# Stands in for whisper-cli with many `-f` files: 0.6 s for each clip, one after another, with a line on both streams.
+# The limit in the tests is 2 s: longer than one clip (and Python's start), shorter than all four.
+_CLIPS = ("import sys, time, pathlib\n"
+          "for i in range({n}):\n"
+          "    time.sleep(0.6); pathlib.Path(sys.argv[1], str(i)).touch()\n"
+          "    print('clip', i, flush=True); print('heard', i, file=sys.stderr, flush=True)\n"
+          "{then}")
+
+
+def _finished(folder):
+    return lambda: len(list(folder.iterdir()))
+
+
+def test_run_whisper_gives_the_limit_to_each_clip_not_to_all_of_them(monkeypatch, tmp_path):
+    """Four clips take longer than the limit together. That is a slow computer, not a stuck whisper."""
+    monkeypatch.setattr(common, "whisper_runaway_timeout", lambda _s: 2)
+    monkeypatch.setattr(common, "LOOK_S", 0.05)
+    cmd = [sys.executable, "-c", _CLIPS.format(n=4, then=""), str(tmp_path)]
+    r = common.run_whisper(cmd, "audio.wav", check=True, duration_s=16, done=_finished(tmp_path))
+    assert r.returncode == 0
+    assert r.stdout.split() == ["clip", "0", "clip", "1", "clip", "2", "clip", "3"]     # none of it lost on the way
+    assert r.stderr.split() == ["heard", "0", "heard", "1", "heard", "2", "heard", "3"]
+
+
+def test_run_whisper_still_stops_one_that_hangs_after_some_clips(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(common, "whisper_runaway_timeout", lambda _s: 2)
+    monkeypatch.setattr(common, "LOOK_S", 0.05)
+    cmd = [sys.executable, "-c", _CLIPS.format(n=2, then="time.sleep(60)"), str(tmp_path)]
+    t = time.monotonic()
+    with pytest.raises(SystemExit):
+        common.run_whisper(cmd, "audio.wav", check=True, duration_s=16, done=_finished(tmp_path))
+    assert time.monotonic() - t < 30
+    assert len(list(tmp_path.iterdir())) == 2
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"] == "transcription_timeout" and "without finishing a phrase" in err["message"]
+
+
+def test_run_whisper_with_many_clips_still_fails_with_the_command_s_own_error(monkeypatch, tmp_path, capsys):
+    cmd = [sys.executable, "-c", "import sys; print('no such model', file=sys.stderr); sys.exit(3)"]
+    with pytest.raises(SystemExit):
+        common.run_whisper(cmd, "audio.wav", check=True, duration_s=16, done=_finished(tmp_path))
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"] == "unexpected_error" and "no such model" in err["message"]
+    assert common.run_whisper(cmd, "audio.wav", duration_s=16, done=_finished(tmp_path)).returncode == 3
 
 
 def _capture_whisper_spawn(monkeypatch):
