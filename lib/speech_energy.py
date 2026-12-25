@@ -53,7 +53,8 @@ cut uses this through `Refiner`, which speech_text.derive calls in place of spee
 its apply alike) and whose `tidy` cleans the apply's runs. speech_edit is unchanged.
 
 A source is decoded once for both readings (`readings`: the envelope and lib/voice's) and held in memory whole (16 kHz,
-2 bytes a sample: about 115 MB an hour for each channel); streaming it is left for long sources, if one needs it.
+2 bytes a sample: about 115 MB an hour for each channel); streaming it is left for long sources, if one needs it. The
+readings are then kept on disk (lib/readings_cache), so the next plan or apply does not listen again.
 """
 import math
 import os
@@ -64,12 +65,13 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
+from lib import readings_cache
 from lib import voice as _voice
 from lib.common import fail, ff_path, ffmpeg_bin, run
 from lib.speech_lines import _ends_sentence
 from steps.audio import waveform_trim
 
-VERSION = "speech-energy v6"
+VERSION = "speech-energy v6"     # what an older version heard of a source is not used again (lib/readings_cache)
 FRAME_S = waveform_trim.FRAME_S
 RATE = 16000
 SPEECH_PERCENTILE = waveform_trim.SPEECH_PERCENTILE
@@ -107,7 +109,8 @@ _BLOCK = 1000                    # frames whose samples are squared at once (mem
 
 
 def _decode(media: str):
-    """The first audio stream of `media` at RATE: 16-bit samples, a row a moment, a column a channel."""
+    """(the first audio stream of `media` at RATE: 16-bit samples, a row a moment, a column a channel; what ffmpeg
+    complained of)."""
     fd, wav_path = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     name = os.path.basename(media)
@@ -122,15 +125,15 @@ def _decode(media: str):
             if "matches no streams" in (r.stderr or "") or "does not contain any stream" in (r.stderr or ""):
                 fail("no_audio", f"{name} has no audio, so cut cannot hear where its words are. Use a clip with "
                                  "sound, or remove its transcript so it is kept whole.")
-            run([ffmpeg_bin(), "-v", "error", "-y", "-i", ff_path(media), "-map", "0:a:0", "-ar", str(RATE),
-                 "-c:a", "pcm_s16le", wav_path], timeout=DECODE_TIMEOUT_S)        # fails with ffmpeg's own words
+            r = run([ffmpeg_bin(), "-v", "error", "-y", "-i", ff_path(media), "-map", "0:a:0", "-ar", str(RATE),
+                     "-c:a", "pcm_s16le", wav_path], timeout=DECODE_TIMEOUT_S)    # fails with ffmpeg's own words
         with wave.open(wav_path, "rb") as w:
             ch = max(1, w.getnchannels())
             samples = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
     finally:
         if os.path.exists(wav_path):
             os.unlink(wav_path)
-    return samples[:len(samples) // ch * ch].reshape(-1, ch)
+    return samples[:len(samples) // ch * ch].reshape(-1, ch), r.stderr
 
 
 def _levels(samples) -> list:
@@ -148,14 +151,26 @@ def _levels(samples) -> list:
 
 def envelope(media: str) -> list:
     """dB (RMS) of each FRAME_S of the first audio stream of `media` at RATE: the louder channel of each frame."""
-    return _levels(_decode(media))
+    return _levels(_decode(media)[0])
 
 
-def readings(media: str):
-    """(`envelope`, lib/voice's Reading) of `media`: the two readings layer 1 goes by, from one decode."""
-    samples = _decode(media)
+def readings(media: str, cached: bool = False):
+    """(`envelope`, lib/voice's Reading) of `media`: the two readings layer 1 goes by, from one decode. cached (for a
+    recording, not for a temporary copy of one): what an earlier call heard of it is read back, and what this one hears
+    is kept for the next (lib/readings_cache)."""
+    path = readings_cache.path_for(media, Refiner.STAMP) if cached else None
+    got = readings_cache.load(path) if path else None
+    if got:
+        level, *heard = got
+        return level.tolist(), _voice.Reading(*heard)
+    samples, complaint = _decode(media)
     env = _levels(samples)
-    return env, _voice.flags(samples, len(env))
+    heard = _voice.flags(samples, len(env))
+    # Not kept: a reading ffmpeg complained about (it can end well after a disk stopped answering, with the rest of the
+    # sound missing), and one of a file that is no longer what it was before the decode.
+    if path and env and not complaint and readings_cache.path_for(media, Refiner.STAMP) == path:
+        readings_cache.save(path, (env, heard.pitched, heard.low, heard.low10))
+    return env, heard
 
 
 def _frames(env, start, end):
@@ -767,7 +782,7 @@ class Refiner:
 
     def __call__(self, key, media, raw):
         if key not in self.layers:
-            env, spectral = readings(media)        # spectral, §577 cut voice: which frames sound like a voice
+            env, spectral = readings(media, cached=True)   # spectral, §577 cut voice: which frames sound like a voice
             held = speech_frames(raw, env)
             lay = layer1(media, env, self._pause(), spectral=spectral, speech_frames=held)
             placed, kind = place(raw, lay, self.breath)

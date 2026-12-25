@@ -108,6 +108,13 @@ def _no_real_credentials(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_kept_readings(monkeypatch):
+    """cut and transcribe keep what they heard of a recording in the workspace (lib/readings_cache). No test writes into
+    the developer's own, in this process or in a step subprocess; one about the keeping sets its own workspace."""
+    monkeypatch.setenv("MONTAJ_READINGS_CACHE_BYTES", "0")
+
+
+@pytest.fixture(autouse=True)
 def _audio_conform_pool_survives_lifespan():
     """serve's lifespan exit (any `with TestClient(app)`) shuts serve.audio_conform's
     module-level pool for good. Right for a serve process, which exits next; wrong for
