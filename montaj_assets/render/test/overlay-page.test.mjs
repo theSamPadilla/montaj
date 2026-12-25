@@ -265,14 +265,14 @@ async function takenAgain(work) {
 }
 
 /** Renders `frameCount` frames of the overlay as an export does; returns the centre of each frame, and what was reported. */
-async function film(text, { frameCount, workers = 1 }) {
+async function film(text, { frameCount, workers = 1, chunkSize }) {
   const [componentPath] = files({ 'o.jsx': text })
   const b = await bundleComponent({ componentPath, ...PAGE, durationFrames: frameCount })
   try {
     const { result: [seg], lines } = await takenAgain(() => renderAllSegments([{
       id: 'o', componentPath, htmlPath: b.htmlPath, fps: 30, width: 200, height: 200, captureScale: 1, frameCount, startSeconds: 0, endSeconds: frameCount / 30,
       outputPath: join(dirname(componentPath), 'out.mkv'), boundary: b.boundary, needsGoogleFonts: false,
-    }], { workers }))
+    }], { workers, chunkSize }))
     return { frames: centres(seg.webmPath), lines, left: readdirSync(b.workDir) }
   } finally { cleanupBundle(b.workDir) }
 }
@@ -310,10 +310,10 @@ describe('an overlay that reaches a library the search missed', () => {
   })
 
   test('a film shows it, whether asked for at once or in a later frame, and every frame once', { timeout: 240_000 }, async () => {
-    const at = await film(`${MISSED}${MISSES.THREE[0]}\n`, { frameCount: 5 })
-    assert.equal(at.frames.length, 5)
+    const at = await film(`${MISSED}${MISSES.THREE[0]}\n`, { frameCount: 20, chunkSize: 5 })
+    assert.equal(at.frames.length, 20)
     assert.ok(at.frames.every((c) => near(c, [0, 255, 0])), JSON.stringify(at.frames))
-    assert.equal(at.lines.length, 1)
+    assert.equal(at.lines.length, 1, 'the three pieces after the first open the page with every library at once')
     assert.ok(at.left.includes('whole.js'))
     const later = await film(LATE, { frameCount: 40 })
     assert.equal(later.frames.length, 40)
