@@ -5,16 +5,41 @@ import os
 import re
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 
 from lib.proc import kill_tree, detached_kwargs
 from pathlib import Path
 
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 
 from cli.deps import render_runtime_dir
 from lib.project_lock import PROJECT_READ_ONLY_MESSAGE
 
 MONTAJ_ROOT = Path(__file__).resolve().parent.parent
+
+
+# Threads of their own for writing answers: encodes and imports can keep all of asyncio's busy for minutes.
+_answer_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="json-answer")
+
+
+class _EachAlone(JSONResponse):
+    """A list, written entry by entry."""
+
+    def render(self, content) -> bytes:
+        return b"[" + b",".join(map(super().render, content)) + b"]"
+
+
+async def json_answer(content, *, each: bool = False):
+    """`content` as the JSON answer a route gives for it, written in a thread. A route that returns the data itself has
+    FastAPI walk every value of it and write it out on the event loop, and nobody else is answered meanwhile: a
+    quarter of a second for 200 projects. `each`: `content` is a list, and its entries are written one by one, because a single
+    json.dumps holds the interpreter to its end, thread or not. What plain JSON does not know (a path, a date) comes
+    back as it is, for FastAPI's own converter."""
+    try:
+        return await asyncio.get_running_loop().run_in_executor(_answer_pool, _EachAlone if each else JSONResponse, content)
+    except TypeError:
+        return content
 
 
 # §682: where a deleted project's folder is moved before it is removed (in the workspace, so the move is one rename).

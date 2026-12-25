@@ -11,19 +11,14 @@ transcript, there is nothing to map and the caller transcribes the mix.
 import json
 import os
 
-from lib.speech_lines import _sidecar_has_transcription, load_words, sidecar_for
+from lib.speech_lines import load_words, sidecar_for
 
 NOT_SPEECH = ("music", "sfx")
 
 
 def _sidecar(src):
     """The transcript of `src`, or of the original a normalized copy was made from."""
-    found = sidecar_for({"src": src})
-    if found:
-        return found
-    from serve.caption_job import _stem      # a normalized master's original stem
-    p = _stem(src) + ".json"
-    return p if _sidecar_has_transcription(p) else None
+    return sidecar_for({"src": src})
 
 
 def _heard(sidecar):

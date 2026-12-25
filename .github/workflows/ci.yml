@@ -62,11 +62,16 @@ jobs:
           # lockfile to exactly match render/package.json regardless — a
           # version bump that isn't reflected here fails npm ci outright, not
           # silently via a stale cache.
-          cache-dependency-path: montaj_assets/render/package-lock.json
+          cache-dependency-path: |
+            montaj_assets/render/package-lock.json
+            montaj_assets/overlay-runtime/package-lock.json
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: npm ci
         working-directory: montaj_assets/render
+      # What an overlay's page is built from: without these no test here can build one.
+      - run: npm ci
+        working-directory: montaj_assets/overlay-runtime
       - run: node --test
         working-directory: montaj_assets/render
 

@@ -28,6 +28,7 @@ dropped lines.
 A take with no voiced run (silence, music) is not transcribed here: the result says `fell_back`, and the caller does
 the full-file run it always did.
 """
+import contextlib
 import json
 import os
 import re
@@ -38,9 +39,10 @@ import threading
 import wave
 from pathlib import Path
 
+from lib.speech_lines import transcript_head
 from lib.common import (_absolute_whisper_paths, fail, ff_path, ffmpeg_bin, find_whisper_bin, quiet_failures, run,
                         run_whisper, whisper_language)
-from lib import speech_energy, voice
+from lib import speech_energy
 
 VERSION = "speech-runs v1"
 BLIP_S = 0.1                     # a run with less voice than this is a blip: no clip (whisper writes "Thank you." on it)
@@ -65,10 +67,10 @@ def voiced_runs(media, max_pause=speech_energy.DEFAULT_MAX_PAUSE_S):
     return _runs_and_shares(media, max_pause)[0]
 
 
-def _runs_and_shares(media, max_pause=speech_energy.DEFAULT_MAX_PAUSE_S):
+def _runs_and_shares(media, max_pause=speech_energy.DEFAULT_MAX_PAUSE_S, cached=False):
     """(voiced_runs, the share of each run's frames lib/voice reads as voiced, or None with no voice check)."""
-    env = speech_energy.envelope(media)
-    lay = speech_energy.layer1(media, env, max_pause, spectral=voice.flags(media, len(env)))
+    env, spectral = speech_energy.readings(media, cached)
+    lay = speech_energy.layer1(media, env, max_pause, spectral=spectral)
     runs = [(float(a), float(b)) for a, b in lay.voiced if b - a >= BLIP_S]
     if lay.voice is None:
         return runs, [None] * len(runs)
@@ -131,10 +133,15 @@ def _write_clips(wav_path, spans, folder):
 
 
 def _whisper(base, clips, spans_of, language):
-    """One whisper-cli call over `clips` (the guard told their summed length). Each clip's `<clip>.json`, parsed."""
+    """One whisper-cli call over `clips` (the guard told their summed length, and how many are written: whisper-cli
+    writes each as soon as it has heard it). Each clip's `<clip>.json`, parsed."""
+    for c in clips:     # the clip the language was heard on has one already: it would count as finished from the start
+        with contextlib.suppress(OSError):
+            os.remove(c + ".json")
     cmd = list(base) + ["-l", whisper_language(language)] + [x for c in clips for x in ("-f", c)]
     total = sum(spans_of[c][1] - spans_of[c][0] for c in clips)
-    run_whisper(cmd, clips[0], check=True, duration_s=total)
+    run_whisper(cmd, clips[0], check=True, duration_s=total,
+                done=lambda: sum(os.path.exists(c + ".json") for c in clips))
     out = {}
     for c in clips:
         try:
@@ -421,12 +428,13 @@ def detect_languages(medias, model_path):
     return {m: (got[0] if got else None) for m, got in detect_languages_p(medias, model_path).items()}
 
 
-def transcribe_runs(media, out_prefix, model, language, detect=False):
+def transcribe_runs(media, out_prefix, model, language, detect=False, cached=False):
     """Transcribe `media` run by run (see the module docstring) and write `<out_prefix>.json` and `.srt`. `model` is
     the weight's path. {"words", "srt", "runs", "detected"}; with no voiced run nothing is written and {"fell_back":
     True, "runs": 0} says so. `detect`: also hear the language of the longest run (one detect, from the clip already
-    cut: at most DETECT_S of it), answered as "detected": (code, p, voice_s) or None; the transcript is made in `language`."""
-    runs, shares = _runs_and_shares(media)
+    cut: at most DETECT_S of it), answered as "detected": (code, p, voice_s) or None; the transcript is made in `language`.
+    `cached`: `media` is the recording itself, so what is heard of it here is kept for `cut` (speech_energy.readings)."""
+    runs, shares = _runs_and_shares(media, cached=cached)
     if not runs:
         return {"fell_back": True, "runs": 0}
     whisper_bin = find_whisper_bin()
@@ -506,8 +514,7 @@ def transcribe_runs(media, out_prefix, model, language, detect=False):
 
 def _montaj_block(sidecar_path):
     try:
-        with open(sidecar_path, encoding="utf-8") as f:
-            block = json.load(f).get("montaj")
+        block = transcript_head(sidecar_path).get("montaj")
     except (OSError, ValueError, AttributeError):
         return None
     return block if isinstance(block, dict) else None

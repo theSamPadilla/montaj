@@ -25,6 +25,7 @@ import { frameTimes, shutterOf, cameraCutFrames, SHUTTER_3D, motionBlurFilter, s
 import { geometryAt } from '@bycrux/timeline-core'
 import { overlayPageLaunchOptions, installPageGuard } from './page-guard.js'
 import { installFxRead } from './fx-read.js'
+import { lacksLibrary, LacksLibraryError, pageToOpen, wholePage } from './overlay-page.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
 import { stageWarningOf, STAGE_WARNING_PREFIX } from './stage-warnings.js'
 import { cleanHostNotes, hostNoteLines } from './stage-warnings.js'
@@ -1076,8 +1077,27 @@ export function screenshotOptionsFor(job) {
 }
 
 /**
+ * One chunk on one worker (renderPageChunk). A chunk whose overlay asks for a library its page was built without
+ * (overlay-page.js) is captured again from the page with every library, and so are the overlay's chunks still to come.
+ * Exported for tests.
+ */
+export async function renderChunk(worker, job, { onFrame, threads } = {}) {
+  let reported = 0
+  try {
+    const htmlPath = await pageToOpen(job.htmlPath)
+    return await renderPageChunk(worker, htmlPath === job.htmlPath ? job : { ...job, htmlPath }, { threads, onFrame: () => { reported++; onFrame?.() } })
+  } catch (err) {
+    if (!(err instanceof LacksLibraryError)) throw err
+    log(`${overlayName(job)}: uses ${err.library} in a way its files do not show; captured again from a page with every library`)
+    // The frames already reported are not reported twice.
+    let skip = reported
+    return renderPageChunk(worker, { ...job, htmlPath: await wholePage(job.htmlPath) }, { threads, onFrame: () => { if (skip > 0) skip--; else onFrame?.() } })
+  }
+}
+
+/**
  * One chunk on one worker (launchWorkerBrowser): its frames, captured straight
- * into the ffmpeg that encodes them. Exported for tests.
+ * into the ffmpeg that encodes them.
  *
  * §131: the chunk's ffmpeg starts first and reads the screenshots from its
  * stdin, so no frame touches the disk. Each frame used to be a PNG in TMPDIR
@@ -1090,7 +1110,7 @@ export function screenshotOptionsFor(job) {
  * Resolves `{ webmPath }`, and for a 3D chunk `reads` too (§737): what its
  * page read (read-set.js), which the segment cache stores and checks.
  */
-export async function renderChunk(worker, job, { onFrame, threads } = {}) {
+async function renderPageChunk(worker, job, { onFrame, threads } = {}) {
   // §737: decided on the job as planned: the retry below renders it with scene3d off, and its reads still count.
   const recorder = () => (isScene3dSegment(job) ? createReadRecorder({ skipDir: job.htmlPath ? dirname(job.htmlPath) : null }) : null)
   // §377: a 3D page that averaged its chunk's first frame but cannot average a later one has the chunk
@@ -1501,6 +1521,8 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
       const errDetail = pageErrors.length ? pageErrors.join(' | ') : 'no JS errors captured'
       throw new Error(`window.__setFrame not initialized for segment ${id}: ${errDetail}`)
     }
+    // Its frames would be captured again: the end of this function says so.
+    if (await lacksLibrary(page)) return guard
 
     // §390: a 3D overlay's camera cuts, in this segment's frames, which keep
     // each frame's sub-frames inside its shot (shutterTimes). The stage reports
@@ -1667,7 +1689,10 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
     }
     return guard
   } finally {
+    // However it went: a page that was asked for a library it was built without (overlay-page.js) has no frames to use.
+    const lacks = await lacksLibrary(page)
     await settledWithin(page.close(), CLOSE_LIMIT_MS)
+    if (lacks) throw new LacksLibraryError(lacks)
   }
 }
 

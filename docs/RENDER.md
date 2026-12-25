@@ -332,7 +332,9 @@ don't match the project's working color space.
 The normalize pre-pass is now **color-space-aware**. A source is conformant
 when its `color_transfer` and bit depth match the project's working color
 space spec, and its keyframe interval is ≤ 10 s (`MAX_KEYFRAME_INTERVAL_S` in
-`lib/normalize.py`). That bound caps how far back each seek decodes; it is not
+`lib/normalize.py`; an MP4 or MOV up to that length, its pictures whole steps
+apart, needs no keyframe but its first).
+That bound caps how far back each seek decodes; it is not
 needed for accuracy, since the segment encoder's input seek transcodes and is
 frame-exact on any GOP (`render/test/long-gop-seek.integration.test.mjs`).
 When all three hold, the source passes

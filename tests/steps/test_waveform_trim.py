@@ -4,10 +4,14 @@ import os
 import subprocess
 import sys
 
+import pytest
+
+from lib.common import ffmpeg_bin
 from tests.conftest import REPO_ROOT, run_step, assert_json_output, assert_error
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "lib"))
 from trim_spec import is_trim_spec, load as load_spec
+import steps.audio.waveform_trim as trim
 
 
 def test_waveform_trim_outputs_trim_spec(test_video):
@@ -204,3 +208,63 @@ def test_rm_nonspeech_takes_a_silent_trim_spec_without_failing(test_video, tmp_p
     proc = run_step("rm_nonspeech.py", "--input", str(spec))
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
     assert json.loads(proc.stdout) == {"input": str(test_video), "keeps": []}
+
+
+# --- the sound alone is decoded ---------------------------------------------
+
+def _talk(path, *extra):
+    """8 s of picture with a tone from 2 to 5 s, then `extra` streams and options."""
+    subprocess.run([ffmpeg_bin(), "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=8",
+                    "-f", "lavfi", "-i", "aevalsrc='0.5*sin(880*PI*t)*between(t,2,5)':s=48000:d=8", *extra, str(path)],
+                   check=True, capture_output=True, timeout=60)
+    return str(path)
+
+
+def _keeps_as_before(path):
+    """What the step made of the file when ffmpeg decoded the picture as well."""
+    real = trim.run
+    try:
+        trim.run = lambda cmd, **kw: real([a for a in cmd if a not in ("-c:v", "copy")], **kw)
+        return trim.process_one(path, -30.0, 0.3)
+    finally:
+        trim.run = real
+
+
+def test_silences_are_found_without_the_picture(tmp_path, monkeypatch):
+    src = _talk(tmp_path / "talk.mp4", "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac")
+    seen = []
+    real = trim.run
+    monkeypatch.setattr(trim, "run", lambda cmd, **kw: seen.append(real(cmd, **kw)) or seen[-1])
+    got = trim.process_one(src, -30.0, 0.3)
+    assert [round(x, 1) for k in got["keeps"] for x in k] == [2.0, 5.0]
+    assert "-> #0:0 (copy)" in seen[0].stderr
+    monkeypatch.undo()
+    assert got == _keeps_as_before(src)
+
+
+@pytest.mark.parametrize("extra", [
+    # Two sounds: ffmpeg takes the one with more channels, here the second, silent throughout.
+    ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=8", "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "aac"],
+    # The sound ends before the picture, inside a silence.
+    ["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-c:a", "aac", "-af", "atrim=0:6.5"],
+    # A song with its cover.
+    ["-map", "0:v", "-map", "1:a", "-c:v", "mjpeg", "-frames:v", "1", "-disposition:v:0", "attached_pic", "-c:a", "aac"],
+    # No sound at all: the whole clip is kept.
+    ["-map", "0:v", "-c:v", "libx264"],
+])
+def test_silences_are_the_same_as_with_the_picture(tmp_path, extra):
+    src = _talk(tmp_path / "clip.mp4", *extra)
+    assert trim.process_one(src, -30.0, 0.3) == _keeps_as_before(src)
+
+
+@pytest.mark.parametrize("name", ["clip.mp4", "clip.mkv", "clip.ts", "clip.mpg"])
+def test_sound_that_starts_after_the_picture_keeps_its_place(tmp_path, name):
+    """The kept parts are times of the clip. Without the picture ffmpeg counts them from the first sound of a .ts or .mpg."""
+    whole = _talk(tmp_path / "whole.mov", "-c:v", "mjpeg", "-c:a", "pcm_s16le")
+    src = str(tmp_path / name)
+    subprocess.run([ffmpeg_bin(), "-y", "-v", "error", "-i", whole, "-itsoffset", "0.7", "-i", whole, "-map", "0:v", "-map", "1:a",
+                    *(["-c:v", "mpeg2video", "-c:a", "mp2"] if name.endswith("mpg") else ["-c:v", "libx264", "-c:a", "aac"]),
+                    "-pix_fmt", "yuv420p", src], check=True, capture_output=True, timeout=60)
+    got = trim.process_one(src, -30.0, 0.3)
+    assert got == _keeps_as_before(src)
+    assert [x for k in got["keeps"] for x in k] == pytest.approx([0, 0.7, 2.7, 5.7], abs=0.1)

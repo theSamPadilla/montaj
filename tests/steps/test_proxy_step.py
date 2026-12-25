@@ -217,6 +217,25 @@ def test_run_proxy_job_grades_a_trimmed_marked_copy_as_today(marked_media, tmp_p
     assert seen == [{"input": trimmed, "out": "/given/out.mp4", "tonemap": True}]
 
 
+def test_run_proxy_job_leaves_the_encode_as_long_as_it_needs(marked_media, tmp_path, monkeypatch):
+    """The encode stops itself when it stands still. The step around it only has a flat ceiling, whatever the clip's
+    length, and MONTAJ_STEP_TIMEOUT still raises it."""
+    import asyncio
+    import serve.routes.steps as steps_mod
+
+    original, _, _ = _place(marked_media, tmp_path)
+    seen = []
+
+    async def _fake(job_id, schema, py_path, body, *, timeout=None):
+        seen.append(timeout)
+
+    monkeypatch.setattr(steps_mod, "_run_proxy_to_job", _fake)
+    asyncio.run(steps_mod.run_proxy_job("job", original, out="/given/out.mp4", tonemap=False))
+    monkeypatch.setattr(steps_mod, "STEP_TIMEOUT_S", 13 * 3600)
+    asyncio.run(steps_mod.run_proxy_job("job", original, out="/given/out.mp4", tonemap=False))
+    assert seen == [12 * 3600, 13 * 3600]
+
+
 @pytest.mark.parametrize("tonemap", [True, False])
 def test_run_proxy_job_explicit_tonemap_keeps_the_input(marked_media, tmp_path, monkeypatch, tonemap):
     import asyncio
