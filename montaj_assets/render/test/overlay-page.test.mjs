@@ -451,8 +451,11 @@ const MARKUP = {
   'a CSS animation that starts late': `<style>@keyframes go { to { opacity: 0 } } p { animation: go 1s 1s }</style><p>x</p>`,
   'a ticker': `<marquee>x</marquee>`,
   'a CSS picture': `<p style="background-image: url(${DOT})">x</p>`,
+  'a CSS picture in capitals': `<p style="BACKGROUND: URL(${DOT})">x</p>`,
+  'a CSS picture for each kind of screen': `<p style="background-image: image-set('${DOT}' 1x)">x</p>`,
   'a CSS picture in a style element': `<style>@media all { p { background: url("${DOT}") } }</style><p>x</p>`,
   'a CSS picture in a file': `<link rel="stylesheet" href="own.css"><p>x</p>`,
+  'a picture behind a table': `<table background="${DOT}"><tr><td>x</td></tr></table>`,
   'a picture that is a button': `<input type="image" src="${DOT}">`,
   'an SVG picture': `<svg><image href="${DOT}"></image></svg>`,
   'a picture in an SVG filter': `<svg><filter id="f"><feImage href="${DOT}"></feImage></filter></svg>`,
@@ -462,6 +465,7 @@ const MARKUP = {
   'a page of its own': `<iframe srcdoc="x"></iframe>`,
   'a picture that loads when it is seen': `<img loading="lazy" src="${DOT}">`,
   'a GIF': `<img src="data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==">`,
+  'a GIF among the sizes of a picture': `<img src="${DOT}" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw== 1x">`,
   'an SVG file': `<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E">`,
 }
 const FROM_PROPS = `export default ({ html }) => <div style={{ ${FILL} }} dangerouslySetInnerHTML={{ __html: html }} />\n`

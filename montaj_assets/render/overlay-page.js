@@ -232,8 +232,8 @@ function tickWhileOpening() {
     }
   }
   const goesOn = () => document.getAnimations().length > 0
-    || document.querySelector('marquee, video, iframe, object, embed, input[type="image" i], image, feImage, animate, animateMotion, animateTransform, set, img[loading="lazy" i], img[src*="gif" i], img[src*="svg" i]') !== null
-    || [...document.querySelectorAll('[style*="url("]')].some((el) => picture(el.getAttribute('style')))
+    || document.querySelector('marquee, video, iframe, object, embed, input[type="image" i], image, feImage, animate, animateMotion, animateTransform, set, [background], [srcset], img[loading="lazy" i], img[src*="gif" i], img[src*="svg" i]') !== null
+    || [...document.querySelectorAll('[style*="url(" i], [style*="image-set(" i]')].some((el) => picture(el.style?.cssText))
     || [...document.styleSheets, ...document.adoptedStyleSheets].some(pictured)
   const tick = every(() => { if (goesOn()) end() }, 100)
   // There as long as the page ticks (sample-frame.js aloneIdle): ends that, and says whether the page goes on.
