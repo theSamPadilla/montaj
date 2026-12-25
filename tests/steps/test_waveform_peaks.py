@@ -1,8 +1,15 @@
 """Tests for steps/audio/waveform_peaks.py"""
+import errno
 import importlib.util
 import json
+import os
+import random
 import subprocess
 import sys
+import time
+import wave
+import zipfile
+from array import array
 from pathlib import Path
 
 import pytest
@@ -24,6 +31,15 @@ def peaks_mod():
 
 
 # ── fixtures ─────────────────────────────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def workspace(tmp_path, monkeypatch):
+    """A workspace of the test's own: the step keeps its peaks there."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.setenv("MONTAJ_WORKSPACE_DIR", str(ws))
+    return ws
+
 
 @pytest.fixture(scope="module")
 def sine_wav(tmp_path_factory):
@@ -254,3 +270,245 @@ def test_a_rate_between_the_buckets_takes_the_nearest_and_says_so(sine_wav):
     data = json.loads(run_step("waveform_peaks.py", "--input", str(sine_wav), "--samples-per-second", "500").stdout)
     assert data["samplesPerSecond"] == 800 and "note" in data
     assert "note" not in json.loads(run_step("waveform_peaks.py", "--input", str(sine_wav), "--samples-per-second", "200").stdout)
+
+
+# ── the sound read in blocks, one decode for every resolution, kept in the workspace ──
+
+NOISE = "anoisesrc=r={r}:d=1.3:a=0.6:seed={seed}"
+SOUNDS = {
+    "mono 44.1 kHz": ["-f", "lavfi", "-i", NOISE.format(r=44100, seed=1)],
+    "stereo": ["-f", "lavfi", "-i", NOISE.format(r=44100, seed=2), "-f", "lavfi", "-i", NOISE.format(r=44100, seed=3),
+               "-filter_complex", "[0:a][1:a]amerge=inputs=2"],
+    "5.1": ["-f", "lavfi", "-i", NOISE.format(r=48000, seed=4), "-ac", "6"],
+    "8 kHz": ["-f", "lavfi", "-i", NOISE.format(r=8000, seed=5)],
+    "96 kHz": ["-f", "lavfi", "-i", NOISE.format(r=96000, seed=6)],
+    "silence": ["-f", "lavfi", "-i", "anullsrc=r=44100:d=1.3"],
+    "10 ms of sound under a longer picture": ["-f", "lavfi", "-i", NOISE.format(r=44100, seed=7).replace("1.3", "0.01"),
+                                              "-f", "lavfi", "-i", "testsrc=d=1.3:s=64x64:r=10", "-c:v", "mpeg4"],
+}
+
+
+def make(path, *args):
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *args, "-c:a", "pcm_s16le", str(path)], check=True, capture_output=True)
+    return path
+
+
+def noise(path, seed, volume=0.6):
+    return make(path, "-f", "lavfi", "-i", f"anoisesrc=r=44100:d=1.3:a={volume}:seed={seed}")
+
+
+def walked(samples, pairs):
+    """The peaks as the step made them before it read in blocks: every bucket walked in Python."""
+    peaks = []
+    for i in range(pairs):
+        lo = i * len(samples) // pairs
+        chunk = samples[lo:max(lo + 1, (i + 1) * len(samples) // pairs)]
+        peaks += [min(chunk), max(chunk)]
+    return peaks
+
+
+def read_whole(mod, path, rate, start=None, duration=None):
+    """The step's answer as it was then: the sound decoded to a WAV and read as a whole."""
+    total = mod.get_duration(str(path))
+    at = start or 0.0
+    length = min(total - at if duration is None else duration, total - at)
+    rate, pairs = mod.choose_resolution(rate, length)
+    wav = path.with_suffix(".whole.wav")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", mod.ff_seconds(at), "-t", mod.ff_seconds(length), "-i", str(path),
+                    "-map", "0:a:0", "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", str(wav)], check=True)
+    with wave.open(str(wav)) as w:
+        samples = array("h", w.readframes(w.getnframes()))
+    return {"samplesPerSecond": rate, "start": round(at, 3), "duration": round(length, 3), "peaks": walked(samples, pairs)}
+
+
+def ask(mod, path, rate=50, start=None, duration=None):
+    return mod.process_one(str(path), rate, start, duration, 60)
+
+
+def kept_files(workspace):
+    folder = workspace / ".cache" / "waveform-peaks"
+    return sorted(folder.iterdir()) if folder.is_dir() else []
+
+
+@pytest.fixture
+def decodes(peaks_mod, monkeypatch):
+    """The ffmpeg runs of a test, and a temporary folder that must be empty after it."""
+    seen, real = [], peaks_mod.run
+    monkeypatch.setattr(peaks_mod, "run", lambda cmd, **kw: (seen.append(cmd), real(cmd, **kw))[1])
+    return seen
+
+
+@pytest.fixture
+def scratch(tmp_path, monkeypatch):
+    folder = tmp_path / "scratch"
+    folder.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(folder))
+    yield folder
+    assert list(folder.iterdir()) == [], "a temporary file stayed behind"
+
+
+@pytest.mark.parametrize("name", SOUNDS)
+def test_the_peaks_are_those_of_the_sound_read_as_a_whole(peaks_mod, tmp_path, scratch, name):
+    source = make(tmp_path / "source.mov", *SOUNDS[name])
+    for rate in (50, 200, 800):
+        assert ask(peaks_mod, source, rate) == read_whole(peaks_mod, source, rate)
+    if "10 ms" not in name:
+        assert ask(peaks_mod, source, 200, 0.4, 0.5) == read_whole(peaks_mod, source, 200, 0.4, 0.5)
+        assert ask(peaks_mod, source, 50, 1.29, 0.004) == read_whole(peaks_mod, source, 50, 1.29, 0.004)
+
+
+@pytest.mark.parametrize("total, pairs", [(1, 1), (5, 9), (1000, 7), (1000, 1000), (1001, 1000), (999, 1000), (40_000, 1), (39_999, 333)])
+def test_blocks_of_any_size_give_the_same_peaks(peaks_mod, tmp_path, monkeypatch, total, pairs):
+    rng = random.Random(total * pairs)
+    samples = array("h", [rng.randint(-32768, 32767) for _ in range(total)])
+    pcm = tmp_path / "sound.pcm"
+    pcm.write_bytes(samples.tobytes())
+    for block in (1, 7, 1000, 1 << 20):
+        monkeypatch.setattr(peaks_mod, "READ_SAMPLES", block)
+        assert peaks_mod.compute_peaks(str(pcm), pairs).tolist() == walked(samples, pairs)
+
+
+def test_one_decode_serves_every_resolution_and_the_next_opening(peaks_mod, tmp_path, workspace, decodes, scratch, monkeypatch):
+    source = noise(tmp_path / "a.wav", 1)
+    first = ask(peaks_mod, source, 50)
+    assert len(decodes) == 1 and len(kept_files(workspace)) == 1
+    monkeypatch.setattr(peaks_mod, "get_duration", lambda path: pytest.fail("the kept peaks know the length"))
+    assert ask(peaks_mod, source, 50) == first
+    finer = [ask(peaks_mod, source, 200), ask(peaks_mod, source, 800)]
+    assert len(decodes) == 1
+    monkeypatch.undo()
+    assert finer == [read_whole(peaks_mod, source, 200), read_whole(peaks_mod, source, 800)]
+
+
+def test_kept_peaks_need_no_ffmpeg_at_all(tmp_path, monkeypatch):
+    source = noise(tmp_path / "a.wav", 1)
+    first = run_step("waveform_peaks.py", "--input", str(source), "--samples-per-second", "800")
+    assert first.returncode == 0, first.stderr
+    for tool in ("MONTAJ_FFMPEG", "MONTAJ_FFPROBE"):
+        monkeypatch.setenv(tool, str(tmp_path / "no-such-program"))
+    again = run_step("waveform_peaks.py", "--input", str(source), "--samples-per-second", "800")
+    assert again.returncode == 0, again.stderr
+    assert again.stdout == first.stdout
+
+
+def test_another_file_under_the_same_name_is_decoded(peaks_mod, tmp_path, decodes):
+    source, other = noise(tmp_path / "a.wav", 1), noise(tmp_path / "b.wav", 2, 0.1)
+    assert source.stat().st_size == other.stat().st_size
+    ask(peaks_mod, source)
+    wanted = read_whole(peaks_mod, other, 50)["peaks"]
+    before = source.stat()
+    os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))  # a copy that kept the first one's time
+    os.replace(other, source)
+    assert ask(peaks_mod, source)["peaks"] == wanted
+    noise(source, 3)  # written over in place
+    assert ask(peaks_mod, source) == read_whole(peaks_mod, source, 50)
+    assert len(decodes) == 3
+
+
+def _cut(path):
+    path.write_bytes(path.read_bytes()[:-200])
+
+
+def _flip(path):
+    data = bytearray(path.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    path.write_bytes(data)
+
+
+def _zip(**members):
+    def write(path):
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in members.items():
+                z.writestr(name.lstrip("p"), data)
+    return write
+
+
+@pytest.mark.parametrize("spoil", [
+    lambda path: path.write_bytes(b""), lambda path: path.write_text("{}"), _cut, _flip,
+    _zip(duration="1.3"), _zip(p65=b"\0" * 260), _zip(duration="soon", p65=b"\0" * 260), _zip(duration="1.3", p65=b"\0" * 100),
+    _zip(duration="1.3", p7=b"\0" * 28), _zip(duration="1.3", readme="hello"),
+], ids=["empty", "text", "cut off", "a flipped byte", "no peaks", "no length", "no number", "too few peaks", "other peaks", "other content"])
+def test_a_broken_kept_file_is_decoded_again_and_replaced(peaks_mod, tmp_path, workspace, decodes, spoil):
+    source = noise(tmp_path / "a.wav", 1)
+    first = ask(peaks_mod, source)
+    [kept] = kept_files(workspace)
+    good = kept.read_bytes()
+    spoil(kept)
+    assert ask(peaks_mod, source) == first
+    assert len(decodes) == 2
+    assert kept_files(workspace) == [kept] and kept.read_bytes() == good
+
+
+def test_without_a_place_to_keep_them_the_answer_is_the_same(peaks_mod, tmp_path, workspace, scratch, monkeypatch):
+    source = noise(tmp_path / "a.wav", 1)
+    wanted = read_whole(peaks_mod, source, 50)
+
+    def full(*args, **kw):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    with monkeypatch.context() as m:
+        m.setattr(zipfile.ZipFile, "writestr", full)
+        assert ask(peaks_mod, source) == wanted
+    assert kept_files(workspace) == []
+    with monkeypatch.context() as m:
+        m.setattr(peaks_mod.os, "replace", full)  # Windows: another run is reading the kept file
+        assert ask(peaks_mod, source) == wanted
+    assert kept_files(workspace) == []
+    (workspace / ".cache" / "waveform-peaks").rmdir()
+    (workspace / ".cache" / "waveform-peaks").write_text("a file where the folder belongs")
+    assert ask(peaks_mod, source) == wanted
+    monkeypatch.setenv("MONTAJ_WORKSPACE_DIR", str(tmp_path / "none"))
+    assert ask(peaks_mod, source) == wanted
+    assert not (tmp_path / "none").exists()
+
+
+def test_a_file_that_changes_while_it_is_decoded_is_not_kept(peaks_mod, tmp_path, workspace, monkeypatch):
+    source, real = noise(tmp_path / "a.wav", 1), peaks_mod.run
+
+    def grow(cmd, **kw):
+        real(cmd, **kw)
+        with open(source, "ab") as f:
+            f.write(b"\0\0")
+    monkeypatch.setattr(peaks_mod, "run", grow)
+    ask(peaks_mod, source)
+    assert kept_files(workspace) == []
+
+
+def test_peaks_nobody_uses_are_removed_and_so_is_the_surplus(peaks_mod, tmp_path, workspace, monkeypatch):
+    sources = [noise(tmp_path / f"{i}.wav", i) for i in range(4)]
+    kept = []
+    for i, source in enumerate(sources[:3]):
+        ask(peaks_mod, source)
+        [new] = set(kept_files(workspace)) - set(kept)
+        kept.append(new)
+        os.utime(new, (time.time() - 1000 + i,) * 2)
+    os.utime(kept[1], (time.time() - peaks_mod.KEEP_AGE_S - 60,) * 2)
+    ask(peaks_mod, sources[0])  # used again: the newest now
+    assert kept_files(workspace) == sorted(kept)
+    monkeypatch.setattr(peaks_mod, "KEEP_BYTES", kept[0].stat().st_size * 5 // 2)  # room for two
+    ask(peaks_mod, sources[3])
+    left = kept_files(workspace)
+    assert len(left) == 2 and kept[0] in left and kept[1] not in left and kept[2] not in left
+
+
+def test_two_runs_at_once_and_a_batch(peaks_mod, tmp_path, workspace):
+    a, b = noise(tmp_path / "a.wav", 1), noise(tmp_path / "b.wav", 2)
+    cmd = [sys.executable, str(STEP_PATH), "--samples-per-second", "200", "--inputs", str(a), str(b), str(a)]
+    runs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) for _ in range(3)]
+    answers = [json.loads(run.communicate()[0]) for run in runs]
+    first, second = read_whole(peaks_mod, a, 200), read_whole(peaks_mod, b, 200)
+    assert answers == [[first, second, first]] * 3
+    assert [path.suffix for path in kept_files(workspace)] == [".zip", ".zip"]
+
+
+def test_no_sound_says_so_as_before_and_leaves_nothing(peaks_mod, tmp_path, workspace, scratch, capfd):
+    silent = tmp_path / "silent.mov"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=10", "-c:v", "mpeg4", str(silent)], check=True)
+    with pytest.raises(SystemExit):
+        ask(peaks_mod, silent)
+    said = json.loads(capfd.readouterr().err)
+    assert said["error"] == "unexpected_error" and "matches no streams" in said["message"]
+    short = make(tmp_path / "short.mov", *SOUNDS["10 ms of sound under a longer picture"])
+    with pytest.raises(SystemExit):
+        ask(peaks_mod, short, 50, 1.0, 0.2)
+    assert json.loads(capfd.readouterr().err) == {"error": "no_audio", "message": f"No decodable audio samples in {short}"}
+    assert kept_files(workspace) == []

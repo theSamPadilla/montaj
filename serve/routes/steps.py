@@ -3,6 +3,7 @@ import asyncio
 import json
 import math
 import os
+import platform
 import sys
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from lib.color_provenance import ProbeError, is_probe_retryable
 from lib.credentials import CredentialError, build_env_overlay
 from lib.path_match import spaced_twins
 from lib.step_schema import flag_value
+from serve.audio_conform import _low_priority
 from serve.disk_full import STATUS as disk_full_status, child_disk_full, workspace_root as disk_full_root
 from serve.common import (
     MONTAJ_ROOT,
@@ -20,7 +22,7 @@ from serve.common import (
     lands_on_project_file,
     resolve_workspace,
     run_subprocess,
-    not_found, bad_request, server_error,
+    not_found, bad_request, server_error, json_answer,
 )
 from serve.jobs import create_job, set_done, set_error, get_job
 from serve.out_guard import check_route_out, check_step_out
@@ -77,18 +79,21 @@ def _step_timeout(schema: dict, body: dict) -> int:
     step's ceiling outlasts its own whisper runaway guard on the input's duration
     (lib/common.whisper_runaway_timeout) plus WHISPER_STEP_OVERHEAD_S. A stuck
     whisper then fails as the step's structured transcription_timeout, not as
-    this 504. A trim-spec input is sized by its source (an upper bound). Never
-    below STEP_TIMEOUT_S, so MONTAJ_STEP_TIMEOUT still raises every step."""
+    this 504. A trim-spec input is sized by its source (an upper bound). A step
+    may declare a longer ceiling of its own: export_editor renders one movie per
+    overlay, transcribe goes phrase by phrase, each a whole whisper window
+    whatever its length, and proxy and normalize_window encode a clip, which
+    stops by itself when it stands still (lib/normalize._run_atomic_encode).
+    Never below STEP_TIMEOUT_S, so MONTAJ_STEP_TIMEOUT still raises every step."""
     if schema.get("name") == "kling_generate":
         return max(STEP_TIMEOUT_S, _kling_timeout(body))
+    declared = schema.get("timeout_s")
+    floor = STEP_TIMEOUT_S
+    if isinstance(declared, (int, float)) and not isinstance(declared, bool) \
+            and math.isfinite(declared) and declared > 0:
+        floor = max(STEP_TIMEOUT_S, int(declared))
     if not _runs_whisper(schema):
-        # A step may declare a longer ceiling of its own (export_editor renders
-        # one movie per overlay); never below the flat one.
-        declared = schema.get("timeout_s")
-        if isinstance(declared, (int, float)) and not isinstance(declared, bool) \
-                and math.isfinite(declared) and declared > 0:
-            return max(STEP_TIMEOUT_S, int(declared))
-        return STEP_TIMEOUT_S
+        return floor
     from lib.common import get_duration, whisper_runaway_timeout
     from lib.trim_spec import is_trim_spec, load as load_spec
     path = body.get("input") or (body.get("inputs") or [None])[0]
@@ -106,8 +111,8 @@ def _step_timeout(schema: dict, body: dict) -> int:
     except (Exception, SystemExit):  # get_duration exits through fail()
         duration = None
     if duration is None:
-        return max(STEP_TIMEOUT_S, WHISPER_STEP_NO_DURATION_S)
-    return max(STEP_TIMEOUT_S, whisper_runaway_timeout(duration) + WHISPER_STEP_OVERHEAD_S)
+        return max(floor, WHISPER_STEP_NO_DURATION_S)
+    return max(floor, whisper_runaway_timeout(duration) + WHISPER_STEP_OVERHEAD_S)
 
 
 # The built-in steps. A step found here is native; one from ~/.montaj/steps is
@@ -732,7 +737,8 @@ async def _execute_step(name: str, schema: dict, py_path: Path, body: dict, *, t
             err = json.loads(_scrub_secrets(json.dumps(err), secret_values))
         raise HTTPException(500, detail=err)
 
-    result = wrap_output(stdout_text, schema)
+    # In a thread: an answer can be megabytes (a long recording's waveform is a million numbers).
+    result = await asyncio.to_thread(wrap_output, stdout_text, schema)
     if resolved_out and isinstance(result, dict):
         result.setdefault("out", resolved_out)
     # In a thread: the record is written under the project lock, which blocks.
@@ -851,8 +857,8 @@ async def run_step(name: str, body: dict = Body(default={}), request: Request = 
     is_async = bool(body.pop("_async", False))
     broadcaster = getattr(request.app.state, "broadcaster", None) if request is not None else None
     if not is_async:
-        return await _execute_step(name, schema, py_path, body,
-                                   queue_proxies=True, broadcaster=broadcaster)
+        return await json_answer(await _execute_step(name, schema, py_path, body,
+                                                     queue_proxies=True, broadcaster=broadcaster))
 
     # The job records the step by the route's own name, never anything in the
     # body, and only as itself when it is the native step (job_step_name).
@@ -868,7 +874,7 @@ async def get_step_job(job_id: str):
     job = get_job(job_id)
     if job is None:
         raise not_found("job_not_found", f"Job '{job_id}' not found. Montaj may have restarted: check whether the step's output is there before running it again.")
-    return job
+    return await json_answer(job) if job["status"] == "done" else job
 
 
 def _scrub_secrets(text: str, secrets: list[str]) -> str:
@@ -908,7 +914,7 @@ async def normalize_video(body: dict = Body(...), request: Request = None):
     return await asyncio.to_thread(_normalize_sync, input_path, color_space, explicit_out)
 
 
-def _normalize_sync(input_path: str, color_space: str, explicit_out: str | None) -> dict:
+def _normalize_sync(input_path: str, color_space: str, explicit_out: str | None, priority=None) -> dict:
     """Blocking normalize — probe, freshness short-circuit, encode.
 
     Split out of `normalize_video` so the look-migration job wrapper below can
@@ -932,11 +938,21 @@ def _normalize_sync(input_path: str, color_space: str, explicit_out: str | None)
                                                  sdr_stretch=sdr_stretch)
 
     try:
-        result_path = normalize(input_path, out, color_space, info=info)
+        result_path = normalize(input_path, out, color_space, info=info, priority=priority)
     except SystemExit:
         raise server_error("normalize_failed", "Normalization failed — check ffmpeg and zscale availability")
 
     return {"path": result_path or out, "skipped": False}
+
+
+def _behind_the_steps(cmd: list[str]) -> tuple[list[str], dict]:
+    """The priority of a background conversion: below the steps, which run at 10 (playback_gate.NICE_LEVEL). Nobody waits
+    for it, and at the same priority it makes a Whisper that has only the processor, as on any PC, up to 5 times as slow.
+    macOS gives niceness little weight: there an Intel Mac, whose Whisper has only the processor too, needs the system's
+    background class. On an Apple chip that class would leave the conversion the slow cores only."""
+    if sys.platform == "darwin" and platform.machine() == "x86_64":
+        return ["/usr/sbin/taskpolicy", "-b", *cmd], {}
+    return _low_priority(cmd, 19)
 
 
 async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, out: str | None = None) -> None:
@@ -952,7 +968,7 @@ async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, o
     """
     try:
         async with heavy_slot("normalize"):  # §683: a background re-encode waits out playback
-            result = await asyncio.to_thread(_normalize_sync, input_path, color_space, out)
+            result = await asyncio.to_thread(_normalize_sync, input_path, color_space, out, _behind_the_steps)
         set_done(job_id, result)
     except HTTPException as e:
         set_error(job_id, e.detail)
@@ -1066,7 +1082,7 @@ async def proxy_video(body: dict = Body(...), request: Request = None):
 
 async def run_proxy_job(job_id: str, input_path: str, *, out: str, tonemap: bool | None = None) -> None:
     """Drive one proxy encode to completion on `job_id`: resolve the step, decide
-    the tonemap arm, size the timeout, then hand off to `_run_proxy_to_job`.
+    the tonemap arm, then hand off to `_run_proxy_to_job`.
 
     Split out of `proxy_video` so a caller that needs to OWN the scheduling can
     reuse the exact same encode. The project-open look migration
@@ -1098,20 +1114,6 @@ async def run_proxy_job(job_id: str, input_path: str, *, out: str, tonemap: bool
             step_body["input"], graded = await asyncio.to_thread(proxy_source_for, input_path)
             if graded:
                 step_body["tonemap"] = True
-
-        # lib/proxy.py's own timeout (max(900, duration * 2)) is duration-scaled so
-        # a long-form source doesn't get killed mid-encode — but that math only
-        # applies once ffmpeg is already running. The subprocess wrapper here needs
-        # its OWN timeout sized the same way, or run_subprocess kills the encode at
-        # the flat STEP_TIMEOUT_S (900s) regardless. get_duration() can raise
-        # SystemExit (this repo's fail() convention), which a bare `except
-        # Exception` would NOT catch — probe failures degrade to the flat default
-        # instead of taking down the request.
-        from lib.common import get_duration
-        try:
-            proxy_timeout = max(STEP_TIMEOUT_S, int(get_duration(step_body["input"]) * 3))
-        except (Exception, SystemExit):
-            proxy_timeout = STEP_TIMEOUT_S
     except ProbeError as e:
         # The grade is unknown (PV57): no encode, and the job fails with the
         # same named error as the route, naming the file and the reason. A
@@ -1126,4 +1128,4 @@ async def run_proxy_job(job_id: str, input_path: str, *, out: str, tonemap: bool
         set_error(job_id, {"error": "step_failed", "message": str(e)})
         return
 
-    await _run_proxy_to_job(job_id, schema, py_path, step_body, timeout=proxy_timeout)
+    await _run_proxy_to_job(job_id, schema, py_path, step_body, timeout=_step_timeout(schema, step_body))

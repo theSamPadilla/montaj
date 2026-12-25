@@ -82,13 +82,13 @@ const comment = (file) => spawnSync(FFPROBE, ['-v', 'quiet', '-show_entries', 'f
   '-of', 'default=nw=1:nk=1', file], { encoding: 'utf8' }).stdout.trim()
 
 /**
- * A 3 s swatch clip, 709-encoded, with one keyframe (so normalize must re-encode
- * it: its GOP is over the 2 s contract). `tagged` writes the bt709 tags; untagged
+ * An 11 s swatch clip, 709-encoded, with no second keyframe in its first 10 s (so
+ * normalize must re-encode it). `tagged` writes the bt709 tags; untagged
  * leaves every colour field unknown, the shape of a web download.
  */
 function source(dir, { tagged }) {
   const src = path.join(dir, tagged ? 'tagged.mp4' : 'download.mp4')
-  const bands = SWATCHES.map((hex, i) => `color=c=0x${hex}:size=${BAND}x${H}:rate=30:duration=3[s${i}]`).join(';')
+  const bands = SWATCHES.map((hex, i) => `color=c=0x${hex}:size=${BAND}x${H}:rate=30:duration=11[s${i}]`).join(';')
   const tags = tagged
     ? 'setparams=colorspace=bt709:color_trc=bt709:color_primaries=bt709:range=tv'
     : 'setparams=colorspace=unknown:color_trc=unknown:color_primaries=unknown:range=unknown'

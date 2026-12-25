@@ -33,7 +33,7 @@ class Whisper:
         self.detects = list(detects or [])
         self.calls = []
 
-    def __call__(self, cmd, audio_path, check=False, duration_s=None):
+    def __call__(self, cmd, audio_path, check=False, duration_s=None, done=None):
         self.calls.append(list(cmd))
         files = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-f"]
         lang = cmd[cmd.index("-l") + 1]

@@ -24,10 +24,6 @@ piece holding a frame lib/speech_energy keeps as a word's own sound (`keep`: a s
 speech by its own evidence) is never no voice.
 """
 import math
-import os
-import subprocess
-import tempfile
-import wave
 
 import numpy as np
 
@@ -43,7 +39,6 @@ FLAT_FLOOR_DB = 30.0              # ... over the bins whose envelope is within t
 PITCH_MIN = 0.5                   # a frame this pitched or more is voiced: the middle of the gap measured on the real
                                   # file (clicks 0.17-0.18, voice 0.7-0.9); on the replicas no click, smack, handling
                                   # noise, "s", "sh" or white noise frame reached it, over a hum or not
-DECODE_TIMEOUT_S = 600
 _LOWPASS_TAPS = 31
 _SILENT_DB = -120.0
 _CHUNK = 512                      # frames read at once (memory: _CHUNK x the window, never the whole source)
@@ -164,42 +159,14 @@ def reading(pitch, low, low10=None):
     return Reading(like(pitch), low_db(low), None if low10 is None else low_db(low10))
 
 
-def samples(media):
-    """[channels] int16 sample arrays (scale 1/32768) of the first audio stream of `media` at RATE, or None when it
-    cannot be read (lib/speech_energy.envelope has read it already, and says why when it cannot)."""
-    from lib.common import ff_path, ffmpeg_bin, run
-    fd, wav_path = tempfile.mkstemp(suffix=".wav")
-    os.close(fd)
-    try:
-        try:
-            r = run([ffmpeg_bin(), "-v", "error", "-y", "-i", ff_path(media), "-map", "0:a:0", "-ar", str(RATE),
-                     "-c:a", "pcm_s16le", wav_path], timeout=DECODE_TIMEOUT_S, check=False)
-        except subprocess.TimeoutExpired:
-            return None
-        if r.returncode != 0:
-            return None
-        with wave.open(wav_path, "rb") as w:
-            ch = max(1, w.getnchannels())
-            data = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")    # 2 bytes a sample, as the envelope
-    finally:
-        if os.path.exists(wav_path):
-            os.unlink(wav_path)
-    n = len(data) // ch
-    return [data[c:n * ch:ch] for c in range(ch)]
-
-
 SCALE = 1.0 / 32768.0
 
 
-def flags(media, n_frames):
-    """lib/voice's Reading of `media` over n_frames envelope frames, each frame read on the channel whose low-passed
-    window is louder; None when the audio cannot be read (the voice check is then off, and layer 1 reads by level
-    alone as before)."""
-    chans = samples(media)
-    if not chans:
-        return None
+def flags(samples, n_frames):
+    """lib/voice's Reading of `samples` (16 bit at RATE, a column a channel: lib/speech_energy's decode) over n_frames
+    envelope frames, each frame read on the channel whose low-passed window is louder."""
     best = None
-    for x in chans:
+    for x in samples.T:
         p, _, _, lo, l10 = features(x, n_frames, flatness=False, scale=SCALE)
         if best is None:
             best = (p, lo, l10)
@@ -251,18 +218,25 @@ def noise_frames(env, line, voice, keep=()):
     return out
 
 
+def _voiceless_end(env, voice, line, a, b, keep):
+    """Where the piece of sound (`pieces`) that frames [a, b) lie in ends, when it holds no voiced frame and no frame of
+    keep; None when it holds one. The walk to both sides stops there, so a piece may be as long as the recording."""
+    if not _no_voice(voice, keep, a, b):
+        return None
+    for k, step in ((a - 1, -1), (b, 1)):
+        while 0 <= k < len(env) and (env[k] >= line or k in keep):
+            if k in keep or k < len(voice) and voice[k]:
+                return None
+            k += step
+    return k
+
+
 def joined(env, voice, line, a, b, keep=()):
     """Whether frames [a, b) (sound) reach a voiced frame through continuously audible frames (at or over `line`, or
     in keep): the pieces they lie in hold a voiced frame or a frame of keep. True when voice is None (no check)."""
     if voice is None:
         return True
-    n = len(env)
-    lo, hi = a, b
-    while lo - 1 >= 0 and (env[lo - 1] >= line or lo - 1 in keep):
-        lo -= 1
-    while hi < n and (env[hi] >= line or hi in keep):
-        hi += 1
-    return not _no_voice(voice, keep, lo, hi)
+    return _voiceless_end(env, voice, line, a, b, keep) is None
 
 
 def noise_word(env, voice, line, a, b, keep=()):
@@ -273,7 +247,10 @@ def noise_word(env, voice, line, a, b, keep=()):
     if voice is None:
         return False
     hit = [f for f in range(a, b) if env[f] >= line]
-    if not hit:
-        return False
-    return all(_no_voice(voice, keep, p0, p1) for p0, p1 in pieces(env, line, keep) if p0 < b and p1 > a
-               and any(p0 <= f < p1 for f in hit))
+    end = 0
+    for f in hit:
+        if f >= end:                     # the next piece that holds one of them
+            end = _voiceless_end(env, voice, line, f, f + 1, keep)
+            if end is None:
+                return False
+    return bool(hit)

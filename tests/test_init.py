@@ -13,6 +13,7 @@ HAS_ZSCALE = HAS_FFMPEG and "zscale" in subprocess.run(
     [FFMPEG_BIN, "-hide_banner", "-filters"], capture_output=True, text=True).stdout
 
 sys.path.insert(0, str(REPO_ROOT))
+from lib.common import get_duration
 from lib.project_tracks import track_items
 
 
@@ -495,7 +496,7 @@ def test_assets_are_typed_from_the_file(tmp_path):
 # (require ffmpeg)
 # ---------------------------------------------------------------------------
 
-def _make_clip(path: Path, *, width=640, height=480, sample_rate=48000, duration=1, rotation=0, fps=30):
+def _make_clip(path: Path, *, width=640, height=480, sample_rate=48000, duration=1, rotation=0, fps=30, pix_fmt="yuv420p"):
     """Make a small synthetic video clip — used by parallel + modal-resolution tests.
 
     Pass `rotation` (e.g. -90) to simulate iPhone vertical recording — adds a
@@ -507,7 +508,7 @@ def _make_clip(path: Path, *, width=640, height=480, sample_rate=48000, duration
         "-f", "lavfi", "-i", f"color=red:size={width}x{height}:rate={fps}:duration={duration}",
         "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={sample_rate}:duration={duration}",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
-        "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "30",
+        "-pix_fmt", pix_fmt, "-g", "30", "-keyint_min", "30",
         "-c:a", "aac", "-ar", str(sample_rate),
     ]
     if rotation:
@@ -522,11 +523,6 @@ def test_init_normalize_preserves_clip_order(tmp_path):
     clips = []
     for i in range(4):
         c = tmp_path / f"clip_{i}.mp4"
-        # 3s duration ensures ≥2 keyframes so _probe_max_keyframe_interval
-        # returns a real value (1 s) and the audio fast path is taken.
-        # Shorter clips probe as 999 (single keyframe) and fall through to
-        # full re-encode, which still passes this test but doesn't exercise
-        # what the test name claims.
         _make_clip(c, sample_rate=44100, duration=3)  # 44k → audio fast path
         clips.append(str(c))
     ws = tmp_path / "ws"
@@ -824,10 +820,8 @@ def test_init_probe_cache_is_consumed_by_normalize_loop(tmp_path):
     # Per-clip ffprobe call accounting:
     #   - probe_video()       = 3 ffprobe calls (stream info + keyframe interval + rotation)
     #   - get_duration()      = 1 ffprobe call (duration probe after normalize)
-    #   - make_proxy()        = 1 ffprobe call (probe_video()'s info dict carries
-    #                           no duration, so make_proxy's timeout sizing does
-    #                           its own cheap get_duration() — accepted per SP3
-    #                           T1 review rather than reshaping probe_cache)
+    #   - make_proxy()        = 0 (it is stopped when it stands still, so it needs
+    #                           no duration to size a timeout from)
     #   - proxy_source_for()  = 1 ffprobe call (the proxy's provenance, PV42:
     #                           the container comment and fingerprint, which
     #                           probe_video does not read)
@@ -835,17 +829,16 @@ def test_init_probe_cache_is_consumed_by_normalize_loop(tmp_path):
     # Detection runs probe_video for each clip = 3 × n_clips.
     # _normalize_one reads from probe_cache (0 extra) and passes the cached
     # `info` into normalize() (which skips its internal probe = 0 extra).
-    # Then get_duration is called once = 1 × n_clips, the proxy's provenance
-    # adds 1 × n_clips, and the proxy encode's own duration probe adds another
-    # 1 × n_clips.
-    # Expected total: 6 × n_clips.
+    # Then get_duration is called once = 1 × n_clips, and the proxy's provenance
+    # adds 1 × n_clips.
+    # Expected total: 5 × n_clips.
     #
     # Without cache OR without info-passthrough, we'd see:
     #   - cache miss in _normalize_one: +3 × n_clips
     #   - normalize() internal probe:   +3 × n_clips
-    #   → 12 × n_clips total.
-    expected = 6 * n_clips
-    expected_no_caching = 12 * n_clips
+    #   → 11 × n_clips total.
+    expected = 5 * n_clips
+    expected_no_caching = 11 * n_clips
     assert ffprobe_count == expected, (
         f"probe caching appears bypassed: ffprobe ran {ffprobe_count} times for "
         f"{n_clips} clips. Expected {expected} (cache hit + info passthrough), "
@@ -1736,9 +1729,10 @@ def test_init_eager_proxy_command_is_plain_scale_no_tonemap(tmp_path):
     # takes its profile from the input pix_fmt, so a 10-bit or 4:2:2 source
     # would otherwise yield High 10 / High 4:2:2 — profiles no browser decodes,
     # handed to a capability gate that declares them playable.
-    assert vf == "scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)',format=yuv420p"
+    # The clip has no color tags, so the proxy also says that it reads it as BT.709.
+    assert vf == ("setparams=colorspace=bt709:color_trc=bt709:color_primaries=bt709,"
+                  "scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)',format=yuv420p")
     assert "zscale" not in vf and "tonemap" not in vf
-    assert "zscale" not in vf
 
 
 @pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not available")
@@ -2025,6 +2019,22 @@ def test_init_lazy_proxy_concurrent_children_freshness_short_circuits(tmp_path):
         f"expected exactly 1 proxy encode for the shared source, got {len(encode_blocks)} "
         f"— freshness short-circuit did not dedupe concurrent children"
     )
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not available")
+@pytest.mark.parametrize("mode", ["eager", "lazy"])
+def test_two_clips_of_one_name_keep_their_own_footage(tmp_path, mode):
+    """harbour.mp4 and harbour.mov. Converted files and previews are named after a clip's stem alone
+    (lib.converted.stem_is_taken), and the second clip used to get the first one's."""
+    clips = [tmp_path / "harbour.mp4", tmp_path / "harbour.mov"]
+    for clip, length in zip(clips, (1, 2)):
+        _make_clip(clip, duration=length, pix_fmt="yuv422p")        # which eager converts
+    result = run_init("--clips", *map(str, clips), "--normalize", mode, "--prompt", "test",
+                      env_override={"MONTAJ_WORKSPACE_DIR": str(tmp_path / "ws")})
+    assert result.returncode == 0, result.stderr
+    sources = json.loads(_project_path_from_stdout(result.stdout).read_text())["sources"]
+    for field in ("src", "proxySrc"):
+        assert [round(get_duration(s[field])) for s in sources] == [1, 2], field
 
 
 # ---------------------------------------------------------------------------

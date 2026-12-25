@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from lib import web_image
 from lib.common import ffmpeg_bin
+from lib.converted import stem_is_taken
 from lib.disk_space import is_disk_full, remove_partial
 from lib.fs_safe import _is_link, open_write_no_follow
 from lib.path_match import spaced_twins
@@ -54,8 +55,9 @@ def upload_name(filename) -> str:
 
 async def save_upload(file: UploadFile, dest_dir: Path) -> Path:
     """Stream an uploaded file into dest_dir under its own name (upload_name),
-    de-duplicated. The file is created new (O_EXCL: never an existing file,
-    never through a link), so an upload never replaces anything.
+    de-duplicated; a.mp4 is a duplicate of a.mov too (`stem_is_taken`). The
+    file is created new (O_EXCL: never an existing file, never through a link),
+    so an upload never replaces anything.
     Returns the absolute path written. Shared by the workspace-level and
     project-scoped upload routes."""
     name = upload_name(file.filename)
@@ -65,6 +67,8 @@ async def save_upload(file: UploadFile, dest_dir: Path) -> Path:
     counter = 1
     while True:
         try:
+            if stem_is_taken(dest_dir, dest.name):
+                raise FileExistsError
             f = open(dest, "xb")
             break
         except FileExistsError:

@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import traceback
 
 DISK_FULL = "disk_full"
@@ -262,22 +263,30 @@ def file_sizes(paths) -> int:
     return total
 
 
-def create_new(dest_dir: str, name: str, alternative) -> str:
+_naming = threading.Lock()
+
+
+def create_new(dest_dir: str, name: str, alternative, taken=None) -> str:
     """Reserve a free name in `dest_dir` by creating the file exclusively
     (O_CREAT|O_EXCL: never an existing entry, a dangling symlink included,
     never through a link), so two writers at once can never both pick it.
-    `alternative(name, n)` is the n-th other name to try (n from 2). Returns
-    the created (empty) file's path: the caller owns it, and only it."""
+    `alternative(name, n)` is the n-th other name to try (n from 2).
+    `taken(dest_dir, name)` passes over a name nothing holds; the second of two
+    threads sees the first one's file. Returns the created (empty) file's path:
+    the caller owns it, and only it."""
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     candidate, n = name, 2
     while True:
         dest = os.path.join(dest_dir, candidate)
-        try:
-            os.close(os.open(dest, flags, 0o644))
-            return dest
-        except FileExistsError:
-            candidate = alternative(name, n)
-            n += 1
+        with _naming:
+            try:
+                if taken is None or not taken(dest_dir, candidate):
+                    os.close(os.open(dest, flags, 0o644))
+                    return dest
+            except FileExistsError:
+                pass
+        candidate = alternative(name, n)
+        n += 1
 
 
 def remove_partial(path) -> None:

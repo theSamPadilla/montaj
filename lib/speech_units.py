@@ -8,8 +8,9 @@ from pathlib import Path
 
 from lib import speech_runs, write_places
 from lib.common import fail
+from lib.converted import is_as_long, original_of, source_stem
 from lib.project_tracks import normalize_tracks
-from lib.speech_lines import _ends_sentence, load_words, sidecar_for
+from lib.speech_lines import _ends_sentence, load_words, sidecar_for, transcript_head
 from lib.speech_text import take_span
 from lib.take_select import BREAK_GAP_S, Unit
 
@@ -225,6 +226,13 @@ def _redo_by_runs(r, src, project_path, project_dir, model, language, transcribe
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _is_to_be_heard_itself(src, sidecar):
+    """Whether the transcript a converted clip has from its source is not enough: it is montaj's own older one, which can
+    hold a part of the recording only, or it lies there for another recording of that name."""
+    return sidecar == f"{source_stem(src)}.json" and (
+        speech_runs.is_full_file_montaj(sidecar) or not is_as_long(src, original_of(src)))
+
+
 def transcribe_missing(project, track_id, project_path, project_dir, model, language, transcribe, redo_full_file=False):
     """Transcribe every clip of the track with no transcript. Whisper writes into a temp folder; only the
     `.json` is installed, as `<stem>.json` beside the clip's src as the project holds it (where speech_text
@@ -232,14 +240,17 @@ def transcribe_missing(project, track_id, project_path, project_dir, model, lang
     written there is left untranscribed, with a warning. With redo_full_file (cut passes it; place does not), a clip
     whose transcript is montaj's own older full-file one is transcribed again, once, by runs, and the new file replaces that one only (`replace_sidecar`; the old one is kept
     as <stem>.full.json, and the redo's .srt is written too, the one there kept as <stem>.full.srt); its id joins the
-    transcribed. Every redo that is skipped says so in the warnings: the older transcript's times may drift. (transcribed clip ids, failed clip ids, warnings)."""
+    transcribed. Every redo that is skipped says so in the warnings: the older transcript's times may drift. A converted
+    clip that has its source's transcript counts as transcribed, unless `_is_to_be_heard_itself`. (transcribed clip ids, failed clip ids, warnings)."""
     _, track = find_track(normalize_tracks(project), track_id)
-    done, failed, warnings, seen, failed_srcs, redone = [], [], [], {}, set(), {}
+    done, failed, warnings, seen, failed_srcs, redone, itself = [], [], [], {}, set(), {}, {}
     for it in media_items(track):
         r = resolved_item(it, project_dir)
         src = r["src"]
         sc = sidecar_for(r)
-        if sc:
+        if sc and src not in itself:
+            itself[src] = _is_to_be_heard_itself(src, sc)
+        if sc and not itself[src]:
             if redo_full_file and os.path.normcase(os.path.abspath(sc)) == os.path.normcase(os.path.abspath(os.path.splitext(src)[0] + ".json")):
                 if src not in redone:
                     redone[src] = _redo_by_runs(r, src, project_path, project_dir, model, language, transcribe, warnings)
@@ -260,7 +271,8 @@ def transcribe_missing(project, track_id, project_path, project_dir, model, lang
                         # no model yet, a missing file, a full disk: the step fails as transcribe would
                         fail(res.get("error", "transcription_failed"), res.get("message", ""))
                     if not ok:
-                        warnings.append(f"transcription failed for {os.path.basename(src)}: {res.get('message', '')}"[:300])
+                        older = " (an older transcript of its source is used)" if sc else ""
+                        warnings.append(f"transcription failed for {os.path.basename(src)}{older}: {res.get('message', '')}"[:300])
                     elif not install_sidecar(prefix + ".json", os.path.splitext(src)[0] + ".json"):
                         ok = False
                         warnings.append(f"not transcribed {os.path.basename(src)}: its transcript file appeared meanwhile")
@@ -444,13 +456,14 @@ def language_of(arg, track, project_dir):
         if not sc:
             continue
         try:
-            with open(sc, encoding="utf-8") as f:
-                lang = ((json.load(f).get("result") or {}).get("language") or "").strip()
+            lang = ((transcript_head(sc).get("result") or {}).get("language") or "").strip()
         except (OSError, ValueError):
             continue
-        words = [{"start": w.start} for w in load_words(sc)]
+        ws = load_words(sc)
         span = max(float(it.get("outPoint", 0)) - float(it.get("inPoint", 0)), float(it.get("sourceDuration") or 0), 1e-6)
-        if lang and not hardly_speech(words, span) and not made_up(
-                [{"text": w.text, "start": w.start, "end": w.end} for w in load_words(sc)]) and len(words) > best_n:
+        if not lang or len(ws) <= best_n:           # another piece of the same clip: nothing to win
+            continue
+        words = [{"text": w.text, "start": w.start, "end": w.end} for w in ws]
+        if not hardly_speech(words, span) and not made_up(words):
             best, best_n = lang, len(words)
     return best or "en"
