@@ -1403,6 +1403,9 @@ async def _hold_project_lock_in_thread(project_path: Path):
 
 # §631: seconds an adopting init gets, after SIGTERM, to undo its work and exit.
 _INIT_STOP_GRACE = 5.0
+# An init that converts its clips before it answers ("eager", asked for by name). Each conversion stops itself when it
+# stands still (lib/normalize._run_atomic_encode); how long they take depends on the clips and the computer.
+_CONVERTING_INIT_TIMEOUT_S = 12 * 3600
 
 
 async def _run_init_subprocess(
@@ -1857,9 +1860,8 @@ async def run_project(request: Request, response: Response, body: dict = Body(..
     # and let serve do eager's conversions in the background instead. An
     # explicit choice is left exactly as it was: "eager" still converts inline,
     # and "lazy" (the clips workflow) still means never convert the full source.
-    background_normalize = (
-        normalize_mode is None and (wf_data or {}).get("normalize") is None
-    )
+    normalize_mode = normalize_mode or (wf_data or {}).get("normalize")
+    background_normalize = normalize_mode is None
     if background_normalize:
         intake_setting_args += ["--normalize", "lazy"]
 
@@ -1987,6 +1989,7 @@ async def run_project(request: Request, response: Response, body: dict = Body(..
         background_normalize=background_normalize,
         timings=timings,
         hold_lock=adopt_lock,
+        **({"timeout": _CONVERTING_INIT_TIMEOUT_S} if normalize_mode == "eager" else {}),
     )
     _set_server_timing(response, _server_timing_header(timings))
     if adopt_lock is not None and broadcaster is not None:

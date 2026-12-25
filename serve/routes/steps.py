@@ -39,9 +39,6 @@ STEP_TIMEOUT_S = int(os.environ.get("MONTAJ_STEP_TIMEOUT", "900"))
 # has its own bounded timeout and the whisper stage's is sized to the real audio.
 WHISPER_STEP_OVERHEAD_S = 300
 WHISPER_STEP_NO_DURATION_S = 12 * 3600
-# A preview encode's ceiling. The encode stops itself when it stands still
-# (lib/normalize._run_atomic_encode); how long it takes depends on the computer.
-PROXY_STEP_BACKSTOP_S = 12 * 3600
 # A kling-4.0 run's ceiling: the connector's own poll ceiling for what was asked
 # (connectors/kling.poll_ceiling_s) plus this for the upload, the download and
 # the clip's normalize. Cutting the step short abandons a task Kling still bills.
@@ -82,9 +79,10 @@ def _step_timeout(schema: dict, body: dict) -> int:
     whisper then fails as the step's structured transcription_timeout, not as
     this 504. A trim-spec input is sized by its source (an upper bound). A step
     may declare a longer ceiling of its own: export_editor renders one movie per
-    overlay, and transcribe goes phrase by phrase, each a whole whisper window
-    whatever its length. Never below STEP_TIMEOUT_S, so MONTAJ_STEP_TIMEOUT still
-    raises every step."""
+    overlay, transcribe goes phrase by phrase, each a whole whisper window
+    whatever its length, and proxy and normalize_window encode a clip, which
+    stops by itself when it stands still (lib/normalize._run_atomic_encode).
+    Never below STEP_TIMEOUT_S, so MONTAJ_STEP_TIMEOUT still raises every step."""
     if schema.get("name") == "kling_generate":
         return max(STEP_TIMEOUT_S, _kling_timeout(body))
     declared = schema.get("timeout_s")
@@ -1117,4 +1115,4 @@ async def run_proxy_job(job_id: str, input_path: str, *, out: str, tonemap: bool
         set_error(job_id, {"error": "step_failed", "message": str(e)})
         return
 
-    await _run_proxy_to_job(job_id, schema, py_path, step_body, timeout=max(STEP_TIMEOUT_S, PROXY_STEP_BACKSTOP_S))
+    await _run_proxy_to_job(job_id, schema, py_path, step_body, timeout=_step_timeout(schema, step_body))
