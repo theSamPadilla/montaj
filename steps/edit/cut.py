@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from common import fail, get_duration, whisper_weight_path, DEFAULT_WHISPER_MODEL, WHISPER_MODEL_CHOICES
 from ai_video import save_project_changes
 from lib import project_revisions, speech_apply, speech_energy, speech_rehear, speech_source, speech_text, write_places
-from lib.converted import original_of
+from lib.converted import is_as_long, original_of
 from lib.project_tracks import normalize_tracks
 from lib.project_status import is_storyboard_stage
 from lib.project_versions import commit_version, is_own_repo
@@ -274,7 +274,8 @@ def _silence_cut(work, project_path, ti, project_dir, lineage, untranscribed_onl
             warnings.append(f"no silence cut on {cid}: it has keyframes, a speed change or a loop")
             continue
         src = _resolve(it["src"], project_dir)
-        ok, spec = _quiet(waveform_trim.process_one, original_of(src), threshold, SILENCE_MIN_S)
+        recording = original_of(src)
+        ok, spec = _quiet(waveform_trim.process_one, recording if is_as_long(src, recording) else src, threshold, SILENCE_MIN_S)
         if not ok:
             warnings.append(f"no silence cut on {cid}: {spec.get('message', spec.get('error', ''))}"[:300])
             continue

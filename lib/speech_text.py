@@ -234,7 +234,8 @@ def derive(project: dict, project_dir: str, track: str | None = None, sils: dict
     for s in project.get("sources") or []:
         s = _resolve(s, project_dir)
         sc = sidecar_for(s) if s.get("src") else None
-        if sc:
+        # a recording is listed once, also when only its clip or only its source is on the converted file by now
+        if sc and not any(v == sc and original_of(k) == original_of(s["src"]) for k, v in sidecars.items()):
             add(s["src"], sc, _media_for(s, sc))
     letters = {k: _letter(n) for n, k in enumerate(keys)}
 
