@@ -168,10 +168,10 @@ GRAYS = "geq=lum='16+mod(N*7,220)':cb=128:cr=128"
 INTRA = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-g", "1", "-pix_fmt", "yuv420p"]
 
 
-def grays(path, rate="10", seconds=12.0, sound=None, more="", codec=INTRA):
+def grays(path, rate="10", seconds=12.0, sound=None, more="", codec=INTRA, start="0"):
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=black:s=64x112:r={rate}:d={seconds},{GRAYS}{more}",
                     *(["-f", "lavfi", "-i", f"sine=d={sound}:r=48000", "-c:a", "libopus"] if sound else []),
-                    "-fps_mode", "vfr", *codec, str(path)], check=True, capture_output=True)
+                    "-fps_mode", "vfr", *codec, "-output_ts_offset", start, str(path)], check=True, capture_output=True)
     return path
 
 
@@ -221,11 +221,12 @@ def runs(monkeypatch):
     (dict(rate="30000/1001", seconds=6.3, sound=6.3), dict(min_interval=0.4)),
     (dict(rate="24000/1001", seconds=15.015), {}),                                      # the last time is inside the last picture
     (dict(sound=13.6), {}),                                                             # and here past it
+    (dict(start="0.45"), {}),                                                           # the file starts later than 0
     (dict(rate="30", seconds=9, more=",select='lt(t,2.2)+gt(t,6.1)*not(mod(n,4))'"), {}),  # uneven, with a hole
     (dict(rate="30", seconds=0.033), {}),
     (dict(rate="10", seconds=0.4), dict(min_interval=0.02)),                            # one picture for several times
     (dict(), dict(tiles_per_sheet=5, max_tiles=11)),
-], ids=["sound", "29.97", "tail", "longer sound", "uneven", "one picture", "same picture", "three sheets"])
+], ids=["sound", "29.97", "tail", "longer sound", "late start", "uneven", "one picture", "same picture", "three sheets"])
 def test_one_run_takes_the_pictures_of_a_run_each(tmp_path, monkeypatch, runs, video, grid):
     src = grays(tmp_path / "v.mp4", **video)
     runs.clear()
@@ -284,7 +285,7 @@ def test_a_replaced_file_gets_new_pictures(proxy, tmp_path):
     assert max(abs(x - y) for x, y in zip(before, after)) > 50
 
 
-@pytest.mark.parametrize("damage", ["no sheet", "cut-off sheet", "no index", "broken index", "strange index"])
+@pytest.mark.parametrize("damage", ["no sheet", "cut-off sheet", "no index", "broken index", "strange index", "empty index"])
 def test_a_damaged_strip_is_made_again(proxy, tmp_path, runs, damage):
     first = strip(proxy, tmp_path / "out")
     good = cells(first)
@@ -297,7 +298,7 @@ def test_a_damaged_strip_is_made_again(proxy, tmp_path, runs, damage):
     elif damage == "no index":
         index.unlink()
     else:
-        index.write_text("{" if damage == "broken index" else '["sheets"]')
+        index.write_text({"broken index": "{", "strange index": '["sheets"]', "empty index": '{"sheets": [], "interval": 1, "tileWidth": 32}'}[damage])
     runs.clear()
     again = strip(proxy, tmp_path / "out")
     assert runs.count("ffmpeg") == 1
@@ -316,15 +317,23 @@ def test_two_at_once(proxy, tmp_path):
     assert [p.name for p in (tmp_path / "out").iterdir()] == [Path(json.loads(answers[0][0])["sheets"][0]["path"]).parent.name]
 
 
-@pytest.mark.parametrize("surprise", ["ffprobe", "no keyframe", "broken picture", "no space", "a picture less", "decoder complains"])
+@pytest.mark.parametrize("surprise", ["ffprobe", "a gap", "other parameter sets", "no keyframe", "broken picture", "no space", "a picture less",
+                                      "decoder complains"])
 def test_any_surprise_goes_the_long_way(proxy, tmp_path, monkeypatch, surprise):
     good = strip(proxy, tmp_path / "good")
+    ticks = fs.intra_track(str(proxy))["ticks"]
     real_run, real_at = fs.run, fs.pictures_at
 
     def run(cmd, *a, **kw):
         r = real_run(cmd, *a, **kw)
-        if surprise == "ffprobe" and "-read_intervals" in cmd and "%+#3" not in cmd:
-            r.returncode = 1
+        if "-read_intervals" in cmd and "%+#3" not in cmd:  # the list of pictures
+            found = json.loads(r.stdout)["packets"]
+            if surprise == "ffprobe":
+                r.returncode = 1
+            if surprise == "a gap":  # the picture at each whole second is not in it
+                r.stdout = json.dumps({"packets": [p for p in found if p["pts"] % ticks]})
+            if surprise == "other parameter sets":
+                r.stdout = json.dumps({"packets": [*found[:-1], {**found[-1], "side_data_list": [{"side_data_type": "New Extradata"}]}]})
         if "framecrc" in cmd and surprise == "a picture less":
             r.stdout = r.stdout.rstrip().rpartition("\n")[0]
         if "framecrc" in cmd and surprise == "decoder complains":
@@ -360,10 +369,36 @@ def test_a_picture_damaged_in_the_file(proxy, tmp_path):
     assert max(abs(x - y) for i, (x, y) in enumerate(zip(got, good)) if i != 5) < 2.5
 
 
-@pytest.mark.parametrize("raw", ["", "0264001fffe10004 67640001 01000468ee3cb0", "0164001fffe10040 6764", "0164001fff"])
+def test_pictures_as_a_raw_stream_holds_them():
+    start = b"\0\0\0\1"
+    assert fs.parameter_sets("\n00000000: 0164 001f ffe1 0002 6764 0100 0168\n") == (4, start + b"\x67\x64" + start + b"\x68")
+    assert fs.parameter_sets("\n00000000: 0164 001f fde1 0002 6764 0100 0168\n")[0] == 2
+    assert fs.raw_picture(b"\0\0\0\2ab\0\0\0\1c", 4) == start + b"ab" + start + b"c"
+    assert fs.raw_picture(b"\0\2ab", 2) == start + b"ab"
+    for broken in (b"\0\0\0\5ab", b"\0\0\0\0", b"\0\0\0\1a\0"):
+        with pytest.raises(ValueError):
+            fs.raw_picture(broken, 4)
+
+
+@pytest.mark.parametrize("raw", ["", "0264001fffe10004 67640001 01000468ee3cb0", "0164001fffe10040 6764", "0164001fff", "0164001fffe10002 67640100 0568ee"])
 def test_parameter_sets_of_something_else(raw):
     with pytest.raises((ValueError, IndexError)):
         fs.parameter_sets("\n00000000: " + raw)
+
+
+@pytest.mark.parametrize("track", [{"codec_name": "hevc"}, {"field_order": "tt"}, {"color_range": "pc"}, {"extradata": ""},
+                                   {"side_data_list": [{"side_data_type": "Display Matrix"}]}, {"side_data_list": [{}]}])
+def test_a_track_that_is_not_a_proxys(proxy, monkeypatch, track):
+    real = fs.run
+
+    def run(cmd, *a, **kw):
+        r = real(cmd, *a, **kw)
+        info = json.loads(r.stdout)
+        info["streams"][0].update(track)
+        r.stdout = json.dumps(info)
+        return r
+    monkeypatch.setattr(fs, "run", run)
+    assert fs.intra_track(str(proxy)) is None
 
 
 def test_only_an_upright_all_intra_mp4_takes_one_run(proxy, twelve_second_video, tmp_path):
