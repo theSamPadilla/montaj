@@ -1791,11 +1791,11 @@ function oneKeyframeLength(path) {
   const { packets = [], streams: [{ duration_ts: length, time_base: tick = '' } = {}] = [], format } = found
   const times = packets.map((p) => p.pts).sort((a, b) => a - b)
   const step = packets.length < 2 ? 0 : Math.min(...times.slice(1).map((t, i) => t - times[i]))
-  const even = step > 0 && times.every((t) => (t - times[0]) % step === 0)
+  const [num, den] = tick.split('/').map(Number)
+  const even = step * num * 250 >= den && times.every((t) => (t - times[0]) % step === 0)
   if (!(format?.format_name?.startsWith('mov,') && even && packets[0].flags.includes('K'))) return 999
   const before = Math.max(0, -times[0]) // a file trimmed without encoding keeps pictures from before its start
   const shown = times.at(-1) + step - Math.max(0, times[0])
-  const [num, den] = tick.split('/').map(Number)
   return Math.abs(shown - length) <= step ? (Math.max(shown, length) + before) * num / den : 999
 }
 
