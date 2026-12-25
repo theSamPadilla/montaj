@@ -35,7 +35,7 @@
  * launches a browser and the host's renderer, so it takes as long as two frames
  * plus the host's one-off setup. No host fails it with cinematic_unavailable.
  * §845: the frames it timed are kept in render/cinematic-estimates.json under
- * the shots' estimate key (the host's estimateKey: scene, samples, renderer,
+ * the tested shot's estimate key (the host's estimateKey: scene, samples, renderer,
  * computer; and the export's size and rate), and a test with the same key
  * answers at once from them, times the frames the project has now, with
  * `"remembered": true` and `testSeconds` 0.
@@ -1288,16 +1288,20 @@ export const CINEMATIC_ESTIMATES_FILE = 'cinematic-estimates.json'
 const CINEMATIC_ESTIMATES_KEPT = 16
 
 /**
- * §845: the key the 2-frame test's frames are remembered under: every cinematic shot's host key (scene3d-host.js
- * estimateKeysOf; null remembers nothing) and the export's size, capture scale, rate and motion blur. Never a frame
- * window: a changed range is the same frames' cost times a new count.
+ * §845: the key the 2-frame test's frames are remembered under: the tested shot's host key (scene3d-host.js
+ * estimateKeysOf; none remembers nothing) and the export's size, capture scale, rate and motion blur. Never a frame
+ * window: a changed range is the same frames' cost times a new count. Nor another shot: an edit there changes neither
+ * these frames nor their time, and the frames of all shots are counted anew at every test.
  */
-export function cinematicEstimateKey(hostKeys, { width, height, captureScale, fps, motionBlur = null }) {
-  if (!Array.isArray(hostKeys) || !hostKeys.length) return null
+export function cinematicEstimateKey(hostKey, { width, height, captureScale, fps, motionBlur = null }) {
+  if (typeof hostKey !== 'string' || !hostKey) return null
   return createHash('sha256')
-    .update(JSON.stringify({ v: 1, shots: [...hostKeys].sort(), width, height, captureScale, fps, motionBlur }))
+    .update(JSON.stringify({ v: 1, shots: [hostKey], width, height, captureScale, fps, motionBlur }))
     .digest('hex').slice(0, 32)
 }
+
+/** That key for a test's plan (planCinematicTest), taken before the shot's capture scale is set. */
+const testedShotKey = async (plan, look) => cinematicEstimateKey((await estimateKeysOf([plan.spec]))?.[0], look)
 
 /** §845: the frames remembered under `key` (`[{ frame, ms, peakBytes?, ... }]`, as the test timed them), or null. */
 export function rememberedEstimate(file, key) {
@@ -1334,7 +1338,7 @@ export function rememberEstimate(file, key, timed, now = Date.now()) {
  * 3D36 --cinematic-test: the project as cinematic, its longest cinematic shot's first and middle frame rendered by the
  * host into a scratch folder (each a one-frame window of that shot, marked `cinematicTest`), timed by the host's own
  * per-frame report (onCinematicFrame), then the scratch removed. §845: the timed frames are remembered in the render
- * folder (CINEMATIC_ESTIMATES_FILE) under the shots' estimate key, and a test whose key matches answers from them at once
+ * folder (CINEMATIC_ESTIMATES_FILE) under that shot's estimate key, and a test whose key matches answers from them at once
  * (`remembered: true`), times the cinematic frames the project has now, without starting a browser or the host's renderer.
  */
 async function cinematicTestMain(projectPath, { out = null, quality = null } = {}) {
@@ -1347,7 +1351,7 @@ async function cinematicTestMain(projectPath, { out = null, quality = null } = {
   await stampCinematic([plan.spec])
   const captureScale = captureScaleFor(settings.resolution)
   const rememberFile = join(renderDir, CINEMATIC_ESTIMATES_FILE)
-  const key = cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur })
+  const key = await testedShotKey(plan, { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur })
   const before = rememberedEstimate(rememberFile, key)
   if (before) {
     const memory = cinematicMemory(before)
@@ -1404,8 +1408,8 @@ export async function prepareCinematicStills(projectPath, { out = null, quality 
   const wanted = planCinematicStills(specs, { fps, at, plan })
   const shots = [...new Set(wanted.map((w) => w.spec))]
   const captureScale = captureScaleFor(settings.resolution)
-  // The test's own key, taken as the test takes it (before any spec is stamped or scaled).
-  const estimateKey = at == null ? cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur }) : null
+  // The test's own key, taken as the test takes it.
+  const estimateKey = at == null ? await testedShotKey(plan, { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur }) : null
   await stampCinematic(shots)
   const root = join(renderDir, CINEMATIC_STILLS_DIR)
   const folderOf = new Map()
