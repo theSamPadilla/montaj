@@ -28,6 +28,7 @@ dropped lines.
 A take with no voiced run (silence, music) is not transcribed here: the result says `fell_back`, and the caller does
 the full-file run it always did.
 """
+import contextlib
 import json
 import os
 import re
@@ -133,6 +134,9 @@ def _write_clips(wav_path, spans, folder):
 def _whisper(base, clips, spans_of, language):
     """One whisper-cli call over `clips` (the guard told their summed length, and how many are written: whisper-cli
     writes each as soon as it has heard it). Each clip's `<clip>.json`, parsed."""
+    for c in clips:     # the clip the language was heard on has one already: it would count as finished from the start
+        with contextlib.suppress(OSError):
+            os.remove(c + ".json")
     cmd = list(base) + ["-l", whisper_language(language)] + [x for c in clips for x in ("-f", c)]
     total = sum(spans_of[c][1] - spans_of[c][0] for c in clips)
     run_whisper(cmd, clips[0], check=True, duration_s=total,
