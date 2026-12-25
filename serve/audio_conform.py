@@ -72,14 +72,14 @@ def _nice_bin() -> str | None:
     return shutil.which("nice")
 
 
-def _low_priority(cmd: list[str]) -> tuple[list[str], dict]:
+def _low_priority(cmd: list[str], niceness: int = NICE_LEVEL) -> tuple[list[str], dict]:
     """(argv, subprocess kwargs) that run `cmd` at low priority, so a conform started
     while the user exports does not fight the export for CPU. POSIX prefixes `nice`
     (no preexec_fn: it can deadlock in a threaded process); no nice, no prefix."""
     if sys.platform == "win32":
         return cmd, {"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS}
     nice = _nice_bin()
-    return ([nice, "-n", str(NICE_LEVEL), *cmd] if nice else cmd), {}
+    return ([nice, "-n", str(niceness), *cmd] if nice else cmd), {}
 
 
 _TM_ATTR = "com.apple.metadata:com_apple_backup_excludeItem"

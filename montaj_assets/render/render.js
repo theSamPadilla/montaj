@@ -1763,7 +1763,7 @@ function probeSourceForNormalize(path) {
   }
 }
 
-/** Twin of lib/normalize.py _probe_max_keyframe_interval: 999 when unreadable or under two keyframes. */
+/** Twin of lib/normalize.py _probe_max_keyframe_interval: 999 when unreadable or without a keyframe. */
 function probeMaxKeyframeInterval(path) {
   const r = spawnSync(FFPROBE, [
     '-v', 'quiet', '-select_streams', 'v:0',
@@ -1777,10 +1777,36 @@ function probeMaxKeyframeInterval(path) {
     const [pts, flags] = line.split(',')
     if (flags?.includes('K') && Number.isFinite(Number(pts)) && pts !== '') times.push(Number(pts))
   }
-  if (times.length < 2) return 999
+  if (times.length === 1) return oneKeyframeLength(path)
+  if (!times.length) return 999
   let gap = 0
   for (let i = 1; i < times.length; i++) gap = Math.max(gap, times[i] - times[i - 1])
   return gap
+}
+
+/**
+ * Twin of lib/normalize.py _one_keyframe_length, which says why: the length in
+ * seconds of a short MP4 or MOV whose first picture is its only keyframe, whose
+ * pictures are whole steps apart and whose header tells the same length. Else 999.
+ */
+function oneKeyframeLength(path) {
+  const r = spawnSync(FFPROBE, [
+    '-v', 'quiet', '-select_streams', 'v:0',
+    '-show_entries', 'packet=pts,flags:stream=time_base,duration_ts:format=format_name',
+    '-read_intervals', `%+${KEYFRAME_PROBE_WINDOW_S}`,
+    '-of', 'json', path,
+  ], { encoding: 'utf8', timeout: 30_000 })
+  let found
+  try { found = JSON.parse(r.stdout) } catch { return 999 }
+  const { packets = [], streams: [{ duration_ts: length, time_base: tick = '' } = {}] = [], format } = found
+  const times = packets.map((p) => p.pts).sort((a, b) => a - b)
+  const step = packets.length < 2 ? 0 : Math.min(...times.slice(1).map((t, i) => t - times[i]))
+  const even = step > 0 && times.every((t) => (t - times[0]) % step === 0)
+  if (!(format?.format_name?.startsWith('mov,') && even && packets[0].flags.includes('K'))) return 999
+  const before = Math.max(0, -times[0]) // a file trimmed without encoding keeps pictures from before its start
+  const shown = times.at(-1) + step - Math.max(0, times[0])
+  const [num, den] = tick.split('/').map(Number)
+  return Math.abs(shown - length) <= step ? (Math.max(shown, length) + before) * num / den : 999
 }
 
 /**
@@ -2901,8 +2927,10 @@ function normalizedMasterCache(out, src, projectColorSpace, tonemapped, { untagg
 // each of them spawned the same encode, to the same file.
 const normalizeInflight = new Map()
 
-/** How long the conform's temporary output may stay the same size before it is called stalled. */
-const normalizeStallMs = () => Number(process.env.MONTAJ_NORMALIZE_STALL_MS) || 120_000
+/** How long the conform's temporary output may stay the same size before it is called stalled: the conform's own limit
+ * (lib/normalize.py). Not less, because a finished file is written once more to put its index first (+faststart), and
+ * for a long clip on a slow disk that takes minutes in which it does not grow. */
+const normalizeStallMs = () => Number(process.env.MONTAJ_NORMALIZE_STALL_MS) || 600_000
 /** The longest a conform may run at all, however steadily it grows. */
 const normalizeCapMs = () => Number(process.env.MONTAJ_NORMALIZE_CAP_MS) || 4 * 3600_000
 
@@ -3180,7 +3208,7 @@ function fail(code, message, extra = {}) {
 export { normalizeIfNeeded, killNormalizeTree, failLine, stampSourceProbes, getTotalDurationSeconds, collectPuppeteerSegments, collectAllItems, resolveFilePath, shouldSkipNormalize, buildNormalizedOutputPath,
          EXPORT_MODES, resolveExportMode, resolvePictureColorSpace, fillsFrameOpaquely, resolveSdrCurve, planExport, captureScaleFor,
          // §213: the disk estimate's planning, for its tests.
-         resolveEstimateOverrides, resolveEstimateRates, planVideoItemWrites, isConformant, normalizedMasterCache, estimateMain, planSlicing,
+         resolveEstimateOverrides, resolveEstimateRates, planVideoItemWrites, isConformant, probeMaxKeyframeInterval, normalizedMasterCache, estimateMain, planSlicing,
          UNTAGGED_MASTER_MARKER, originalOfSdrMaster,
          // glass-plate.js renders the base composite through the export's own item preparation.
          resolveProjectPaths, validateProjectFiles, audioTrackNoSrcMessage, repointStaleUntaggedMasters, prepareVideoItems, prepareSdrPass, outputSize,

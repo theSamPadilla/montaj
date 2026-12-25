@@ -7,8 +7,10 @@ import struct
 import subprocess
 import sys
 import wave
+from array import array
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -16,6 +18,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "lib"))
 
 from lib import speech_energy as se  # noqa: E402
+from lib import common, speech_runs, voice  # noqa: E402
 from lib.common import ffmpeg_bin  # noqa: E402
 from lib.speech_build import Report, Run  # noqa: E402
 from lib.speech_lines import Line, Word, norm  # noqa: E402
@@ -101,6 +104,79 @@ def test_a_decode_over_the_limit_answers_clearly(monkeypatch, tmp_path, capsys):
         se.envelope(str(tmp_path / "long.mov"))
     err = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
     assert err["error"] == "audio_timeout" and "600 s" in err["message"]
+
+
+# ── both readings, from one decode ──────────────────────────────────────────────────────────────────────────
+
+def recording(path, rate=16000, channels=1, samples=None, gain=0.08):
+    """A WAV of a hum that comes and goes over soft noise; with more channels, each is the loudest for a while."""
+    n = int(2.305 * rate) + 1 if samples is None else samples
+    t, rng = np.arange(n) / rate, np.random.default_rng(n + channels)
+    hum = sum(np.sin(2 * np.pi * 140 * h * t) / h for h in range(1, 9)) * (np.sin(2 * np.pi * 1.3 * t) > -0.3)
+    x = [gain * hum * (1.1 + np.sin(2 * np.pi * 0.9 * t + 2 * c)) + rng.normal(0, gain / 40, n) for c in range(channels)]
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes((np.clip(np.stack(x, axis=1), -1, 1) * 32767).astype("<i2").tobytes())
+    return str(path)
+
+
+def as_they_were(path):
+    """The two readings as they were taken before they shared a decode: the levels from a walk over every sample in
+    Python, the voice channel by channel."""
+    wav = path + ".16k.wav"
+    subprocess.run([ffmpeg_bin(), "-v", "error", "-y", "-i", path, "-map", "0:a:0", "-ar", "16000", "-c:a", "pcm_s16le",
+                    wav], check=True)
+    with wave.open(wav, "rb") as w:
+        ch, data = w.getnchannels(), w.readframes(w.getnframes())
+    samples, step, levels = array("h", data), 160 * ch, []
+    for i in range(0, len(samples) - step + 1, step):
+        best = max(sum(v * v for v in samples[i + c:i + step:ch]) / 160 for c in range(ch))
+        levels.append(20 * math.log10(math.sqrt(best) / 32768) if best > 0 else -120.0)
+    best = None
+    for c in range(ch):
+        x = np.frombuffer(data, "<i2")[c::ch]
+        p, _, _, low, low10 = voice.features(x, len(levels), flatness=False, scale=1 / 32768)
+        if best is not None:
+            p = np.where(low > best[1], p, best[0])
+            low, low10 = np.maximum(low, best[1]), np.maximum(low10, best[2])
+        best = p, low, low10
+    return levels, voice.reading(*best)
+
+
+def alike(one, other):
+    """Whether two pairs of readings are the same to the last bit."""
+    (a, x), (b, y) = one, other
+    return a == b and all(np.array_equal(getattr(x, k), getattr(y, k)) for k in ("pitched", "low", "low10"))
+
+
+@pytest.mark.parametrize("kind", [
+    {}, {"channels": 2}, {"channels": 6}, {"rate": 8000}, {"rate": 48000, "channels": 2}, {"rate": 44100},
+    {"gain": 0.0, "channels": 2}, {"gain": 9.0}, {"samples": 100}, {"samples": 160}, {"samples": 319, "channels": 2},
+], ids=lambda k: ", ".join(f"{v} {n}" for n, v in k.items()) or "plain")
+def test_the_readings_are_the_ones_two_decodes_gave(monkeypatch, tmp_path, kind):
+    if kind.get("channels", 1) > 2 and sys.version_info < (3, 12):
+        pytest.skip("wave reads what ffmpeg writes for more than two channels from Python 3.12 on")
+    path = recording(tmp_path / "a.wav", **kind)
+    before = as_they_were(path)
+    env, heard = se.readings(path)
+    assert alike((env, heard), before) and se.envelope(path) == env
+    assert type(env) is list and {type(v) for v in env} <= {float}
+    if "samples" not in kind and kind.get("gain", 1):
+        assert len(env) == 230 and 20 < heard.pitched.sum() < 230 and max(env) > -30
+    for block in (1, 7, 10 ** 6):       # however many frames are read at once
+        monkeypatch.setattr(se, "_BLOCK", block)
+        assert se.envelope(path) == env
+
+
+def test_a_recording_is_decoded_once_for_both_readings(monkeypatch, tmp_path):
+    path, decodes = recording(tmp_path / "a.wav", channels=2), []
+    for module in (se, common):
+        monkeypatch.setattr(module, "run", lambda cmd, real=module.run, **k: (decodes.append(cmd), real(cmd, **k))[1])
+    se.Refiner()("a", path, words(("one", 0.2, 0.6)))
+    assert len(decodes) == 1            # cut
+    assert speech_runs.voiced_runs(path) and len(decodes) == 2      # transcribe
 
 
 # ── layer 1 ─────────────────────────────────────────────────────────────────────────────────────────────────

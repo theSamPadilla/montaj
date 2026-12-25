@@ -26,13 +26,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from common import fail, get_duration, whisper_weight_path, DEFAULT_WHISPER_MODEL, WHISPER_MODEL_CHOICES
 from ai_video import save_project_changes
 from lib import project_revisions, speech_apply, speech_energy, speech_rehear, speech_source, speech_text, write_places
+from lib.converted import is_as_long, original_of
 from lib.project_tracks import normalize_tracks
 from lib.project_status import is_storyboard_stage
 from lib.project_versions import commit_version, is_own_repo
 from lib.speech_apply import apply
 from lib.speech_build import DEFAULT_FEEL, FEELS
 from lib.speech_carry import TimeMap, carry
-from lib.speech_lines import _ends_sentence, load_words, norm, sidecar_for
+from lib.near import middles, near
+from lib.speech_lines import _ends_sentence, load_words, norm, read_once, sidecar_for
 from lib.take_select import BREAK_GAP_S, Selection, Unit, phrase_retakes, select
 from lib.speech_units import (FALLBACK_ERRORS, HESITATION_S, NON_MEDIA as _NON_MEDIA, UNIT_MAX_TOKENS,  # noqa: F401
                                build_units as _units, filler_test as _filler_test, find_track as _track,
@@ -193,6 +195,18 @@ def _cut(work, project_path, ti, cid, src, keeps, lineage):
             lineage[x["id"]] = origin
 
 
+def _for_fillers(raw, placed, fillers):
+    """{position: word} of what rm_fillers.spec_keeps reads of a source's words as placed: its fillers, and the first
+    word that is none (where the head is snapped to)."""
+    out, other = {}, False
+    for n, (w, p) in enumerate(zip(raw, placed)):
+        filler = bool(fillers.match(w.text.strip(".,!?")))
+        if filler or not other:
+            out[n] = {"text": w.text, "start": p.start, "end": p.end}
+        other = other or not filler
+    return out
+
+
 def _mechanical(work, project_path, ti, project_dir, fillers, lineage, whole=None, filler_spans=None, refiner=None,
                 guard=None, held=None):
     """The mechanical pass per clip, in memory, put on the timeline with jump_cut: layer 1's keeps (lib/speech_energy:
@@ -204,6 +218,7 @@ def _mechanical(work, project_path, ti, project_dir, fillers, lineage, whole=Non
     that silence is kept whole, and its time on the timeline added to `held`. (filler words removed, warnings)."""
     removed, warnings = 0, []
     ids = [it["id"] for it in _media(work["tracks"][ti])]
+    heard = {}                  # source: its words and what is looked up in them, once for all its pieces
     for cid in ids:
         it = next(x for x in work["tracks"][ti]["items"] if x["id"] == cid)
         r = _resolved(it, project_dir)
@@ -216,11 +231,13 @@ def _mechanical(work, project_path, ti, project_dir, fillers, lineage, whole=Non
         raw = load_words(sidecar)
         if not raw:
             continue
-        placed, _, _ = refiner(r["src"], speech_text._media_for(r, sidecar), raw)
-        raw = refiner.raw.get(r["src"], raw)      # §577: a broken stretch's words, transcribed again
-        words = [{"text": w.text, "start": w.start, "end": w.end} for w in raw]
+        if r["src"] not in heard:
+            placed, _, _ = refiner(r["src"], speech_text._media_for(r, sidecar), raw)
+            raw = refiner.raw.get(r["src"], raw)      # §577: a broken stretch's words, transcribed again
+            heard[r["src"]] = raw, placed, middles(raw), middles(placed), _for_fillers(raw, placed, fillers)
+        raw, placed, said_in, placed_in, for_fillers = heard[r["src"]]
         lo, hi = _window(it, r["src"])
-        inside = [w for w in words if lo <= (w["start"] + w["end"]) / 2 < hi]
+        inside = [{"text": raw[n].text, "start": raw[n].start, "end": raw[n].end} for n in said_in(lo, hi)]
         span = max(hi - lo, 1e-6)
         if _made_up(inside) or _hardly_speech(inside, span):
             warnings.append(f"kept {cid} whole: its words do not look like speech (b-roll?)")
@@ -237,17 +254,16 @@ def _mechanical(work, project_path, ti, project_dir, fillers, lineage, whole=Non
         keeps = [list(k) for k in refiner.keeps(r["src"])]
         # sound before the clip's first word or after its last belongs to no word (layer 2): not speech; sound in the
         # first word's whisper span before its placement (the last's after it) is that word's, drifted
-        mine = [(w, p) for w, p in zip(raw, placed) if lo <= (p.start + p.end) / 2 < hi]
+        mine = placed_in(lo, hi)
+        placed_words = dict(for_fillers)
         if mine:
-            first, last = min(mine, key=lambda x: x[1].start), max(mine, key=lambda x: x[1].end)
-            w0 = min(first[1].start, first[0].start) - refiner.breath
-            w1 = max(last[1].end, last[0].end if any(c.isalnum() for c in last[0].text) else 0.0) + refiner.breath
+            first, last = min(mine, key=lambda n: placed[n].start), max(mine, key=lambda n: placed[n].end)
+            w0 = min(placed[first].start, raw[first].start) - refiner.breath
+            w1 = max(placed[last].end, raw[last].end if any(c.isalnum() for c in raw[last].text) else 0.0) + refiner.breath
             keeps = [[max(a, w0), min(b, w1)] for a, b in keeps if min(b, w1) - max(a, w0) > 1e-6]
-        placed_words = [{"text": w.text, "start": p.start, "end": p.end} for w, p in zip(raw, placed)]
-        if mine:                   # rm_fillers snaps the head to the first word: to its drifted sound too
-            k0 = next(n for n, (w, p) in enumerate(zip(raw, placed)) if p is first[1])
-            placed_words[k0]["start"] = min(placed_words[k0]["start"], first[0].start)
-        keeps, cuts, _ = rm_fillers.spec_keeps(keeps, placed_words, fillers)
+            if first in placed_words:   # rm_fillers snaps the head to the first word: to its drifted sound too
+                placed_words[first] = {**placed_words[first], "start": min(placed[first].start, raw[first].start)}
+        keeps, cuts, _ = rm_fillers.spec_keeps(keeps, list(placed_words.values()), fillers)
         if not _window_has(keeps, lo, hi):
             continue
         removed += sum(1 for c in cuts if lo <= (c["start"] + c["end"]) / 2 < hi)
@@ -273,7 +289,8 @@ def _silence_cut(work, project_path, ti, project_dir, lineage, untranscribed_onl
             warnings.append(f"no silence cut on {cid}: it has keyframes, a speed change or a loop")
             continue
         src = _resolve(it["src"], project_dir)
-        ok, spec = _quiet(waveform_trim.process_one, src, threshold, SILENCE_MIN_S)
+        recording = original_of(src)
+        ok, spec = _quiet(waveform_trim.process_one, recording if is_as_long(src, recording) else src, threshold, SILENCE_MIN_S)
         if not ok:
             warnings.append(f"no silence cut on {cid}: {spec.get('message', spec.get('error', ''))}"[:300])
             continue
@@ -522,7 +539,8 @@ def _slow_stretches(units):
             pace.setdefault(ws[0][0], []).append(len(ws) / (ws[-1][1].end - ws[0][1].start))
         for letter, w in ws:
             lengths.setdefault(letter, []).append(w.end - w.start)
-    med = lambda xs: sorted(xs)[len(xs) // 2]
+    med = lambda of: {letter: sorted(xs)[len(xs) // 2] for letter, xs in of.items()}
+    pace, lengths = med(pace), med(lengths)
     out = {}
     for u, urows, _ in units:
         if getattr(u, "fixed", False):
@@ -537,7 +555,7 @@ def _slow_stretches(units):
             span = four[-1][2].end - four[0][2].start
             rate = 4 / span if span > 1e-6 else float("inf")
             held = sum(x[2].end - x[2].start for x in four) / 4
-            if rate < SLOW_SHARE * med(pace[letter]) and held > HELD_SHARE * med(lengths[letter]) and (best is None or rate < best[0]):
+            if rate < SLOW_SHARE * pace[letter] and held > HELD_SHARE * lengths[letter] and (best is None or rate < best[0]):
                 best = (rate, four)
         if best:
             out[id(best[1][0][0])] = " ".join(x[2].text for x in best[1])
@@ -855,13 +873,20 @@ def _sources_key(project):
     return sorted(f"{s['id']}={s['src']}" for s in project.get("sources") or [] if isinstance(s, dict) and s.get("id"))
 
 
+def _as_originals(key):
+    """A _sources_key by the files its clips were converted from: a conversion leaves the sources what they were."""
+    return sorted(f"{i}={original_of(src)}" for i, _, src in (str(k).partition("=") for k in key))
+
+
 def _unplaced(project, project_dir):
-    """The ids of sources with no clip or audio item playing their file."""
-    played = {os.path.realpath(_resolve(it["src"], project_dir)) for t in normalize_tracks(copy.deepcopy(project)).get("tracks", [])
+    """The ids of sources with no clip or audio item playing their file (a converted clip's is the one it was made from)."""
+    def file(src):
+        return os.path.realpath(original_of(_resolve(src, project_dir)))
+    played = {file(it["src"]) for t in normalize_tracks(copy.deepcopy(project)).get("tracks", [])
               for it in _media(t) if isinstance(it.get("src"), str)}
     audio = (project.get("audio") or {}).get("tracks") if isinstance(project.get("audio"), dict) else None
-    played |= {os.path.realpath(_resolve(a["src"], project_dir)) for a in audio or [] if isinstance(a, dict) and isinstance(a.get("src"), str)}
-    return [s["id"] for s in _picked(project, None) if os.path.realpath(_resolve(s["src"], project_dir)) not in played]
+    played |= {file(a["src"]) for a in audio or [] if isinstance(a, dict) and isinstance(a.get("src"), str)}
+    return [s["id"] for s in _picked(project, None) if file(s["src"]) not in played]
 
 
 def _stands(project, recut):
@@ -870,7 +895,7 @@ def _stands(project, recut):
     m = project.get(MARKER_KEY)
     if not isinstance(m, dict) or recut:
         return False
-    return m.get("sources") is None or m["sources"] == _sources_key(project)
+    return m.get("sources") is None or _as_originals(m["sources"]) == _as_originals(_sources_key(project))
 
 
 def _over(project):
@@ -1087,10 +1112,18 @@ def _spans(project, ti, project_dir):
 
 def _minus(a, b):
     """The parts of intervals a not in intervals b."""
-    out = []
+    if not b:
+        return list(a)
+    back = [(s1, e1) for s1, e1 in b if e1 < s1]          # a window that ends before it starts: it leaves both its sides
+    b = sorted((s1, e1) for s1, e1 in b if s1 <= e1)
+    beside, out = near(b), []
     for s0, e0 in a:
-        cur = [(s0, e0)]
-        for s1, e1 in b:
+        cur, at = [], s0
+        for s1, e1 in (b[n] for n in beside(s0, e0)):
+            cur.append((at, min(e0, s1)))
+            at = max(at, e1)
+        cur = [p for p in (*cur, (at, e0)) if p[1] - p[0] > 1e-6]
+        for s1, e1 in back:
             cur = [p for x0, x1 in cur for p in ((x0, min(x1, s1)), (max(x0, e1), x1)) if p[1] - p[0] > 1e-6]
         out += cur
     return out
@@ -1165,14 +1198,15 @@ def _plan_warnings(b, final, project_dir, held):
     its length, a clip that loses many words to the silence (no sound or no voice under them), pauses kept for the
     overlays (D2)."""
     out, ti = [], b["ti"]
-    after = _spans(final, ti, project_dir)
+    after = {src: (spans, near(spans)) for src, spans in _spans(final, ti, project_dir).items()}
     for it in _media(b["origin"]["tracks"][ti]):
         if "inPoint" not in it or it["id"] in b.get("whole", ()):
             continue
         src, lo, hi = _resolve(it["src"], project_dir), float(it["inPoint"]), float(it["outPoint"])
         if hi - lo <= 0:
             continue
-        kept = sum(max(0.0, min(e, hi) - max(s0, lo)) for s0, e in after.get(src, []))
+        spans, beside = after.get(src, ([], near([])))
+        kept = sum(max(0.0, min(e, hi) - max(s0, lo)) for s0, e in (spans[n] for n in beside(lo, hi)))
         if kept < LOSES_MOST * (hi - lo):
             out.append(f"{it['id']} keeps only {round(100 * kept / (hi - lo))}% of its length")
     d = b["d"]
@@ -1244,7 +1278,7 @@ def _played_mismatch(b, res, project_dir, text):
 
 def _silence_stamp(b, track_id):
     items = b["work"]["tracks"][b["ti"]]["items"]
-    rows = [[os.path.basename(it.get("src") or ""), it.get("inPoint"), it.get("outPoint"), it.get("start"), it.get("end")]
+    rows = [[os.path.basename(original_of(it.get("src") or "")), it.get("inPoint"), it.get("outPoint"), it.get("start"), it.get("end")]
             for it in sorted(items, key=lambda x: float(x.get("start", 0)))]
     blob = json.dumps([track_id, rows], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()[:12]
@@ -1270,7 +1304,7 @@ def _seams(items, words, cap=SEAMS_MAX):
     '<timeline s> <the 3 words before> | <the 3 after>', ending ' (cuts a word)' when an edge falls inside a word. A join
     that only removed a silence between two words said one after the other is not listed. items: the speech track's
     items; words: {source: [(text, start, end)]} in source order, as the cut placed them."""
-    played = []
+    played, beside = [], {key: near([(s, e) for _, s, e in ws]) for key, ws in words.items()}
     for it in sorted(items, key=lambda x: float(x.get("start", 0))):
         key = it.get("src") or it.get("normalizedSrc")
         ws = words.get(key)
@@ -1280,18 +1314,22 @@ def _seams(items, words, cap=SEAMS_MAX):
         # a word plays when it lies in the window, however short, or overlaps it by more than SEAM_EDGE_S (a word
         # cut into): the overlap alone dropped a word whisper gave no length or less (§692: "That year," for "That
         # same year,")
-        idx = [k for k, (_, s, e) in enumerate(ws) if a <= s <= e <= b and s < b or min(e, b) - max(s, a) > SEAM_EDGE_S]
+        idx = [k for k, (_, s, e) in ((k, ws[k]) for k in beside[key](a, b))
+               if a <= s <= e <= b and s < b or min(e, b) - max(s, a) > SEAM_EDGE_S]
         if idx:
             played.append((it, key, idx, a, b))
-    flat = [(n, words[key][k][0]) for n, (_, key, idx, _, _) in enumerate(played) for k in idx]
+    flat, upto = [], []                  # every word that plays, and how many do up to the end of each item
+    for _, key, idx, _, _ in played:
+        flat += [words[key][k][0] for k in idx]
+        upto.append(len(flat))
     out = []
     for n in range(len(played) - 1):
         (_, pk, pi, _, pb), (nit, nk, ni, na, _) = played[n], played[n + 1]
-        inside = any(s + SEAM_EDGE_S < t < e - SEAM_EDGE_S for t, k in ((pb, pk), (na, nk)) for _, s, e in words[k])
+        inside = any(s + SEAM_EDGE_S < t < e - SEAM_EDGE_S for t, key in ((pb, pk), (na, nk))
+                     for _, s, e in (words[key][k] for k in beside[key](t, t)))
         if not (inside or nk != pk or ni[0] > pi[-1] + 1 or ni[0] < pi[-1]):
             continue
-        before = [w for m, w in flat if m <= n][-3:]
-        after = [w for m, w in flat if m > n][:3]
+        before, after = flat[max(0, upto[n] - 3):upto[n]], flat[upto[n]:upto[n] + 3]
         out.append(f"{float(nit.get('start', 0)):.2f} {' '.join(before)} | {' '.join(after)}"
                    + (" (cuts a word)" if inside else ""))
     return out if len(out) <= cap else out[:cap] + [f"... {len(out) - cap} more"]
@@ -1340,10 +1378,11 @@ def main():
     lo, hi = SILENCE_THRESHOLD_RANGE
     if args.silence_threshold is not None and not lo <= args.silence_threshold <= hi:
         fail("invalid_params", f"silence-threshold is a level in dB from {lo:.0f} to {hi:.0f}.")
-    if args.plan is not None:
-        _apply_plan(args, project_path, project_dir)
-    else:
-        _make_plan(args, project_path, project_dir)
+    with read_once():
+        if args.plan is not None:
+            _apply_plan(args, project_path, project_dir)
+        else:
+            _make_plan(args, project_path, project_dir)
 
 
 def _make_plan(args, project_path, project_dir):

@@ -1,5 +1,26 @@
 import type { CaptionSegment } from '../schema'
 
+/** Every caption start and end, sorted: the times where the set of active captions can change. */
+export function captionEdges(segments: readonly Pick<CaptionSegment, 'start' | 'end'>[]): number[] {
+  return segments.flatMap(s => [s.start, s.end]).filter(t => Number.isFinite(t)).sort((a, b) => a - b)
+}
+
+/**
+ * The last of `edges` at or before `t`, or -Infinity before the first. No edge
+ * lies between it and `t`, so `start <= x < end` answers the same for it as for
+ * `t`, for every caption the edges came from.
+ */
+export function lastEdgeAt(edges: readonly number[], t: number): number {
+  let lo = 0
+  let hi = edges.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (edges[mid] <= t) lo = mid + 1
+    else hi = mid
+  }
+  return lo === 0 ? -Infinity : edges[lo - 1]
+}
+
 /**
  * Is the playhead at `t` already inside `seg`, by the rule that decides
  * whether a caption is on screen?

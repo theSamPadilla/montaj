@@ -38,6 +38,7 @@ import { createHash } from 'crypto'
 import { createInterface } from 'readline'
 
 import { bundleComponent, cleanupBundle, resolveFilePath } from './bundle.js'
+import { lacksLibrary, wholePage } from './overlay-page.js'
 import { overlayPageLaunchOptions, installPageGuard, prefetchPropsUrls } from './page-guard.js'
 import { installFxRead, keyProps } from './fx-read.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
@@ -212,6 +213,8 @@ const SHORT_EDGE_TARGET = 1080
  *    entries hold a crop cut in the item's source size.
  * 30: a video's `fit` is honoured (§669); 29's entries hold such a clip
  *    contained.
+ * 31: each page of a sheet has a window of its own; 30's entries can hold an
+ *    overlay half drawn, from a page behind another.
  *
  * PV49 (the `.inputs.json` manifest, see "Input manifests" below) needs no
  * bump of its own: a cached PNG with no manifest is a miss, which already
@@ -219,7 +222,7 @@ const SHORT_EDGE_TARGET = 1080
  * its own, as its note says; the two do not depend on each other. A further
  * bump would only rekey what this build writes, for no pixel change.
  */
-const SAMPLE_CACHE_VERSION = 30
+const SAMPLE_CACHE_VERSION = 31
 
 // The still's composite canvas (`format=rgba`), which a blend mode converts from and back to.
 const SAMPLE_CANVAS_PIX_FMT = 'rgba'
@@ -236,6 +239,8 @@ export const SERVE_MIN_PER_LANE = 4
 export const SESSION_FRAME_TIMEOUT_MS = 60_000
 // PL89f: the longest a session's close waits on one page or browser (then the browser is killed).
 export const SESSION_CLOSE_CAP_MS = 10_000
+// How long a page beside another waits after it has loaded: the longest Chrome takes to call one alone idle (windowFor).
+const ALONE_IDLE_MS = 2000
 // PL89c: a sheet's frames run in up to this many lanes side by side, each its own session (its own browser, so its own
 // front page): 17 and 19 times over 12 overlays and a 3D took about 130 s each in one session.
 export const SHEET_LANES = 4
@@ -634,11 +639,17 @@ if (isMain) {
 // sampleOverlay
 // ---------------------------------------------------------------------------
 
+/** Until `page` has been loaded for ALONE_IDLE_MS, on its own clock. */
+async function aloneIdle(page) {
+  const since = await page.evaluate(() => performance.now() - performance.getEntriesByType('navigation')[0].loadEventEnd)
+  if (since < ALONE_IDLE_MS) await new Promise((r) => setTimeout(r, ALONE_IDLE_MS - since))
+}
+
 /**
  * PL89: one sampling session for several frames in one call (--frames-dir). One browser per kind of launch, and
  * each overlay page (one component with one set of props) bundled and loaded once, kept open, then only set to each
- * frame and captured. Pages open at once, but captures run one at a time, each with its page brought to the front
- * first (a page behind another tab gets no animation frames). A page that fails is closed and the next use opens a new one.
+ * frame and captured. Pages load at once, each in a window of its own (windowFor), but captures run one at a time.
+ * A page that fails is closed and the next use opens a new one.
  * At most `maxPages` stay open (each 3D page holds a WebGL context, and Chromium drops the oldest past about 16, which
  * blanks later frames): opening one more closes the least recently used once its uses finish.
  * close() closes every page and browser and removes the bundles.
@@ -660,6 +671,8 @@ export function createSampleSession({ maxPages = SESSION_MAX_PAGES, closeCapMs =
   // In use order, least recently used first.
   const pages = new Map()
   const evicting = []
+  // The windows open in each browser (windowFor).
+  const windows = new Map()
   // The captures in flight, one at a time (sample).
   let captures = Promise.resolve()
   // Closing never throws: it runs on a failure, whose own error is the one to report.
@@ -680,6 +693,38 @@ export function createSampleSession({ maxPages = SESSION_MAX_PAGES, closeCapMs =
       if (!browsers.has(key)) browsers.set(key, launch())
       return browsers.get(key)
     },
+    /**
+     * A window in the browser for `key`, for one page: the browser's own while no page is in that, else one more (a browser
+     * context), closed with its page. Never one tab behind another: a page gets no animation frames there, so its capture
+     * never returns, and one that loads there can be ready 20 s late.
+     *
+     * Chrome looks whether the network is idle when the page has a task, else after 2 s. Windows of one browser give each
+     * other tasks as they open, close and come to the front, so beside another a page's `networkidle0` waits out those 2 s:
+     * an overlay that goes on by itself (a timer) is never drawn earlier than alone. On a Mac one alone is ready after 0.6
+     * to 0.8 s, so new pages beside each other start about 1.3 s later there.
+     */
+    async windowFor(key, launch) {
+      const browser = await this.browserFor(key, launch)
+      if (!windows.has(browser)) windows.set(browser, new Set())
+      const open = windows.get(browser)
+      const window = { own: ![...open].some((w) => w.own), beside: open.size > 0 }
+      for (const w of open) w.beside = true
+      open.add(window)
+      const place = window.own ? browser : await browser.createBrowserContext()
+      const newPage = place.newPage.bind(place)
+      window.newPage = async () => {
+        const page = await newPage()
+        page.once('close', () => { open.delete(window); if (!window.own) capped(place.close()) })
+        const goto = page.goto
+        page.goto = async (url, how) => {
+          const response = await goto.call(page, url, how)
+          if (window.beside && how?.waitUntil === 'networkidle0') await aloneIdle(page)
+          return response
+        }
+        return page
+      }
+      return window
+    },
     async sample(key, open, capture) {
       if (ended) refuse()
       let held = pages.get(key)
@@ -696,8 +741,7 @@ export function createSampleSession({ maxPages = SESSION_MAX_PAGES, closeCapMs =
       pages.set(key, held)
       const run = held.tail.then(async () => {
         const ctx = await held.ready
-        // A page behind another tab gets no animation frames, so its capture never returns. One frame's overlays are
-        // sampled several at once, and only one page of a browser is in front: captures take turns, each in front.
+        // One frame's overlays are sampled several at once: their captures take turns.
         const turn = captures.then(async () => {
           await ctx.page.bringToFront()
           if (!keepLoadErrors || held.captured) ctx.pageErrors.length = 0
@@ -878,7 +922,7 @@ export async function sampleInSessions({ count, sampleWith, order = [...Array(co
 
 /**
  * PL89: an overlay's page, bundled, loaded and mounted, ready for captureOverlay: { browser, page, guard, pageErrors,
- * fontFailures, stageWarnings, workDir, recordedInputs }. With a session the browser is the session's (createSampleSession) and stays
+ * fontFailures, stageWarnings, htmlPath, load, workDir, recordedInputs }. With a session the browser is the session's (createSampleSession) and stays
  * open; without one it is this page's own, and the caller closes it. On a failure what it opened is closed.
  */
 async function openOverlayPage({ componentPath, props, fps, effectiveDuration, width, height, googleFonts, projectDir, session = null, deviceScaleFactor = 1 }) {
@@ -915,7 +959,9 @@ async function openOverlayPage({ componentPath, props, fps, effectiveDuration, w
     // Every overlay page's flags (page-guard.js), --disable-dev-shm-usage
     // included: the container's 64MB /dev/shm crashes Chromium on heavy pages.
     const launch = () => puppeteer.launch(overlayPageLaunchOptions({ needsGoogleFonts, disableWebSecurity: true }))
-    browser = session ? await session.browserFor(needsGoogleFonts ? 'fonts' : 'plain', launch) : await launch()
+    // Without a session each overlay has a browser of its own, also beside the others of its moment: sharing one saved 5 to
+    // 17% of the processor time, but changed a few pixels (by up to 4 of 255) on a Mac, where the graphics chip draws.
+    browser = session ? await session.windowFor(needsGoogleFonts ? 'fonts' : 'plain', launch) : await launch()
 
     page = await browser.newPage()
     await page.setViewport({ width, height, deviceScaleFactor })
@@ -947,17 +993,20 @@ async function openOverlayPage({ componentPath, props, fps, effectiveDuration, w
     // networkidle0 is critical for font loading — fonts are not loaded until
     // React commits to DOM, and we need the woff2 fetches to complete before
     // we measure text layout. A ready stage has no page font and holds each frame for what it loads itself.
-    await page.goto(toFileHref(htmlPath), { waitUntil: readyStage ? 'load' : 'networkidle0' })
+    const load = async (path) => {
+      await page.goto(toFileHref(path), { waitUntil: readyStage ? 'load' : 'networkidle0' })
 
-    // Verify the component mounted
-    const ready = await page.evaluate(() => typeof window.__setFrame === 'function')
-    if (!ready) {
-      const errDetail = pageErrors.length ? pageErrors.join(' | ') : 'no JS errors captured'
-      const err = new Error(`window.__setFrame not initialized: ${errDetail}`)
-      err.sampleError = 'overlay_eval_failed'
-      throw err
+      // Verify the component mounted
+      const ready = await page.evaluate(() => typeof window.__setFrame === 'function')
+      if (!ready) {
+        const errDetail = pageErrors.length ? pageErrors.join(' | ') : 'no JS errors captured'
+        const err = new Error(`window.__setFrame not initialized: ${errDetail}`)
+        err.sampleError = 'overlay_eval_failed'
+        throw err
+      }
     }
-    return { browser, page, guard, pageErrors, fontFailures, stageWarnings, workDir, recordedInputs }
+    await load(htmlPath)
+    return { browser, page, guard, pageErrors, fontFailures, stageWarnings, htmlPath, load, workDir, recordedInputs }
   } catch (err) {
     if (page && session) await page.close().catch(() => {})
     if (browser && !session) await browser.close()
@@ -967,9 +1016,27 @@ async function openOverlayPage({ componentPath, props, fps, effectiveDuration, w
 }
 
 /**
- * PL89: one frame of an open overlay page (openOverlayPage) to `outPath`: { measurements, degraded, warnings }.
+ * PL89: one frame of an open overlay page (openOverlayPage) to `outPath`: { measurements, degraded, warnings }. An overlay
+ * that asks for a library its page was built without (overlay-page.js) is loaded again with every library, and its frame
+ * taken from that.
  */
-export async function captureOverlay({ page, guard, pageErrors, fontFailures, stageWarnings = new Set(), componentPath, frame, measure, width, height, outPath }) {
+export async function captureOverlay(ctx) {
+  let shot, failed = null
+  try { shot = await captureFrame(ctx) } catch (err) { failed = err }
+  const lacks = await lacksLibrary(ctx.page)
+  if (lacks) {
+    log(`${basename(ctx.componentPath)} uses ${lacks} in a way its files do not show: drawn from a page with every library`)
+    ctx.pageErrors.length = 0
+    ctx.stageWarnings?.clear()
+    await ctx.load(await wholePage(ctx.htmlPath))
+    return captureFrame(ctx)
+  }
+  if (failed) throw failed
+  return shot
+}
+
+/** captureOverlay's frame, from the page as it is. */
+async function captureFrame({ page, guard, pageErrors, fontFailures, stageWarnings = new Set(), componentPath, frame, measure, width, height, outPath }) {
   let measurements = undefined
   // A sample the page guard blocked anything in is not cached: what it shows
   // may depend on things outside the cache key (the workspace, the network).
@@ -2043,7 +2110,7 @@ async function sampleFrameAt({
       // is HDR-only, so SDR projects stay byte-identical.
       else if (!isCutout && decodedTransferOf(src) === 'unknown') vfParts.unshift(UNTAGGED_AS_BT709_VF)
     }
-    if (vfParts.length) ffmpegExtractArgs.push('-vf', vfParts.join(','))
+    ffmpegExtractArgs.push(...oneFrameVf(fineSeek, vfParts))
 
     ffmpegExtractArgs.push('-frames:v', '1', '-update', '1', framePng)
 
@@ -2760,6 +2827,18 @@ function shouldUseProxy(item, preferProxy, exists) {
 }
 
 /**
+ * The `-vf` of a one-frame extract whose `-ss` after `-i` is `fineSeek`: `filters` behind a trim to the same instant.
+ * The run-up (SEEK_PREROLL_S, up to 120 frames) has to be decoded, and only that: ffmpeg cuts for its `-ss` at the END
+ * of the chain, after every frame went through the filters and the conversion to the PNG's rgb. The trim cuts what the
+ * `-ss` cuts, on the same clock, so the frame that comes out is the same.
+ */
+export function oneFrameVf(fineSeek, filters = []) {
+  const after = ffSeconds(fineSeek)
+  const chain = [...(Number(after) > 0 ? [`trim=start=${after}`] : []), ...filters]
+  return chain.length ? ['-vf', chain.join(',')] : []
+}
+
+/**
  * The topmost video item of a resolved scene (the one the picture shows, by the
  * editor's track order), or null. Pure: the raw sampler's source choice.
  */
@@ -2809,7 +2888,7 @@ export async function sampleRawFrame({ projectJson, atSeconds, outPath, clampToE
     const fast = Math.max(0, seek - SEEK_PREROLL_S)
     log(`raw: decoding ${basename(ri.item.src)} at source t=${seek.toFixed(3)}s`)
     args = ['-y', '-v', 'error', ...(Number(ffSeconds(fast)) > 0 ? ['-ss', ffSeconds(fast)] : []),
-      '-i', ri.item.src, '-ss', ffSeconds(seek - fast), '-frames:v', '1', '-update', '1', outPath]
+      '-i', ri.item.src, '-ss', ffSeconds(seek - fast), ...oneFrameVf(seek - fast), '-frames:v', '1', '-update', '1', outPath]
   } else {
     const [w, h] = resolved.settings?.resolution ?? [1080, 1920]
     log('raw: no video under this time, writing a black frame')

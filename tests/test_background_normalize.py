@@ -37,10 +37,12 @@ PID = "77777777-7777-4777-8777-777777777777"
 def _clean_state():
     projects_mod._look_migration_queue.clear()
     projects_mod._look_migration_current = None
+    projects_mod._look_migration_converting = None
     projects_mod._look_migration_worker = None
     yield
     projects_mod._look_migration_queue.clear()
     projects_mod._look_migration_current = None
+    projects_mod._look_migration_converting = None
     projects_mod._look_migration_worker = None
 
 

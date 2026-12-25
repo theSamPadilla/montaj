@@ -1,0 +1,121 @@
+"""lib/converted.py: a converted clip, the file it was made from, and that file's transcript."""
+import json
+import sys
+import unicodedata
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from lib import converted, speech_text, speech_units  # noqa: E402
+from lib.look import MASTER_LOOK  # noqa: E402
+from lib.normalize import normalized_output_path  # noqa: E402
+from lib.speech_lines import sidecar_for  # noqa: E402
+
+NAMES = [dict(color_space="sdr_bt709", tonemapped=True), dict(color_space="sdr_bt709", tonemapped=False),
+         dict(color_space="hdr_hlg", tonemapped=False, sdr_stretch=True), dict(color_space="hdr_pq", tonemapped=False),
+         dict(color_space="sdr_bt709", tonemapped=True, look="vivid1")]
+
+
+def words(p, text="hello"):
+    p.write_text(json.dumps({"transcription": [{"text": f" {text}", "offsets": {"from": 0, "to": 500}}]}))
+    return str(p)
+
+
+@pytest.mark.parametrize("how", NAMES)
+def test_every_name_a_conversion_gets_leads_back_to_its_source(tmp_path, how):
+    src = tmp_path / "IMG_4312.MOV"
+    out = normalized_output_path(str(src), how.pop("color_space"), **how)
+    Path(out).touch()
+    assert converted.source_stem(out) == str(tmp_path / "IMG_4312")
+    assert converted.original_of(out) == out                # its source is gone
+    src.touch()
+    assert converted.original_of(out) == str(src)
+    transcript = words(tmp_path / "IMG_4312.json")
+    assert sidecar_for({"src": out}) == transcript
+    assert speech_text._media_for({"src": out}, transcript) == str(src)      # heard where the plan was measured
+
+
+@pytest.mark.parametrize("name", ["talk.mp4", "talk_normalized_loud.mp4", "talk_normalized_sdr_bt709.mov", "talk_nobg.mov",
+                                  "talk_normalized_sdr_bt709_cut.mp4", f"talk_normalized_sdr_bt709_{MASTER_LOOK}_cut.mp4",
+                                  "talk_normalized_hdr_hlg_w203_cut.mp4", "talk_normalized_sdr_bt709_clip2.mp4"])
+def test_any_other_file_is_its_own_source(tmp_path, name):
+    (tmp_path / "talk.mov").touch()
+    words(tmp_path / "talk.json") if name != "talk.mp4" else None
+    path = str(tmp_path / name)
+    assert converted.source_stem(path) is None and converted.original_of(path) == path
+    assert sidecar_for({"src": path}) is None
+
+
+def test_a_transcript_of_its_own_comes_first(tmp_path):
+    out = tmp_path / "talk_normalized_sdr_bt709.mp4"
+    (tmp_path / "talk.mov").touch()
+    words(tmp_path / "talk.json", "theirs")
+    own = words(tmp_path / "talk_normalized_sdr_bt709.json", "own")
+    assert sidecar_for({"src": str(out)}) == own
+    assert speech_text._media_for({"src": str(out)}, own) == str(out)
+
+
+def test_two_clips_of_one_name_leave_it_open_whose_transcript_it_is(tmp_path):
+    out = str(tmp_path / "talk_normalized_sdr_bt709.mp4")
+    for n in ("talk.mov", "talk.MP4"):
+        (tmp_path / n).touch()
+    words(tmp_path / "talk.json")
+    assert converted.original_of(out) == out and sidecar_for({"src": out}) is None
+
+
+@pytest.mark.parametrize("block, heard", [(None, False), ({"by": "runs", "input": "file"}, False), ({"input": "spec"}, True)])
+def test_which_transcripts_of_its_source_do_for_a_clip_without_one(tmp_path, block, heard):
+    """A person's own and one by runs do. Every step that asks for the missing ones hears the clip otherwise, `place` too."""
+    clip = str(tmp_path / "talk_normalized_sdr_bt709.mp4")
+    words(tmp_path / "talk.json")
+    if block:
+        (tmp_path / "talk.json").write_text(json.dumps({**json.loads((tmp_path / "talk.json").read_text()), "montaj": block}))
+    before, calls = (tmp_path / "talk.json").read_bytes(), []
+
+    def transcribe(src, prefix, model, language):
+        calls.append(src)
+        words(Path(prefix + ".json"), "its own")
+
+    project = {"tracks": [{"id": "t", "items": [{"id": i, "type": "video", "src": clip, "start": 0, "end": 1} for i in ("a", "b")]}]}
+    done, failed, warnings = speech_units.transcribe_missing(project, "t", str(tmp_path / "project.json"), str(tmp_path), "m", "en", transcribe)
+    assert calls == [clip] * heard and done == ["a", "b"] * heard and not failed and not warnings
+    assert (tmp_path / "talk.json").read_bytes() == before
+    assert sidecar_for({"src": clip}) == str(tmp_path / ("talk_normalized_sdr_bt709.json" if heard else "talk.json"))
+
+
+def test_a_length_that_cannot_be_read_leaves_the_name_to_decide(tmp_path):
+    clip, source = tmp_path / "talk_normalized_sdr_bt709.mp4", tmp_path / "talk.mov"
+    clip.touch(), source.write_text("no clip")
+    assert converted.is_as_long(str(clip), str(source)) and converted.is_as_long(str(clip), str(tmp_path / "gone.mov"))
+
+
+def test_the_transcript_outlives_its_source(tmp_path):
+    out = str(tmp_path / "talk_normalized_sdr_bt709.mp4")
+    transcript = words(tmp_path / "talk.json")
+    assert sidecar_for({"src": out}) == transcript
+    assert speech_text._media_for({"src": out, "normalizedSrc": "other.mp4"}, transcript) == out
+
+
+@pytest.mark.parametrize("beside, name, for_a_new_file, for_one_in_place", [
+    ("harbour.mov", "harbour.mp4", True, True),
+    ("Harbour.MOV", "harbour.mts", True, True),                             # one stem on macOS and Windows
+    (unicodedata.normalize("NFD", "h\u00e4fen.mov"), "h\u00e4fen.mp4", True, True),
+    ("harbour.mp4", "harbour.mp4", True, False),                            # the file itself
+    ("harbour_normalized_sdr_bt709.mp4", "harbour.mp4", True, False),       # its own, or of a clip that is gone
+    ("harbour_proxy_hlg_h264.mp4", "harbour.mp4", True, False),
+    *((n, "harbour.mp4", False, False) for n in (
+        "harbour.json", "harbour.srt", "harbour.jpg", "harbour.wav", "harbour_roll.mov", "harbour_clip2.mov",
+        "harbour2.mov", "old harbour.mov", "harbour_roll_normalized_sdr_bt709.mp4", "harbour.mov.part")),
+    ("harbour.mov", "harbour.jpg", False, False),
+])
+def test_a_stem_belongs_to_one_clip(tmp_path, beside, name, for_a_new_file, for_one_in_place):
+    (tmp_path / beside).touch()
+    assert converted.stem_is_taken(tmp_path, name) is for_a_new_file
+    (tmp_path / name).touch()
+    assert converted.stem_is_taken(str(tmp_path), name, in_place=True) is for_one_in_place
+
+
+def test_nothing_is_taken_in_a_folder_that_is_not_there(tmp_path):
+    assert converted.stem_is_taken(tmp_path / "gone", "harbour.mp4") is False

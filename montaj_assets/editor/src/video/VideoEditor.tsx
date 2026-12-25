@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from 'react'
 import { AlertCircle, Captions, Crop, Ear, EarOff, Film, HelpCircle, History, Magnet, Maximize2, Minimize2, NotebookPen, Redo2, SeparatorVertical, Smartphone, SquareDashedMousePointer, Undo2, Wand2 } from 'lucide-react'
 import type { NotesApi, Project, VideoEditorProps } from '../types'
 import type { AudioTrack, EditorProject, Note, VisualItem } from '../schema'
@@ -33,6 +33,7 @@ import { fitBoxStyle } from './preview/fitBox'
 import SocialPreviewMenu, { PlatformGlyph, platformOption } from './preview/SocialPreviewMenu'
 import { socialStageSize, type SocialPreviewPlatform } from './preview/SocialSafeZoneOverlay'
 import { createPlaybackClock, usePlaybackTime, type PlaybackClock } from './playback-clock'
+import { captionEdges, lastEdgeAt } from './captionSeek'
 import { createHoverScrub } from './hover-scrub'
 import { createScrubSource, type ScrubSource } from '../engine/scrub-source'
 import { createScrubResolver } from '../engine/scrub-resolve'
@@ -1537,15 +1538,13 @@ function ReviewSurface<P extends Project>({
   // spot `transportEndFor` and `canvasMaxEndRef` were fixed for.
   const hasContent = projectHasContent(project)
 
-  // Preview controls row's timecode readout. `currentTime` is the same
-  // `usePlaybackTime(clock)` subscription `CaptionListPanelWithClock` uses
-  // lower down — a second, independent call here rather than threading its
-  // value up, since it's a plain hook and this is a different render leaf.
+  // Preview controls row's timecode readout. The playhead is NOT read here: the
+  // readout and the crop tool each read it in their own `AtPlayhead`, so a tick
+  // re-renders them and not this whole surface.
   // `previewDuration` is the actual playable length (contentDuration), NOT
   // `getTotalDuration()`'s zoom/scroll-padded value used for shuttle/seek
   // clamping — that one runs ~20% past the last clip so the timeline canvas
   // has room to drag into, which would read as a wrong total here.
-  const currentTime = usePlaybackTime(clock)
   const previewDuration = useMemo(() => computeDerivedTiming(project).contentDuration, [project])
 
   // What the crop tool can target: a tracks[0] video with a src, or (PV55) an
@@ -2588,7 +2587,9 @@ function ReviewSurface<P extends Project>({
                     the timeline canvas) — clamp the DISPLAYED current time only,
                     so the readout never shows e.g. "1:10.0 / 1:00.0". The clock
                     itself and the total are untouched. */}
-                {formatTimecode(Math.min(currentTime, previewDuration))} / {formatTimecode(previewDuration)}
+                <AtPlayhead clock={clock}>
+                  {currentTime => <>{formatTimecode(Math.min(currentTime, previewDuration))} / {formatTimecode(previewDuration)}</>}
+                </AtPlayhead>
               </span>
               {/* §532: the J/K/L speed, beside the timecode (Sam: in the playback bar, not on the video), only when
                   it is not 1x: just the number. */}
@@ -3383,7 +3384,7 @@ function ReviewSurface<P extends Project>({
 
       {/* Source-crop modal — drag-to-pan, aspect presets, zoom. Commits
           sourceCrop (+ source dims) to the selected video or still on Apply. */}
-      {cropMode && cropTarget && (() => {
+      {cropMode && cropTarget && <AtPlayhead clock={clock}>{currentTime => {
         const isImage = cropTarget.type === 'image'
         const g = geometryAt(cropTarget, cropTarget.type, localTimeOf(cropTarget, currentTime))
         const [rw, rh] = project.settings?.resolution ?? [1080, 1920]
@@ -3425,7 +3426,7 @@ function ReviewSurface<P extends Project>({
             onClose={() => setCropMode(false)}
           />
         )
-      })()}
+      }}</AtPlayhead>}
 
       {/* Controls & shortcuts reference. A host that passes `renderControls`
           draws it; it is called on every render, `open` saying whether the
@@ -3559,13 +3560,20 @@ function ReviewSurface<P extends Project>({
   )
 }
 
-// CaptionListPanel displays the active-segment highlight, so it genuinely
-// needs to re-render every tick. Subscribing HERE (rather than inside
-// ReviewSurface) keeps that per-tick re-render scoped to this leaf instead of
-// the whole review surface (toolbar + timeline + every context consumer) —
-// the same reasoning, and the same shape, as Timeline.tsx's
-// `TranscriptPanelWithClock` for the now-retired bottom transcript panel.
+/** Reads the playhead on its own: a tick re-renders this and what it draws, not the surface around it. */
+function AtPlayhead({ clock, children }: { clock: PlaybackClock; children: (currentTime: number) => ReactNode }) {
+  return children(usePlaybackTime(clock))
+}
+
+// CaptionListPanel uses the playhead only to highlight the active rows, and
+// those can change only where a caption starts or ends. So it gets the last
+// such edge the playhead has passed, not the playhead: the same rows are
+// highlighted on the same tick, and the list re-renders only at an edge.
+// Subscribing HERE (rather than inside ReviewSurface) keeps even that scoped to
+// this leaf.
 function CaptionListPanelWithClock({ clock, ...rest }: Omit<CaptionListPanelProps, 'currentTime'>) {
-  const currentTime = usePlaybackTime(clock)
+  const segments = rest.captionTrack?.segments
+  const edges = useMemo(() => captionEdges(segments ?? []), [segments])
+  const currentTime = useSyncExternalStore(clock.subscribe, () => lastEdgeAt(edges, clock.get()))
   return <CaptionListPanel currentTime={currentTime} clock={clock} {...rest} />
 }

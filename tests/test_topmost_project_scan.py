@@ -3,6 +3,8 @@ without walking into projects' own folders."""
 import os
 from pathlib import Path
 
+import pytest
+
 from serve.common import DELETING_DIR, is_nested_project_json, topmost_project_jsons
 
 
@@ -95,3 +97,79 @@ def test_a_project_waiting_in_the_deleting_folder_is_not_a_project(tmp_path):
         p.write_text("{}")
     assert sorted(topmost_project_jsons(ws)) == _old(ws)
     assert not any(DELETING_DIR in p.parts for p in topmost_project_jsons(ws))
+
+
+# montaj's own folders in the workspace root, `.cache` and `.sources`: never projects, and never walked.
+
+def _put(ws: Path, *rels: str):
+    for rel in rels:
+        p = ws / rel / "project.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{}")
+
+
+def _written_out(ws: Path):
+    """The scan's rule as it was before those two folders were left out, written out on its own."""
+    found = []
+    for p in ws.rglob("project.json"):
+        folders = p.relative_to(ws).parts[:-1]
+        above = [ws.joinpath(*folders[:i]) for i in range(1, len(folders))]
+        if p.is_file() and DELETING_DIR not in folders and not any((d / "project.json").is_file() for d in above):
+            found.append(p)
+    return sorted(found)
+
+
+@pytest.mark.parametrize("one_at_the_root", [False, True])
+def test_everything_outside_the_two_root_folders_is_found_as_before(tmp_path, one_at_the_root):
+    ws = tmp_path / "Montaj"
+    _tree(ws)
+    for rel in (".cache/filmstrips/a/clip-1", ".cache/conformed-audio", ".sources/src-1"):   # what montaj keeps there
+        (ws / rel).mkdir(parents=True)
+        (ws / rel / "f.bin").write_bytes(b"")
+    named_alike = ["teamZ/.cache/f", ".hidden/.sources/g", "teamZ/deep/.cache/x/h", ".cache-old/i", "cache/j", "sources/k"]
+    _put(ws, *named_alike, ".config/l", f"{DELETING_DIR}/gone", f"teamZ/{DELETING_DIR}/gone")
+    outside = tmp_path / "outside"
+    _put(outside, "p")
+    (ws / "link").symlink_to(outside, target_is_directory=True)
+    (ws / "teamZ" / "link").symlink_to(outside, target_is_directory=True)
+    (ws / "to-a-file").mkdir()
+    (ws / "to-a-file" / "project.json").symlink_to(outside / "p" / "project.json")
+    (ws / "broken").mkdir()
+    (ws / "broken" / "project.json").symlink_to(tmp_path / "missing.json")
+    _put(ws, "broken/inner", "dirlike/project.json")
+    if one_at_the_root:
+        (ws / "project.json").write_text("{}")
+
+    found = sorted(topmost_project_jsons(ws))
+    assert found == _written_out(ws)
+    names = {p.parent.relative_to(ws).as_posix() for p in found}
+    assert {*named_alike, ".config/l", "to-a-file", "broken/inner", "a", "teamZ/deep/d", ".hidden/e"} <= names
+    assert ("." in names) == one_at_the_root
+
+
+def test_the_two_root_folders_hold_no_project_and_both_rules_say_so(tmp_path):
+    ws = tmp_path / "Montaj"
+    _tree(ws)
+    _put(ws, ".cache", ".cache/x", ".cache/x/deep/y", ".sources/z", "teamZ/.cache/f")
+    found = topmost_project_jsons(ws)
+    assert sorted(found) == _old(ws)
+    assert {p.parent.relative_to(ws).as_posix() for p in found} == {"a", "b", "teamZ/c", "teamZ/deep/d", ".hidden/e", "teamZ/.cache/f"}
+
+
+def test_it_never_walks_into_the_two_root_folders(tmp_path, monkeypatch):
+    ws = tmp_path / "Montaj"
+    _tree(ws)
+    for rel in (".cache/filmstrips/a/clip-1", ".sources/src-1", "teamZ/.cache/f"):
+        (ws / rel).mkdir(parents=True)
+    seen = []
+    real = os.walk
+
+    def spy(top, *a, **kw):
+        for entry in real(top, *a, **kw):
+            seen.append(Path(entry[0]).relative_to(ws).as_posix())
+            yield entry
+
+    monkeypatch.setattr(os, "walk", spy)
+    topmost_project_jsons(ws)
+    assert not any(s.split("/")[0] in (".cache", ".sources") for s in seen), seen
+    assert "teamZ/.cache/f" in seen, "only in the root"

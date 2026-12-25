@@ -31,7 +31,7 @@ from serve.common import (
     resolve_workspace, find_project_dir, get_project_dir, prime_project_dir_cache, is_nested_project_json, topmost_project_jsons,
     DuplicateProjectId, DELETING_DIR, kill_project_procs,
     run_subprocess, stop_gently_uncancellable,
-    not_found, bad_request, forbidden, server_error,
+    not_found, bad_request, forbidden, server_error, json_answer,
     validate_project_subpath, _is_under, lands_on_project_file,
 )
 from serve import context as context_store
@@ -82,7 +82,7 @@ from lib.look import curve_ids
 from lib.profile_assets import FILENAME_RE, NAME_RE
 from lib.types.kling import ASPECT_RATIOS, is_valid_aspect_ratio
 from lib.types.carousel import CAROUSEL_ASPECTS
-from lib.types.colorspace import ALL_COLOR_SPACES
+from lib.converted import original_of, source_stem
 from lib.workflow import read_workflow
 from lib.normalize import SEEK_PREROLL_S
 from cli.deps import render_runtime_dir
@@ -574,6 +574,14 @@ async def _record_source_provenance(project_dir, clip: dict, entry: dict, log) -
             log(f"[ingest] provenance not recorded for {os.path.basename(path)}: {e}")
 
 
+def _ingest_as_it_came(project_dir: "Path", path: str, color_space: str, should_stop) -> tuple[dict, tuple[str, bool] | None]:
+    """The new clip on its own file, probed but not converted, and the conversion it is owed (`_conversion_owed`; None
+    when the file fits the project as it is)."""
+    probed = []
+    clip = ingest_source(project_dir, path, color_space, "lazy", proxy=False, should_stop=should_stop, on_probe=probed.append)
+    return clip, _conversion_owed(clip["src"], color_space, *probed) if clip.get("type") == "video" else None
+
+
 async def _run_ingest_detached(
     project_id: str,
     project_dir: "Path",
@@ -582,6 +590,7 @@ async def _run_ingest_detached(
     broadcaster: "SSEBroadcaster",
     job: "_IngestJob",
     provenance_entry: dict | None = None,
+    convert_later: bool = False,
 ) -> None:
     """Run lib.ingest.ingest_source to completion regardless of any client,
     mirroring `_run_caption_detached`. `ingest_source` is blocking (ffmpeg
@@ -596,9 +605,14 @@ async def _run_ingest_detached(
 
     The proxy is NEVER encoded inline (`proxy=False`): it is queued onto the
     shared look-migration queue once the clip is persisted, so the job finishes
-    as soon as the source is staged and colour-normalized and the editor gets a
-    usable clip immediately. Colour normalization stays inline — it decides what
-    `src` even points at, which is correctness, not a cache.
+    as soon as the source is staged and the editor gets a usable clip
+    immediately.
+
+    `convert_later` (a project whose settings name no normalize mode) does the
+    same with the colour conversion, minutes for a long 4K clip: the clip joins
+    `sources` on the file as it came, marked BACKGROUND_NORMALIZE_KEY, and its
+    conversion runs behind the previews, as the ones of a new project do
+    (`_ensure_background_normalize`). Without it the conversion runs first.
 
     Ordering is load-bearing: `_ensure_current_proxies` resolves its write-back
     targets through `_apply_project_edits`, which RE-READS project.json and
@@ -611,18 +625,28 @@ async def _run_ingest_detached(
         job.phase = "staging"
         log(f"[ingest] staging {os.path.basename(path)}")
 
-        # §683: an import's colour normalize waits out the editor preview's playback (capped).
-        async with heavy_slot("normalize"):
-            clip = await asyncio.to_thread(
-                ingest_source, project_dir, path, color_space, "eager", proxy=False,
-                should_stop=lambda: job.cancelled,
-            )
+        clip = owed = None
+        if convert_later:
+            clip, owed = await asyncio.to_thread(
+                _ingest_as_it_came, project_dir, path, color_space, lambda: job.cancelled)
+        if clip is None or (owed is not None and os.path.exists(owed[0])):
+            # A converted file of that name is there already: another clip's, or one left by a clip that is gone. Its
+            # age says nothing about whose it is, so this clip is converted over it before it joins, as without
+            # `convert_later`.
+            owed = None
+            # §683: an import's colour normalize waits out the editor preview's playback (capped).
+            async with heavy_slot("normalize"):
+                clip = await asyncio.to_thread(
+                    ingest_source, project_dir, clip["src"] if clip else path, color_space, "eager", proxy=False,
+                    should_stop=lambda: job.cancelled,
+                )
         if job.cancelled:   # §682: the project was deleted while the file was read
             job.status, job.error = "error", "This project was deleted."
             return
 
         job.phase = "normalizing"
-        log(f"[ingest] normalized to project color space ({color_space})")
+        log("[ingest] added as it is, its conversion runs in the background" if owed else
+            f"[ingest] normalized to project color space ({color_space})")
 
         # Read fresh right before the append+write to minimize clobbering a
         # concurrent editor save (mirrors the caption pipeline's late read).
@@ -637,6 +661,8 @@ async def _run_ingest_detached(
             raw = project_path.read_text()
             project = json.loads(raw)
             clip = {"id": _next_clip_id(project), **clip}
+            if owed is not None:
+                clip[BACKGROUND_NORMALIZE_KEY] = True
             project.setdefault("sources", []).append(clip)
             text = _write_project_json(project_path, project)
         broadcaster.publish(project_id, _sse_data_frame(text))
@@ -667,6 +693,13 @@ async def _run_ingest_detached(
                 log("[ingest] no proxy needed")
         except Exception:
             log("[ingest] proxy could not be queued")
+
+        # After the previews, so this clip's comes first. Not queued now, the mark on the clip queues it at the next open.
+        if owed is not None:
+            try:
+                await _ensure_background_normalize(project_id, Path(project_dir), project, broadcaster, only=clip["src"])
+            except Exception:
+                log("[ingest] conversion could not be queued")
 
         job.status, job.result, job.phase = "done", clip, "done"
         log(f"[ingest] added {clip['id']}")
@@ -1403,6 +1436,9 @@ async def _hold_project_lock_in_thread(project_path: Path):
 
 # §631: seconds an adopting init gets, after SIGTERM, to undo its work and exit.
 _INIT_STOP_GRACE = 5.0
+# An init that converts its clips before it answers ("eager", asked for by name). Each conversion stops itself when it
+# stands still (lib/normalize._run_atomic_encode); how long they take depends on the clips and the computer.
+_CONVERTING_INIT_TIMEOUT_S = 12 * 3600
 
 
 async def _run_init_subprocess(
@@ -1857,9 +1893,8 @@ async def run_project(request: Request, response: Response, body: dict = Body(..
     # and let serve do eager's conversions in the background instead. An
     # explicit choice is left exactly as it was: "eager" still converts inline,
     # and "lazy" (the clips workflow) still means never convert the full source.
-    background_normalize = (
-        normalize_mode is None and (wf_data or {}).get("normalize") is None
-    )
+    normalize_mode = normalize_mode or (wf_data or {}).get("normalize")
+    background_normalize = normalize_mode is None
     if background_normalize:
         intake_setting_args += ["--normalize", "lazy"]
 
@@ -1987,6 +2022,7 @@ async def run_project(request: Request, response: Response, body: dict = Body(..
         background_normalize=background_normalize,
         timings=timings,
         hold_lock=adopt_lock,
+        **({"timeout": _CONVERTING_INIT_TIMEOUT_S} if normalize_mode == "eager" else {}),
     )
     _set_server_timing(response, _server_timing_header(timings))
     if adopt_lock is not None and broadcaster is not None:
@@ -2038,6 +2074,10 @@ def _scan_projects(workspace: Path) -> "tuple[list[dict], dict[str, list[str]], 
 
 
 @router.get("/projects")
+async def answer_projects(status: str | None = None):
+    return await json_answer(await list_projects(status), each=True)
+
+
 async def list_projects(status: str | None = None):
     workspace = resolve_workspace()
     # A project.json nested in a project's folder (a Compare versions snapshot)
@@ -2110,7 +2150,7 @@ class _LookMigrationUnit:
         self.job_id: str | None = None
 
 
-# Pending units (FIFO) and the one currently encoding. Together these are the
+# Pending units (FIFO) and the ones currently encoding. Together these are the
 # in-flight guard: a unit is scheduled only when no queued/running unit already
 # produces the same artifact, so opening a project twice — or opening five
 # children of one shared source — never starts a duplicate encode. It also
@@ -2118,20 +2158,28 @@ class _LookMigrationUnit:
 # items runs 20 encodes back to back, never 20 at once. That is stricter than
 # project/init.py's capacity-2 pools by design — this is background housekeeping
 # that must not compete with a user-initiated render.
+#
+# Previews go first. A conversion ("normalize", minutes for a long 4K clip)
+# starts once no preview is waiting, one at a time, and a preview that is asked
+# for while it runs is encoded beside it (`_look_migration_converting`): a short
+# clip added behind a long one is not left without a picture until the long
+# one is converted.
 _look_migration_queue: list[_LookMigrationUnit] = []
 _look_migration_current: _LookMigrationUnit | None = None
+_look_migration_converting: _LookMigrationUnit | None = None
 _look_migration_worker: "asyncio.Task | None" = None
+_look_migration_news: "asyncio.Event | None" = None   # a unit was queued: the worker may be waiting on a conversion
+
+
+def _look_migration_units() -> list[_LookMigrationUnit]:
+    """Every unit running or queued."""
+    running = [u for u in (_look_migration_current, _look_migration_converting) if u is not None]
+    return running + list(_look_migration_queue)
 
 
 def _look_migration_pending(kind: str, out: str) -> _LookMigrationUnit | None:
     """The queued-or-running unit producing `out`, if any."""
-    if _look_migration_current is not None and \
-            _look_migration_current.kind == kind and _look_migration_current.out == out:
-        return _look_migration_current
-    for unit in _look_migration_queue:
-        if unit.kind == kind and unit.out == out:
-            return unit
-    return None
+    return next((u for u in _look_migration_units() if u.kind == kind and u.out == out), None)
 
 
 def _look_migration_enqueue(unit: _LookMigrationUnit) -> None:
@@ -2140,6 +2188,8 @@ def _look_migration_enqueue(unit: _LookMigrationUnit) -> None:
     _look_migration_queue.append(unit)
     if _look_migration_worker is None or _look_migration_worker.done():
         _look_migration_worker = asyncio.create_task(_look_migration_drain())
+    elif _look_migration_news is not None:
+        _look_migration_news.set()
 
 
 CAPTION_LOCK_TIMEOUT = 30.0   # as steps/transform/generate_captions.py STEP_LOCK_TIMEOUT: a finished pipeline is not thrown away over a short wait
@@ -2227,32 +2277,77 @@ async def _locked_writeback(project_paths, fn):
 
 
 async def _look_migration_drain() -> None:
-    """Run queued migration encodes one at a time, writing each result back into
-    project.json as it lands."""
-    global _look_migration_current, _look_migration_worker
+    """Run the queued encodes, writing each result back into project.json as it
+    lands: previews one at a time, and a conversion when no preview is waiting,
+    also one at a time, with later previews beside it. Ends once both are done."""
+    global _look_migration_current, _look_migration_converting, _look_migration_worker, _look_migration_news
+    _look_migration_news = news = asyncio.Event()
+    converting: "asyncio.Task | None" = None
     try:
-        while _look_migration_queue:
-            unit = _look_migration_queue.pop(0)
-            _look_migration_current = unit
-            try:
-                path = await _run_look_migration_unit(unit)
-            except Exception:
-                path = None
-            finally:
-                _look_migration_current = None
-            if path:
+        while _look_migration_queue or converting is not None:
+            preview = next((u for u in _look_migration_queue if u.kind == "proxy"), None)
+            if preview is not None:
+                _look_migration_queue.remove(preview)
+                _look_migration_current = preview
+                await _finish_look_migration_unit(preview)
+            elif converting is None:
+                _look_migration_converting = _look_migration_queue.pop(0)
+                converting = asyncio.create_task(_finish_look_migration_unit(_look_migration_converting))
+            else:
+                news.clear()
+                queued = asyncio.ensure_future(news.wait())
                 try:
-                    await _warm_proxy_inputs(_look_migration_target_srcs(unit, path))
-                    await _locked_writeback(
-                        _unit_project_paths(unit), lambda: _apply_look_migration_result(unit, path))
-                except Exception:
-                    pass  # one bad write-back must not stop the rest of the queue
-            try:
-                await _locked_writeback(_unit_project_paths(unit), lambda: _settle_background_normalize(unit))
-            except Exception:
-                pass
+                    await asyncio.wait({converting, queued}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    queued.cancel()
+            if converting is not None and converting.done():
+                converting = None
     finally:
         _look_migration_worker = None
+        if converting is not None:
+            converting.cancel()
+            _look_migration_converting = None
+
+
+async def _finish_look_migration_unit(unit: _LookMigrationUnit) -> None:
+    """Run one unit, the running one of its kind, and write its result back.
+    Never raises: one bad unit must not stop the rest of the queue."""
+    global _look_migration_current, _look_migration_converting
+    try:
+        path = await _run_look_migration_unit(unit)
+    except Exception:
+        path = None
+    finally:
+        if unit is _look_migration_current:
+            _look_migration_current = None
+        if unit is _look_migration_converting:
+            _look_migration_converting = None
+    if path:
+        try:
+            if unit.kind == "normalize":
+                await asyncio.to_thread(_carry_provenance, unit, path)
+            await _warm_proxy_inputs(_look_migration_target_srcs(unit, path))
+            await _locked_writeback(
+                _unit_project_paths(unit), lambda: _apply_look_migration_result(unit, path))
+        except Exception:
+            pass
+    try:
+        await _locked_writeback(_unit_project_paths(unit), lambda: _settle_background_normalize(unit))
+    except Exception:
+        pass
+
+
+def _carry_provenance(unit: _LookMigrationUnit, path: str) -> None:
+    """A clip's converted file came from where the clip did: before the clip
+    moves onto it, `path` gets the original's entry of the provenance record,
+    in every project that has one. Best effort."""
+    for project_dir in {t[1] for t in unit.targets if t[2] == "src"}:
+        try:
+            entry = provenance.merged(project_dir).get(provenance.key_for(project_dir, unit.src))
+            if entry is not None:
+                provenance.record_provenance(project_dir, path, {k: v for k, v in entry.items() if k != "bytes"})
+        except Exception as e:
+            logger.warning("Provenance not recorded for %s: %s", os.path.basename(path), e)
 
 
 async def _run_look_migration_unit(unit: _LookMigrationUnit) -> str | None:
@@ -2362,16 +2457,14 @@ def _apply_look_migration_result(unit: _LookMigrationUnit, path: str) -> None:
             if str(project_path) in swapped:
                 continue
             swapped.add(str(project_path))
-            if unit.sdr_stretch:
-                result = _apply_project_edits(project_path, _cache_items_for(project_path, unit.src, path))
-                if result is not None and broadcaster is not None:
-                    broadcaster.publish(project_id, _sse_data_frame(result[1]))
-                continue
-            result = _apply_project_edits(project_path, _src_items_for(project_path, unit.src, path))
+            result = _apply_project_edits(project_path, _converted_items_for(
+                project_path, unit.src, path, unit.color_space, cache=unit.sdr_stretch))
             if result is None:
                 continue
             if broadcaster is not None:
                 broadcaster.publish(project_id, _sse_data_frame(result[1]))
+            if unit.sdr_stretch:
+                continue
             try:
                 _ensure_current_proxies(project_id, Path(project_dir), result[0], broadcaster)
             except Exception:
@@ -2573,6 +2666,13 @@ def _look_migration_target_srcs(unit: _LookMigrationUnit, path: str) -> list[str
 # conversion rather than starting a second one, and restarts any a serve restart
 # dropped. It is cleared once nothing for the project is queued or running.
 #
+# A clip added later (POST /projects/{id}/sources) is owed its conversion alone:
+# the same key, true, on its entry in `sources`. The pass then looks at the
+# clips so marked and at no other, so adding one never converts an older clip
+# that was placed as it is, and the project's settings stay as they are. The
+# mark goes when the converted file is written into the clip, or when it could
+# not be made.
+#
 # Export does not wait on any of this: render.js's normalize pre-pass conforms
 # any clip that is still on its original inline, to the same output path this
 # pass writes (lib.normalize's writes are atomic), and reuses the file when a
@@ -2582,63 +2682,71 @@ def _look_migration_target_srcs(unit: _LookMigrationUnit, path: str) -> list[str
 BACKGROUND_NORMALIZE_KEY = "normalizeInBackground"
 
 
-def _src_items_for(project_path: Path, src: str, path: str) -> list[tuple]:
-    """`(item_id, item_src, "src", path)` edits swapping every video item whose
-    source is `src` (compared by realpath) onto `path`."""
+def _color_space_of(project: dict) -> str:
+    from lib.types.colorspace import DEFAULT_COLOR_SPACE
+
+    return (project.get("settings") or {}).get("colorSpace") or DEFAULT_COLOR_SPACE
+
+
+def _converted_items_for(project_path: Path, src: str, path: str, color_space: str, *, cache: bool) -> list[tuple]:
+    """The edits that give every video item whose source is `src` (compared by
+    realpath) its conversion to `color_space`, `path`: as its `src`, or, with
+    `cache`, as its full-source `normalizedSrc` (with `normalizedInPoint` 0),
+    `src` and `proxySrc` untouched. The item's own mark (BACKGROUND_NORMALIZE_KEY)
+    goes with it. No edits when the project has another colour space by now."""
     try:
         project = json.loads(project_path.read_text())
     except (OSError, ValueError):
+        return []
+    if _color_space_of(project) != color_space:
         return []
     real = os.path.realpath(src)
     edits: list[tuple] = []
     for item in _look_migration_items(project):
         item_src = item["src"]
-        if item_src == path or not os.path.isabs(item_src):
+        if item_src == path or not os.path.isabs(item_src) or os.path.realpath(item_src) != real:
             continue
-        if os.path.realpath(item_src) == real:
-            edits.append((item.get("id"), item_src, "src", path))
-    return edits
-
-
-def _cache_items_for(project_path: Path, src: str, path: str) -> list[tuple]:
-    """Edits recording `path`, a full-source conversion of `src`, as the
-    `normalizedSrc` cache (with `normalizedInPoint` 0) of every video item whose
-    source is `src` (compared by realpath). `src` and `proxySrc` are untouched."""
-    try:
-        project = json.loads(project_path.read_text())
-    except (OSError, ValueError):
-        return []
-    real = os.path.realpath(src)
-    edits: list[tuple] = []
-    for item in _look_migration_items(project):
-        item_src = item["src"]
-        if not os.path.isabs(item_src) or os.path.realpath(item_src) != real:
-            continue
-        edits.append((item.get("id"), item_src, "normalizedSrc", path))
-        edits.append((item.get("id"), item_src, "normalizedInPoint", 0))
+        item_id = item.get("id")
+        if BACKGROUND_NORMALIZE_KEY in item:   # first: the edits after it match the item by the `src` it has now
+            edits.append((item_id, item_src, BACKGROUND_NORMALIZE_KEY, None))
+        if cache:
+            edits.append((item_id, item_src, "normalizedSrc", path))
+            edits.append((item_id, item_src, "normalizedInPoint", 0))
+        else:
+            edits.append((item_id, item_src, "src", path))
     return edits
 
 
 def _background_normalize_pending(project_dir: str) -> bool:
     """Is a background conversion for this project queued or running?"""
-    units = list(_look_migration_queue)
-    if _look_migration_current is not None:
-        units.append(_look_migration_current)
     return any(
         t[2] == "src" and t[1] == project_dir
-        for unit in units for t in unit.targets
+        for unit in _look_migration_units() for t in unit.targets
     )
 
 
-def _set_background_normalize(project_path: Path, pending: bool) -> tuple[dict, str] | None:
+def _owed_clips(project: dict) -> list[dict]:
+    """The video items marked as owed a conversion of their own."""
+    return [item for item in _look_migration_items(project) if item.get(BACKGROUND_NORMALIZE_KEY)]
+
+
+def _set_background_normalize(project_path: Path, pending: bool,
+                              ended: _LookMigrationUnit | None = None) -> tuple[dict, str] | None:
     """Set or clear the marker (and drop the `normalize: "lazy"` init wrote on
     serve's behalf — the lazy run was serve's choice, not the project's). Same
-    no-await read-modify-write as `_apply_project_edits`. None when unchanged."""
+    no-await read-modify-write as `_apply_project_edits`. None when unchanged.
+
+    With `ended`, a conversion that ran for this project, the clips on its file
+    lose their own mark, and the settings are touched only to clear a marker
+    that is there: a project that never had one keeps the mode it names. Nothing
+    changes when the project has another colour space by now: it still owes the
+    conversions, to that one, and the next open queues them."""
     with project_lock(project_path):
-        return _set_background_normalize_locked(project_path, pending)
+        return _set_background_normalize_locked(project_path, pending, ended)
 
 
-def _set_background_normalize_locked(project_path: Path, pending: bool) -> tuple[dict, str] | None:
+def _set_background_normalize_locked(project_path: Path, pending: bool,
+                                     ended: _LookMigrationUnit | None = None) -> tuple[dict, str] | None:
     try:
         raw = project_path.read_text()
         project = json.loads(raw)
@@ -2648,15 +2756,24 @@ def _set_background_normalize_locked(project_path: Path, pending: bool) -> tuple
     if not isinstance(settings, dict):
         return None
     changed = False
-    if settings.get("normalize") == "lazy":
-        del settings["normalize"]
-        changed = True
-    if pending and settings.get(BACKGROUND_NORMALIZE_KEY) is not True:
-        settings[BACKGROUND_NORMALIZE_KEY] = True
-        changed = True
-    elif not pending and BACKGROUND_NORMALIZE_KEY in settings:
-        del settings[BACKGROUND_NORMALIZE_KEY]
-        changed = True
+    if ended is not None:
+        if _color_space_of(project) != ended.color_space:
+            return None
+        real = os.path.realpath(ended.src)
+        for item in _owed_clips(project):
+            if os.path.realpath(item["src"]) == real:
+                del item[BACKGROUND_NORMALIZE_KEY]
+                changed = True
+    if ended is None or (not pending and BACKGROUND_NORMALIZE_KEY in settings):
+        if settings.get("normalize") == "lazy":
+            del settings["normalize"]
+            changed = True
+        if pending and settings.get(BACKGROUND_NORMALIZE_KEY) is not True:
+            settings[BACKGROUND_NORMALIZE_KEY] = True
+            changed = True
+        elif not pending and BACKGROUND_NORMALIZE_KEY in settings:
+            del settings[BACKGROUND_NORMALIZE_KEY]
+            changed = True
     if not changed:
         return None
     try:
@@ -2667,18 +2784,17 @@ def _set_background_normalize_locked(project_path: Path, pending: bool) -> tuple
 
 
 def _settle_background_normalize(unit: _LookMigrationUnit) -> None:
-    """After a unit finishes (either way), clear the marker on every project it
-    converted for that has nothing else queued. A failed conversion clears it
-    too: export still conforms that clip inline, and a marker left set would
-    re-run a doomed encode on every open."""
+    """After a unit finishes (either way), clear its clip's own mark, and the
+    marker on every project it converted for that has nothing else queued. A
+    failed conversion clears them too: export still conforms that clip inline,
+    and a marker left set would re-run a doomed encode on every open."""
     done: set[str] = set()
     for project_id, project_dir, field, _item_id, _item_src, broadcaster in unit.targets:
         if field != "src" or project_dir in done:
             continue
         done.add(project_dir)
-        if _background_normalize_pending(project_dir):
-            continue
-        result = _set_background_normalize(Path(project_dir) / "project.json", False)
+        result = _set_background_normalize(
+            Path(project_dir) / "project.json", _background_normalize_pending(project_dir), unit)
         if result is not None and broadcaster is not None:
             broadcaster.publish(project_id, _sse_data_frame(result[1]))
 
@@ -2691,6 +2807,33 @@ def _is_fresh(out: str, src: str) -> bool:
         return False
 
 
+def _conversion_owed(src: str, color_space: str, info: dict | None = None) -> tuple[str, bool] | None:
+    """The converted output `src` needs in a `color_space` project and whether
+    it is an SDR source into an HDR project, or None when it needs none (or
+    can't be read — export will try again, and report it). Probes, unless the
+    caller has (`info`): call it off the event loop."""
+    from lib.normalize import is_normalized, normalized_output_path, probe_video
+    from lib.types.colorspace import detect_from_transfer, is_hdr
+
+    try:
+        info = info or probe_video(src)
+        if info is None or is_normalized(src, info, color_space):
+            return None
+        tonemapped = is_hdr(detect_from_transfer(info.get("color_transfer"))) \
+            and color_space == "sdr_bt709"
+        sdr_stretch = not is_hdr(detect_from_transfer(info.get("color_transfer"))) \
+            and is_hdr(color_space)
+        return normalized_output_path(src, color_space, tonemapped=tonemapped,
+                                      sdr_stretch=sdr_stretch), sdr_stretch
+    except (Exception, SystemExit):
+        return None
+
+
+def _owes_conversions(project: dict) -> bool:
+    """Whether the project, or a clip of it, still owes a background conversion."""
+    return (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True or bool(_owed_clips(project))
+
+
 async def _ensure_background_normalize(
     project_id: str,
     project_dir: Path,
@@ -2698,20 +2841,27 @@ async def _ensure_background_normalize(
     broadcaster: "SSEBroadcaster | None" = None,
     *,
     created: bool = False,
+    only: str | None = None,
 ) -> dict | None:
     """Queue the colour conversion for every video source that is not conformant
     to the project colour space, or write it back at once when the converted file
     is already fresh on disk (see `_apply_look_migration_result` for what the
     write-back is). Runs at create (`created=True`) and on every open of a
-    project still carrying the marker. Never awaits an encode. Returns the
-    project as last written, or None when nothing changed."""
-    from lib.normalize import is_normalized, normalized_output_path, probe_video
-    from lib.types.colorspace import DEFAULT_COLOR_SPACE, detect_from_transfer, is_hdr
+    project still carrying the marker. Without the marker it looks only at the
+    clips that carry a mark of their own, and with `only`, a file just added,
+    only at the ones on that file; both leave the settings alone. Never awaits
+    an encode. Returns the project as last written, or None when nothing
+    changed."""
+    from lib.normalize import normalized_output_path
+    from lib.types.colorspace import is_hdr
 
     settings = project.get("settings") or {}
-    if not created and settings.get(BACKGROUND_NORMALIZE_KEY) is not True:
+    whole = only is None and (created or settings.get(BACKGROUND_NORMALIZE_KEY) is True)
+    items = list(_look_migration_items(project)) if whole else \
+        [item for item in _owed_clips(project) if only is None or item["src"] == only]
+    if not whole and not items:
         return None
-    color_space = settings.get("colorSpace") or DEFAULT_COLOR_SPACE
+    color_space = _color_space_of(project)
     converted_tag = f"_normalized_{color_space}"
 
     def _cached(item: dict) -> bool:
@@ -2727,30 +2877,12 @@ async def _ensure_background_normalize(
     # item already carrying its fresh SDR-to-HDR cache is skipped too, so a
     # finished project costs no ffprobe at all.
     srcs = sorted({
-        item["src"] for item in _look_migration_items(project)
+        item["src"] for item in items
         if os.path.isabs(item["src"]) and os.path.isfile(item["src"])
         and converted_tag not in os.path.basename(item["src"])
         and not _cached(item)
     })
-
-    def _plan(src: str) -> tuple[str, bool] | None:
-        """The converted output `src` needs and whether it is an SDR source
-        into this HDR project, or None when it needs none (or can't be read —
-        export will try again, and report it)."""
-        try:
-            info = probe_video(src)
-            if info is None or is_normalized(src, info, color_space):
-                return None
-            tonemapped = is_hdr(detect_from_transfer(info.get("color_transfer"))) \
-                and color_space == "sdr_bt709"
-            sdr_stretch = not is_hdr(detect_from_transfer(info.get("color_transfer"))) \
-                and is_hdr(color_space)
-            return normalized_output_path(src, color_space, tonemapped=tonemapped,
-                                          sdr_stretch=sdr_stretch), sdr_stretch
-        except (Exception, SystemExit):
-            return None
-
-    plans = await asyncio.gather(*(asyncio.to_thread(_plan, s) for s in srcs))
+    plans = await asyncio.gather(*(asyncio.to_thread(_conversion_owed, s, color_space) for s in srcs))
 
     project_path = project_dir / "project.json"
     latest: tuple[dict, str] | None = None
@@ -2761,17 +2893,13 @@ async def _ensure_background_normalize(
             continue
         out, sdr_stretch = plan
         if _is_fresh(out, src):
-            if sdr_stretch:
-                # A cache, not a new `src`: the proxy is unchanged, none is owed.
-                async with project_lock_async(project_path):
-                    result = _apply_project_edits(project_path, _cache_items_for(project_path, src, out))
-                if result is not None:
-                    latest = result
-                continue
             async with project_lock_async(project_path):
-                result = _apply_project_edits(project_path, _src_items_for(project_path, src, out))
+                result = _apply_project_edits(project_path, _converted_items_for(
+                    project_path, src, out, color_space, cache=sdr_stretch))
             if result is not None:
-                latest, swapped_now = result, True
+                latest = result
+                # A cache is not a new `src`: the proxy is unchanged, none is owed.
+                swapped_now = swapped_now or not sdr_stretch
             continue
         unit = _look_migration_pending("normalize", out)
         if unit is None:
@@ -2791,7 +2919,14 @@ async def _ensure_background_normalize(
             pass
 
     async with project_lock_async(project_path):
-        marked = _set_background_normalize(project_path, _background_normalize_pending(str(project_dir)))
+        if whole:
+            marked = _set_background_normalize(project_path, _background_normalize_pending(str(project_dir)))
+        else:
+            # A marked clip that needs none after all. One whose file is missing keeps its mark: its drive may be off.
+            planned = {src for src, plan in zip(srcs, plans) if plan is not None}
+            marked = _apply_project_edits(project_path, [
+                (item.get("id"), item["src"], BACKGROUND_NORMALIZE_KEY, None) for item in items
+                if item["src"] not in planned and os.path.isfile(item["src"])])
     if marked is not None:
         latest = marked
     if latest is not None and broadcaster is not None:
@@ -3640,7 +3775,7 @@ async def _open_project(project_id: str, request, project_dir: Path, seen: dict)
     # A project still owed background colour conversions (see
     # `_ensure_background_normalize`): join what is queued, restart what a serve
     # restart dropped. Best-effort — a project must always open.
-    if (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True:
+    if _owes_conversions(project):
         try:
             project = await _ensure_background_normalize(
                 project_id, project_dir, project, broadcaster,
@@ -3718,7 +3853,9 @@ async def reload_project(project_id: str, request: Request, project_dir: Path = 
 
 
 @router.post("/projects/{project_id}/reserve-path")
-async def reserve_path(project_id: str, body: dict = Body(...)):
+def reserve_path(project_id: str, body: dict = Body(...)):
+    # A plain `def`, so it runs in a worker thread: an id that is not in the workspace is looked for in all of it, and
+    # on the loop every other request would wait for that.
     prefix = body.get("prefix", "")
     extension = body.get("extension", "")
     if not prefix or not _SAFE_NAME.match(prefix):
@@ -3735,16 +3872,6 @@ async def reserve_path(project_id: str, body: dict = Body(...)):
     slug = secrets.token_hex(3)
     path = project_dir / f"{prefix}_{ts}_{slug}.{extension}"
     return {"path": str(path)}
-
-
-# lib/normalize.py normalized_output_path: `<stem>_normalized_<colorSpace>`, then
-# an optional look tag and `_w203`, then `.mp4`. `<stem>` is the staged original's
-# path minus its extension.
-_NORMALIZED_MASTER_RE = re.compile(
-    r"^(?P<stem>.+)_normalized_(?:%s)(?:_[A-Za-z0-9]+)*\.mp4$"
-    % "|".join(re.escape(cs) for cs in ALL_COLOR_SPACES)
-)
-_CLIP_EXTENSIONS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi")
 
 
 def _move_into_uploads(src: Path, uploads_dir: Path) -> Path:
@@ -3770,17 +3897,7 @@ def _clip_original(path: Path) -> Path:
     with exactly one `<stem>.<video ext>` sibling, that sibling is the
     original. Anything else returns `path` itself: a master whose original is
     gone is still the only copy of that footage."""
-    m = _NORMALIZED_MASTER_RE.match(path.name)
-    if not m:
-        return path
-    stem = m.group("stem")
-    candidates = [
-        p for p in path.parent.iterdir()
-        if p.name.startswith(stem + ".")
-        and p.name[len(stem):].lower() in _CLIP_EXTENSIONS
-        and p.is_file()
-    ]
-    return candidates[0] if len(candidates) == 1 else path
+    return Path(original_of(str(path)))
 
 
 def _preserve_path(raw, project_dir_resolved: Path, uploads_dir: Path,
@@ -4617,6 +4734,8 @@ async def save_project(project_id: str, response: Response, body: dict = Body(..
         # typed space for the U+202F in a screen recording's name) or Unicode form, saves that file's real name.
         # Before every check, so they see the document as it will be written. Stat calls only.
         src_warnings = _match_item_srcs(merged, existing, project_dir) if "tracks" in body else []
+        if "tracks" in body or "sources" in body:
+            _follow_converted_srcs(merged, existing)
         # §477: a stale or unread field refuses the whole save here, before anything is
         # merged or written. None (and no answer headers) unless the app switched it on.
         # (`body` without its report keys: check_save never counts them as fields either.)
@@ -4767,6 +4886,23 @@ def _match_item_srcs(merged: dict, existing: dict, project_dir: Path) -> list:
                 warnings.append(f"{item.get('id')}: no file at {src}, and several match once spaces are read alike ("
                                 + ", ".join(os.path.basename(h) for h in hits) + "); saved as written, so set it to one")
     return warnings
+
+
+def _follow_converted_srcs(merged: dict, existing: dict) -> None:
+    """Point each new or changed video item that plays a clip's original at the converted file the project has that clip
+    on by now, in place. A save made from an answer older than the conversion (a clip dropped the moment its import was
+    done, a path an agent remembers, an undo) would else put the original back beside it, and one clip would be two
+    files to everything that matches an item to its source."""
+    def clips(project):
+        return [(item, (item.get("id"), item["src"])) for item in _look_migration_items(project) if isinstance(item["src"], str)]
+
+    before = {key for _item, key in clips(existing)}
+    converted = {stem: src for _id, src in before if (stem := source_stem(src))}
+    for item, key in clips(merged):
+        path = converted.get(os.path.splitext(item["src"])[0]) if key not in before else None
+        if path and os.path.isfile(path) and original_of(path) == item["src"]:
+            item["src"] = path
+            item.pop(BACKGROUND_NORMALIZE_KEY, None)
 
 
 @router.get("/projects/{project_id}/generated")
@@ -5559,12 +5695,20 @@ async def ingest_project_source(
     project_dir: Path = Depends(get_project_dir),
 ):
     """Kick a detached footage-ingest job: stage (or adopt in place if already
-    staged — see lib/ingest.py's in-project guard), probe, normalize to the
-    project's color space, and proxy a new source video, then append it to
-    project["sources"]. Modeled on the async caption-job pattern (_CaptionJob /
-    _run_caption_detached above). Clients poll
+    staged — see lib/ingest.py's in-project guard) and probe a new source video,
+    append it to project["sources"], then queue its proxy and, behind it, its
+    conversion to the project's color space. Modeled on the async caption-job
+    pattern (_CaptionJob / _run_caption_detached above). Clients poll
     GET .../sources/status/{job_id} to follow progress and pick up the
     appended clip or error once terminal.
+
+    A clip that is owed a conversion is appended on the file as it came, with
+    `normalizeInBackground: true`. When the conversion lands, `src` moves to the
+    converted file in `sources` and in every item on the clip (an SDR clip in an
+    HDR project keeps `src` and gets `normalizedSrc`) and the key goes. So a
+    client that wants the entry later finds it by `result.id`, not by
+    `result.src`. A project whose `settings.normalize` names a mode has the clip
+    converted before it is appended.
 
     Body: {"path": "<absolute path to a readable video file>", "provenance"?:
     {kind, ...}}. The path is typically one just staged via POST /upload-asset
@@ -5594,7 +5738,8 @@ async def ingest_project_source(
     except Exception:
         raise not_found("project_not_found", f"project.json for {project_id} not found")
 
-    color_space = (project.get("settings") or {}).get("colorSpace")
+    settings = project.get("settings") or {}
+    color_space = settings.get("colorSpace")
     if not color_space:
         raise bad_request("no_color_space", "Project has no settings.colorSpace")
 
@@ -5604,7 +5749,7 @@ async def ingest_project_source(
     _ingest_jobs[job_id] = job
     task = asyncio.create_task(
         _run_ingest_detached(project_id, project_dir, path, color_space, broadcaster, job,
-                             provenance_entry=entry)
+                             provenance_entry=entry, convert_later=settings.get("normalize") is None)
     )
     job.path, job.task = path, task
     _ingest_task_refs.add(task)
