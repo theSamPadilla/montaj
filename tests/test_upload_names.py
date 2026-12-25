@@ -97,9 +97,9 @@ def test_a_video_dropped_into_a_project_gets_a_stem_of_its_own(client, ws):
     proj.mkdir()
     (proj / "project.json").write_text(json.dumps({"id": "p-up"}))
     names = []
-    for raw in ("harbour.mov", "harbour.mp4", "harbour.MP4", "harbour.jpg"):
+    for raw in ("harbour.mov", "harbour.mp4", "harbour.MP4", "harbour.jpg", "harbour_normalized_sdr_bt709.mp4"):
         r = client.post("/api/projects/p-up/upload-asset", files={"file": (raw, raw.encode())})
         assert r.status_code == 200, r.text
         assert open(r.json()["path"], "rb").read() == raw.encode()
         names.append(os.path.basename(r.json()["path"]))
-    assert names == ["harbour.mov", "harbour_1.mp4", "harbour_2.MP4", "harbour.jpg"]
+    assert names == ["harbour.mov", "harbour_1.mp4", "harbour_2.MP4", "harbour.jpg", "harbour_normalized_sdr_bt709_1.mp4"]

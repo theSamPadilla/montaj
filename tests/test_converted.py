@@ -109,6 +109,12 @@ def test_the_transcript_outlives_its_source(tmp_path):
         "harbour.json", "harbour.srt", "harbour.jpg", "harbour.wav", "harbour_roll.mov", "harbour_clip2.mov",
         "harbour2.mov", "old harbour.mov", "harbour_roll_normalized_sdr_bt709.mp4", "harbour.mov.part")),
     ("harbour.mov", "harbour.jpg", False, False),
+    ("harbour.mov", "harbour_normalized_sdr_bt709.mp4", True, False),       # the clip beside it is converted onto that name
+    ("Harbour.MOV", "harbour_normalized_hdr_hlg.mov", True, False),
+    ("harbour.mov", "harbour_proxy_hlg_h264.mp4", True, False),
+    *(("harbour.mov", n, False, False) for n in (
+        "harbour_normalized_sdr_bt709_cut.mp4", "harbour_normalized.mp4", "harbour_roll_normalized_sdr_bt709.mp4", "harbour_roll_proxy_hlg_h264.mp4")),
+    ("harbour.wav", "harbour_normalized_sdr_bt709.mp4", False, False),      # no clip, so nothing is converted
 ])
 def test_a_stem_belongs_to_one_clip(tmp_path, beside, name, for_a_new_file, for_one_in_place):
     (tmp_path / beside).touch()

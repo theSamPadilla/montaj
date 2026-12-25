@@ -43,10 +43,11 @@ def clips_named(stem: str) -> list[str]:
 
 
 def stem_is_taken(folder, name: str, in_place: bool = False) -> bool:
-    """Whether a video named `name` would share its stem with one in `folder`, or with a file made from one that is gone.
-    Converted files and previews are named after the stem alone, so `a.mp4` beside `a.mov` would show, and write over,
-    the ones of `a.mov`. What lies there for a clip (`a.json`, `a.srt`) is no other clip. `in_place`: `name` is in the
-    folder already, and what was made from its stem may be its own."""
+    """Whether a video named `name` would share its stem with one in `folder`, or with a file made from one: now, from
+    one that is gone, or later. Converted files and previews are named after the stem alone, so `a.mp4` beside `a.mov`
+    would show, and write over, the ones of `a.mov`, and `a_normalized_sdr_bt709.mp4` would be written over once `a.mov`
+    is converted. What lies there for a clip (`a.json`, `a.srt`) is no other clip. `in_place`: `name` is in the folder
+    already, and what was made from its stem may be its own."""
     def parts(n):       # names that differ in case, or in how an accent is written, are one file on macOS
         return os.path.splitext(unicodedata.normalize("NFC", n).casefold())
 
@@ -57,10 +58,11 @@ def stem_is_taken(folder, name: str, in_place: bool = False) -> bool:
         held = [parts(n) for n in os.listdir(folder)]
     except OSError:
         return False
-    clips = sum(s == stem and e in CLIP_EXTENSIONS for s, e in held)
+    clips = [s for s, e in held if e in CLIP_EXTENSIONS]
     if in_place:
-        return clips > 1
-    return clips > 0 or any(s.startswith((f"{stem}_normalized_", f"{stem}_proxy_")) for s, _ in held)
+        return clips.count(stem) > 1
+    made_from = source_stem(f"{stem}.mp4") or stem.rpartition("_proxy_")[0]
+    return stem in clips or made_from in clips or any(s.startswith((f"{stem}_normalized_", f"{stem}_proxy_")) for s, _ in held)
 
 
 def original_of(path: str) -> str:

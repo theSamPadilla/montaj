@@ -25,13 +25,14 @@
  *
  * WHY THE JOB RESULT'S `src` IS THE ONLY ONE USED:
  * `POST /projects/:id/sources` (serve/routes/projects.py,
- * `_run_ingest_detached`) probes and colour-normalizes the file INLINE
- * before it ever appends anything to `project.sources` — normalization can
- * rewrite `src` to point at a new file entirely. The upload path this hook
- * hands to `ingestSource` is therefore never the right `src` for a placed
- * clip; only `status.result.src`, read back after the job reports `done`, is
- * trustworthy. This is exactly why placement waits for the job instead of
- * placing something optimistically from the upload.
+ * `_run_ingest_detached`) stores and probes the file before it appends
+ * anything to `project.sources`, and `src` can name another file than the
+ * upload path this hook hands to `ingestSource`: only `status.result.src`,
+ * read back after the job reports `done`, is the one to place. A clip still
+ * to be converted to the project's colour space (`normalizeInBackground`) is
+ * placed on that file too. serve moves its `src` onto the converted one
+ * later, in `sources` and on every item, so nothing may look a clip up by
+ * the `src` it was placed with; its `id` stays.
  *
  * THE SSE RACE (see `commitIngestedClip` below):
  * The same server call that finishes the job also appends the clip to
