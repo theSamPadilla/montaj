@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 
 from lib import web_image
+from lib.clone import clone_over
 from lib.common import ffmpeg_bin
 from lib.converted import stem_is_taken
 from lib.disk_space import is_disk_full, remove_partial
@@ -76,6 +77,9 @@ async def save_upload(file: UploadFile, dest_dir: Path) -> Path:
             counter += 1
     try:
         with f:
+            # A big body lies in a temp file already. Where the disk can clone, it isn't written a second time.
+            if getattr(file.file, "_rolled", False) and await asyncio.to_thread(clone_over, file.file, file.size, dest):
+                return dest
             while chunk := await file.read(1024 * 1024):  # 1 MB chunks
                 f.write(chunk)
     except OSError as e:

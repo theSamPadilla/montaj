@@ -15,12 +15,15 @@ import types
 from pathlib import Path
 
 import pytest
+from starlette.testclient import TestClient
 
 import lib.clone as clone
 import lib.disk_space as disk_space
 import lib.ingest as ingest_mod
 import project.init as init_mod
+import serve.routes.files as files_mod
 import serve.save_media as save_media
+from serve.server import app
 
 on_a_mac = pytest.mark.skipif(sys.platform != "darwin", reason="clonefile is macOS only")
 
@@ -400,3 +403,130 @@ def test_a_creation_that_fails_after_the_clone_leaves_the_upload(ws, cloning, co
         _create(monkeypatch, upload)
     assert there == [1, 2] and cloning.made == 1 and copies == [], "the project had it"
     assert upload.read_bytes() == b"the only one" and _projects(ws) == []
+
+
+# --- an upload: the framework has it in a temp file without a name ----------------------------------------------------
+
+MB = 1 << 20
+
+
+@pytest.fixture
+def client(ws):
+    with TestClient(app, raise_server_exceptions=False) as c:
+        yield c
+
+
+@pytest.fixture
+def writes(monkeypatch):
+    """How often an upload's file is written to by the route itself."""
+    made = []
+
+    class Counted:
+        def __init__(self, f):
+            self.f = f
+
+        def write(self, data):
+            made.append(len(data))
+            return self.f.write(data)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.f.close()
+    monkeypatch.setattr(files_mod, "open", lambda path, mode: Counted(open(path, mode)), raising=False)
+    return made
+
+
+not_on_windows = pytest.mark.skipif(os.name == "nt", reason="no clones there, and an open file cannot be replaced")
+
+
+@pytest.fixture(params=[pytest.param("stand-in", marks=not_on_windows), pytest.param("fclonefileat", marks=on_a_mac)])
+def cloning_open_files(request, monkeypatch):
+    made, real = [], clone._try_clone_open
+
+    def try_clone_open(fd, dest):
+        if request.param == "stand-in":
+            size = os.fstat(fd).st_size
+            with open(dest, "xb") as f:
+                f.write(_read_all(fd, size))
+            os.chmod(dest, 0o600)
+        elif not real(fd, dest):
+            return False
+        made.append(dest)
+        return True
+    monkeypatch.setattr(clone, "_try_clone_open", try_clone_open)
+    if request.param == "stand-in":
+        monkeypatch.setattr(clone, "_clonefile_fn", lambda: _Clones())
+    return made
+
+
+def _read_all(fd, size):
+    at = os.lseek(fd, 0, os.SEEK_CUR)
+    os.lseek(fd, 0, os.SEEK_SET)
+    body = b""
+    while len(body) < size:
+        body += os.read(fd, size - len(body))
+    os.lseek(fd, at, os.SEEK_SET)
+    return body
+
+
+def _upload(client, body, name="clip.mov", to="/api/upload"):
+    r = client.post(to, files={"file": (name, body)})
+    assert r.status_code == 200, r.text
+    return Path(r.json()["path"])
+
+
+@pytest.mark.parametrize("size, cloned", [(0, 0), (5, 0), (MB, 0), (MB + 1, 1), (3 * MB + 7, 1)])
+def test_a_big_upload_is_not_written_a_second_time(ws, client, cloning_open_files, writes, size, cloned):
+    body = os.urandom(size)
+    path = _upload(client, body)
+    assert path.read_bytes() == body and path == ws / "_uploads" / "clip.mov"
+    assert len(cloning_open_files) == cloned and sum(writes) == size * (1 - cloned)
+    plain = ws / "plain"
+    plain.write_bytes(b"")
+    assert path.stat().st_mode == plain.stat().st_mode and path.stat().st_nlink == 1
+    assert abs(path.stat().st_mtime - time.time()) < 60
+    assert os.listdir(ws / "_uploads") == ["clip.mov"]
+
+
+def test_a_clip_dropped_into_a_project_neither(ws, client, cloning_open_files, writes):
+    (ws / "p").mkdir()
+    (ws / "p" / "project.json").write_text('{"id": "p-1", "version": "0.2", "tracks": []}')
+    body = os.urandom(2 * MB)
+    paths = [_upload(client, body, to="/api/projects/p-1/upload-asset") for _ in range(2)]
+    assert [p.name for p in paths] == ["clip.mov", "clip_1.mov"] and all(p.read_bytes() == body for p in paths)
+    assert len(cloning_open_files) == 2 and writes == []
+    assert sorted(os.listdir(ws / "p")) == ["clip.mov", "clip_1.mov", "project.json"]
+
+
+@pytest.mark.parametrize("how", ["no clones here", "it fails", "it is too short", "it cannot take its place"])
+def test_an_upload_that_cannot_be_cloned_is_written_as_before(ws, client, writes, monkeypatch, how):
+    def try_clone_open(fd, dest):
+        if how == "it fails":
+            return False
+        Path(dest).write_bytes(b"short" if how == "it is too short" else _read_all(fd, os.fstat(fd).st_size))
+        return True
+
+    def no(*_a):
+        raise PermissionError(errno.EPERM, "no")
+    monkeypatch.setattr(clone, "_clonefile_fn", lambda: None if how == "no clones here" else _Clones())
+    monkeypatch.setattr(clone, "_try_clone_open", try_clone_open)
+    if how == "it cannot take its place":
+        monkeypatch.setattr(clone, "os", types.SimpleNamespace(**{**vars(os), "replace": no}))
+    body = os.urandom(2 * MB + 3)
+    path = _upload(client, body)
+    assert path.read_bytes() == body and sum(writes) == len(body)
+    assert os.listdir(ws / "_uploads") == ["clip.mov"]
+
+
+def test_uploads_of_one_name_at_once_each_get_a_file(ws, client, cloning_open_files):
+    bodies = [bytes([i]) * (MB + 1 + i) for i in range(8)]
+    made = {}
+    threads = [threading.Thread(target=lambda b=b: made.__setitem__(b[:1], _upload(client, b))) for b in bodies]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert len(set(made.values())) == 8 and len(cloning_open_files) == 8
+    assert all(made[b[:1]].read_bytes() == b for b in bodies) and len(os.listdir(ws / "_uploads")) == 8

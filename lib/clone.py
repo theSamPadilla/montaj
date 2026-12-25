@@ -145,3 +145,30 @@ def can_clone(src: str, folder: str, finished: bool = False) -> bool:
         return False
     finally:
         remove_partial(trial)
+
+
+def _try_clone_open(fd: int, dest: str) -> bool:
+    """`try_clone` for the file open as *fd*, which may have no name (fclonefileat(2))."""
+    import ctypes
+    fn = ctypes.CDLL(None).fclonefileat
+    fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    return fn(fd, -2, os.fsencode(dest), 0) == 0  # -2: AT_FDCWD
+
+
+def clone_over(file, size: int, dest: str) -> bool:
+    """Clone the open *file*, *size* bytes long, into the place of *dest*, a new
+    file of the caller's, in one step. False, with *dest* as it was, where that
+    can't be done."""
+    if _clonefile_fn() is None:
+        return False
+    clone = _temp_name(os.path.dirname(dest))
+    try:
+        if not _try_clone_open(file.fileno(), clone) or os.path.getsize(clone) != size:
+            return False
+        os.chmod(clone, stat.S_IMODE(os.stat(dest).st_mode))  # a temp file is its owner's only
+        os.replace(clone, dest)
+        return True
+    except OSError:
+        return False
+    finally:
+        remove_partial(clone)
