@@ -213,6 +213,8 @@ const SHORT_EDGE_TARGET = 1080
  *    entries hold a crop cut in the item's source size.
  * 30: a video's `fit` is honoured (§669); 29's entries hold such a clip
  *    contained.
+ * 31: each page of a sheet has a window of its own; 30's entries can hold an
+ *    overlay half drawn, from a page behind another.
  *
  * PV49 (the `.inputs.json` manifest, see "Input manifests" below) needs no
  * bump of its own: a cached PNG with no manifest is a miss, which already
@@ -220,7 +222,7 @@ const SHORT_EDGE_TARGET = 1080
  * its own, as its note says; the two do not depend on each other. A further
  * bump would only rekey what this build writes, for no pixel change.
  */
-const SAMPLE_CACHE_VERSION = 30
+const SAMPLE_CACHE_VERSION = 31
 
 // The still's composite canvas (`format=rgba`), which a blend mode converts from and back to.
 const SAMPLE_CANVAS_PIX_FMT = 'rgba'
@@ -237,7 +239,7 @@ export const SERVE_MIN_PER_LANE = 4
 export const SESSION_FRAME_TIMEOUT_MS = 60_000
 // PL89f: the longest a session's close waits on one page or browser (then the browser is killed).
 export const SESSION_CLOSE_CAP_MS = 10_000
-// How long after a page has loaded Chrome says that its network is idle when nothing wakes the page (windowFor).
+// How long a page beside another waits after it has loaded: the longest Chrome takes to call one alone idle (windowFor).
 const ALONE_IDLE_MS = 2000
 // PL89c: a sheet's frames run in up to this many lanes side by side, each its own session (its own browser, so its own
 // front page): 17 and 19 times over 12 overlays and a 3D took about 130 s each in one session.
@@ -697,8 +699,9 @@ export function createSampleSession({ maxPages = SESSION_MAX_PAGES, closeCapMs =
      * never returns, and one that loads there can be ready 20 s late.
      *
      * Chrome looks whether the network is idle when the page has a task, else after 2 s. Windows of one browser give each
-     * other tasks as they open, close and come to the front, so beside another a page's `networkidle0` waits out the 2 s
-     * that it takes alone: an overlay that goes on by itself (a timer) is never drawn earlier.
+     * other tasks as they open, close and come to the front, so beside another a page's `networkidle0` waits out those 2 s:
+     * an overlay that goes on by itself (a timer) is never drawn earlier than alone. On a Mac one alone is ready after 0.6
+     * to 0.8 s, so new pages beside each other start about 1.3 s later there.
      */
     async windowFor(key, launch) {
       const browser = await this.browserFor(key, launch)
