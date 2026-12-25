@@ -3,6 +3,7 @@ import asyncio
 import json
 import math
 import os
+import platform
 import sys
 from pathlib import Path
 
@@ -945,7 +946,11 @@ def _normalize_sync(input_path: str, color_space: str, explicit_out: str | None,
 
 def _behind_the_steps(cmd: list[str]) -> tuple[list[str], dict]:
     """The priority of a background conversion: below the steps, which run at 10 (playback_gate.NICE_LEVEL). Nobody waits
-    for it, and at the same priority it makes a Whisper that has only the processor, as on any PC, up to 5 times as slow."""
+    for it, and at the same priority it makes a Whisper that has only the processor, as on any PC, up to 5 times as slow.
+    macOS gives niceness little weight: there an Intel Mac, whose Whisper has only the processor too, needs the system's
+    background class. On an Apple chip that class would leave the conversion the slow cores only."""
+    if sys.platform == "darwin" and platform.machine() == "x86_64":
+        return ["/usr/sbin/taskpolicy", "-b", *cmd], {}
     return _low_priority(cmd, 19)
 
 

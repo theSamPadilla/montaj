@@ -6,15 +6,17 @@ unchanged. Real ffmpeg, tiny clips.
 """
 import asyncio
 import json
+import platform
 import shutil
 import subprocess
+import sys
 
 import pytest
 
 import lib.normalize as nm
-from serve.audio_conform import _low_priority
+from serve import audio_conform
 from serve.jobs import create_job, get_job
-from serve.routes.steps import _normalize_sync, run_normalize_job
+from serve.routes.steps import _behind_the_steps, _normalize_sync, run_normalize_job
 
 from tests.conftest import HAS_FFMPEG  # the ffmpeg the code runs (PV52)
 
@@ -69,6 +71,20 @@ def test_a_background_conversion_runs_below_the_steps_and_one_that_is_waited_for
     assert _normalize_sync(str(src), "hdr_hlg", str(tmp_path / "waited_for.mp4"))["skipped"] is False
 
     (behind, behind_kw), (waited_for, waited_for_kw) = ran
-    prefix, kw = _low_priority([], 19)      # POSIX: nice -n 19; Windows: below normal, where the steps are normal
+    prefix, kw = _behind_the_steps([])
     assert behind[:len(prefix) + 1] == [*prefix, nm.ffmpeg_bin()] and kw.items() <= behind_kw.items()
     assert waited_for[0] == nm.ffmpeg_bin() and "creationflags" not in waited_for_kw
+
+
+@pytest.mark.parametrize("system, chip, argv, kw", [
+    ("darwin", "x86_64", ["/usr/sbin/taskpolicy", "-b", "ffmpeg"], {}),         # niceness hardly counts on macOS
+    ("darwin", "arm64", ["/usr/bin/nice", "-n", "19", "ffmpeg"], {}),
+    ("linux", "x86_64", ["/usr/bin/nice", "-n", "19", "ffmpeg"], {}),
+    ("win32", "AMD64", ["ffmpeg"], {"creationflags": 0x4000}),                  # below normal, where the steps are normal
+])
+def test_how_a_background_conversion_stays_below_the_steps(monkeypatch, system, chip, argv, kw):
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(platform, "machine", lambda: chip)
+    monkeypatch.setattr(audio_conform, "_nice_bin", lambda: "/usr/bin/nice")
+    monkeypatch.setattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000, raising=False)
+    assert _behind_the_steps(["ffmpeg"]) == (argv, kw)
