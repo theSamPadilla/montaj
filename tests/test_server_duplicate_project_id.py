@@ -12,6 +12,8 @@ every folder. `GET /projects` flags the colliding ids. A nested snapshot
 """
 import asyncio
 import json
+import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -112,6 +114,29 @@ def test_sentinel_clears_when_the_duplicate_is_resolved(tmp_path):
     # Resolve the collision by removing the copy's project.json.
     (copy / "project.json").unlink()
     assert sc.find_project_dir(tmp_path, "dup-1") == a
+
+
+@pytest.mark.parametrize("way_out", ["an id of its own", "deleted", "moved away"])
+def test_a_duplicate_is_refused_from_remembered_ids_and_the_id_works_again_after(tmp_path, monkeypatch, way_out):
+    # Both files' ids are remembered with their stat here, so neither the refusal nor its end comes from a fresh read.
+    monkeypatch.setattr(sc, "_SETTLED_NS", -10**9)
+    sc._project_dir_cache.clear()
+    ws = tmp_path / "ws"
+    a = _project(ws, "orig", "dup-1")
+    copy = _project(ws, "copy", "dup-1")
+    for _ in range(3):   # the scan, then hits
+        with pytest.raises(sc.DuplicateProjectId) as exc:
+            sc.find_project_dir(ws, "dup-1")
+        assert sorted(exc.value.dirs) == sorted([a, copy])
+    time.sleep(0.02)     # past one tick of the file system's clock
+    if way_out == "an id of its own":
+        _project(ws, "copy", "dup-2")   # written in place, the same length
+    elif way_out == "deleted":
+        shutil.rmtree(copy)
+    else:
+        copy.rename(tmp_path / "copy")
+    assert sc.find_project_dir(ws, "dup-1") == a
+    assert sc.find_project_dir(ws, "dup-2") == (copy if way_out == "an id of its own" else None)
 
 
 # ---------------------------------------------------------------------------
