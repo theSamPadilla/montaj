@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from lib import converted, speech_text  # noqa: E402
+from lib import converted, speech_text, speech_units  # noqa: E402
 from lib.look import MASTER_LOOK  # noqa: E402
 from lib.normalize import normalized_output_path  # noqa: E402
 from lib.speech_lines import sidecar_for  # noqa: E402
@@ -62,6 +62,32 @@ def test_two_clips_of_one_name_leave_it_open_whose_transcript_it_is(tmp_path):
         (tmp_path / n).touch()
     words(tmp_path / "talk.json")
     assert converted.original_of(out) == out and sidecar_for({"src": out}) is None
+
+
+@pytest.mark.parametrize("block, heard", [(None, False), ({"by": "runs", "input": "file"}, False), ({"input": "spec"}, True)])
+def test_which_transcripts_of_its_source_do_for_a_clip_without_one(tmp_path, block, heard):
+    """A person's own and one by runs do. Every step that asks for the missing ones hears the clip otherwise, `place` too."""
+    clip = str(tmp_path / "talk_normalized_sdr_bt709.mp4")
+    words(tmp_path / "talk.json")
+    if block:
+        (tmp_path / "talk.json").write_text(json.dumps({**json.loads((tmp_path / "talk.json").read_text()), "montaj": block}))
+    before, calls = (tmp_path / "talk.json").read_bytes(), []
+
+    def transcribe(src, prefix, model, language):
+        calls.append(src)
+        words(Path(prefix + ".json"), "its own")
+
+    project = {"tracks": [{"id": "t", "items": [{"id": i, "type": "video", "src": clip, "start": 0, "end": 1} for i in ("a", "b")]}]}
+    done, failed, warnings = speech_units.transcribe_missing(project, "t", str(tmp_path / "project.json"), str(tmp_path), "m", "en", transcribe)
+    assert calls == [clip] * heard and done == ["a", "b"] * heard and not failed and not warnings
+    assert (tmp_path / "talk.json").read_bytes() == before
+    assert sidecar_for({"src": clip}) == str(tmp_path / ("talk_normalized_sdr_bt709.json" if heard else "talk.json"))
+
+
+def test_a_length_that_cannot_be_read_leaves_the_name_to_decide(tmp_path):
+    clip, source = tmp_path / "talk_normalized_sdr_bt709.mp4", tmp_path / "talk.mov"
+    clip.touch(), source.write_text("no clip")
+    assert converted.is_as_long(str(clip), str(source)) and converted.is_as_long(str(clip), str(tmp_path / "gone.mov"))
 
 
 def test_the_transcript_outlives_its_source(tmp_path):
