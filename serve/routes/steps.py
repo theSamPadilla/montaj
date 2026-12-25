@@ -20,7 +20,7 @@ from serve.common import (
     lands_on_project_file,
     resolve_workspace,
     run_subprocess,
-    not_found, bad_request, server_error,
+    not_found, bad_request, server_error, json_answer,
 )
 from serve.jobs import create_job, set_done, set_error, get_job
 from serve.out_guard import check_route_out, check_step_out
@@ -732,7 +732,8 @@ async def _execute_step(name: str, schema: dict, py_path: Path, body: dict, *, t
             err = json.loads(_scrub_secrets(json.dumps(err), secret_values))
         raise HTTPException(500, detail=err)
 
-    result = wrap_output(stdout_text, schema)
+    # In a thread: an answer can be megabytes (a long recording's waveform is a million numbers).
+    result = await asyncio.to_thread(wrap_output, stdout_text, schema)
     if resolved_out and isinstance(result, dict):
         result.setdefault("out", resolved_out)
     # In a thread: the record is written under the project lock, which blocks.
@@ -851,8 +852,8 @@ async def run_step(name: str, body: dict = Body(default={}), request: Request = 
     is_async = bool(body.pop("_async", False))
     broadcaster = getattr(request.app.state, "broadcaster", None) if request is not None else None
     if not is_async:
-        return await _execute_step(name, schema, py_path, body,
-                                   queue_proxies=True, broadcaster=broadcaster)
+        return await json_answer(await _execute_step(name, schema, py_path, body,
+                                                     queue_proxies=True, broadcaster=broadcaster))
 
     # The job records the step by the route's own name, never anything in the
     # body, and only as itself when it is the native step (job_step_name).
@@ -868,7 +869,7 @@ async def get_step_job(job_id: str):
     job = get_job(job_id)
     if job is None:
         raise not_found("job_not_found", f"Job '{job_id}' not found. Montaj may have restarted: check whether the step's output is there before running it again.")
-    return job
+    return await json_answer(job) if job["status"] == "done" else job
 
 
 def _scrub_secrets(text: str, secrets: list[str]) -> str:
