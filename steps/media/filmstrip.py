@@ -438,7 +438,9 @@ KEEP_STRIPS = 200
 KEEP_STRIP_AGE_S = 14 * 24 * 3600
 _KEY_DIR = re.compile(r"^[0-9a-f]{64}$")
 _TEMP_DIR = re.compile(r"^(?:%s|%s)[a-z0-9_]{8}$" % (re.escape(WORK_PREFIX), STALE_PREFIX))        # as mkdtemp names them
-_STRIP_FILE = re.compile(r"^(?:sheet_\d{2,}\.(?:jpg|png)|t_\d{4,}\.png|(?:index|imports)\.json(?:\.\d+\.tmp)?)$")
+# The last three are what Finder and Explorer leave in a folder somebody looked into.
+_STRIP_FILE = re.compile(r"^(?:sheet_\d{2,}\.(?:jpg|png)|t_\d{4,}\.png|(?:index|imports)\.json(?:\.\d+\.tmp)?"
+                         r"|\.DS_Store|Thumbs\.db|desktop\.ini)$")
 
 
 def _is_ours(out_dir: str, name: str) -> bool:
