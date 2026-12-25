@@ -334,8 +334,10 @@ def test_lazy_hdr_into_sdr_proxy_tonemaps_no_transcode(tmp_path, monkeypatch):
     monkeypatch.setattr(ing, "normalize", fail_normalize)
     monkeypatch.setattr(ing, "make_proxy", fake_make_proxy)
 
-    clip = ingest_source(str(proj), str(src), "sdr_bt709", "lazy")
+    probed = []
+    clip = ingest_source(str(proj), str(src), "sdr_bt709", "lazy", on_probe=probed.append)
 
+    assert probed == [info]
     staged = str(proj / "hdr.mov")
     assert clip["src"] == staged  # unchanged — no transcode
     assert len(proxy_calls) == 1

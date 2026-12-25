@@ -91,6 +91,7 @@ def ingest_source(
     proxy: bool = True,
     clip_id: str | None = None,
     should_stop=None,
+    on_probe=None,
 ) -> dict:
     """Ingest one source video into an initialized project; return its clip dict.
 
@@ -113,6 +114,8 @@ def ingest_source(
         OMITTED entirely so the caller (e.g. the add-clip route) assigns the
         final id when appending to ``project["sources"]`` — this keeps id
         allocation the caller's responsibility, exactly as init owns ``clip-<i>``.
+      on_probe: called with probe_video's answer for the staged file (None for
+        one that isn't video), so a caller that needs it doesn't ask again.
 
     Returns a clip dict of the same shape init writes, plus source dimensions:
         {"id"?, "type": "video" (or "audio" for an audio file), "src", "start": 0.0, "end": 0.0,
@@ -130,6 +133,8 @@ def ingest_source(
 
     staged_src = os.path.abspath(_stage_into_project(os.path.abspath(src_path), project_dir, "clip"))
     info = probe_video(staged_src)
+    if on_probe is not None:
+        on_probe(info)
 
     clip: dict = {}
     if clip_id is not None:

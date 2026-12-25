@@ -30,12 +30,14 @@ SDR = "sdr_bt709"
 @pytest.fixture
 def ingests(monkeypatch, probes):  # noqa: F811
     """lib.ingest.ingest_source without ffmpeg, and the mode of each call. Every file is an HLG clip nobody converted
-    yet (`probes`); "eager" converts it before it answers, as the real one does."""
+    yet (`probes`); "eager" converts it before it answers, as the real one does. Its own probe isn't in the count."""
     probes["transfer"] = "arib-std-b67"
     modes = []
 
-    def ingest(project_dir, path, color_space, mode="eager", *, proxy=True, should_stop=None):
+    def ingest(project_dir, path, color_space, mode="eager", *, proxy=True, should_stop=None, on_probe=None):
         modes.append(mode)
+        if on_probe is not None:
+            on_probe({"color_transfer": probes["transfer"], "codec": "h264", "pix_fmt": "yuv420p"})
         src = str(path)
         if mode == "eager":
             src = _swapped(Path(path), color_space)
@@ -150,6 +152,7 @@ def test_a_clip_that_fits_the_project_is_not_marked(project, encodes, ingests, p
     assert BACKGROUND_NORMALIZE_KEY not in clip
     assert _source(project, clip)["src"] == str(path)
     assert encodes.normalize == []
+    assert probes["count"] == 0, "the import has probed it, nobody asks again"
 
 
 def test_an_sdr_clip_in_an_hdr_project_keeps_its_file(workspace, encodes, ingests, probes):  # noqa: F811

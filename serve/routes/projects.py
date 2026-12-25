@@ -577,8 +577,9 @@ async def _record_source_provenance(project_dir, clip: dict, entry: dict, log) -
 def _ingest_as_it_came(project_dir: "Path", path: str, color_space: str, should_stop) -> tuple[dict, tuple[str, bool] | None]:
     """The new clip on its own file, probed but not converted, and the conversion it is owed (`_conversion_owed`; None
     when the file fits the project as it is)."""
-    clip = ingest_source(project_dir, path, color_space, "lazy", proxy=False, should_stop=should_stop)
-    return clip, _conversion_owed(clip["src"], color_space) if clip.get("type") == "video" else None
+    probed = []
+    clip = ingest_source(project_dir, path, color_space, "lazy", proxy=False, should_stop=should_stop, on_probe=probed.append)
+    return clip, _conversion_owed(clip["src"], color_space, *probed) if clip.get("type") == "video" else None
 
 
 async def _run_ingest_detached(
@@ -2799,16 +2800,16 @@ def _is_fresh(out: str, src: str) -> bool:
         return False
 
 
-def _conversion_owed(src: str, color_space: str) -> tuple[str, bool] | None:
+def _conversion_owed(src: str, color_space: str, info: dict | None = None) -> tuple[str, bool] | None:
     """The converted output `src` needs in a `color_space` project and whether
     it is an SDR source into an HDR project, or None when it needs none (or
-    can't be read — export will try again, and report it). Probes: call it off
-    the event loop."""
+    can't be read — export will try again, and report it). Probes, unless the
+    caller has (`info`): call it off the event loop."""
     from lib.normalize import is_normalized, normalized_output_path, probe_video
     from lib.types.colorspace import detect_from_transfer, is_hdr
 
     try:
-        info = probe_video(src)
+        info = info or probe_video(src)
         if info is None or is_normalized(src, info, color_space):
             return None
         tonemapped = is_hdr(detect_from_transfer(info.get("color_transfer"))) \
