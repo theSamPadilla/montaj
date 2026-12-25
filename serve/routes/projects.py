@@ -138,7 +138,7 @@ class _RenderJob:
     to completion independent of any client connection — a dropped SSE (e.g. the
     Cloudflare tunnel's ~100s wall on a multi-minute render, or a closed tab) must
     NOT abort it. An explicit stop goes through POST /render/cancel."""
-    __slots__ = ("lines", "status", "result", "phase", "baked", "bake_left")
+    __slots__ = ("lines", "status", "result", "phase", "baked", "bake_left", "unconverted")
 
     def __init__(self) -> None:
         self.lines: list[str] = []      # accumulated stderr log lines
@@ -148,6 +148,7 @@ class _RenderJob:
         # §737: the bake counter's latest readings (_note_bake_reading), for render_status.
         self.baked: dict | None = None      # {"done", "total", "at"}: the last `baked n/total frames` line
         self.bake_left: dict | None = None  # {"sec", "at"}: the last `bake left <s> s` line
+        self.unconverted: list[str] = []    # the clips whose conversion failed, shown as they are (_note_unconverted)
 
 
 _BAKED_RE = re.compile(r"\bbaked (\d+)/(\d+) frames\b")
@@ -169,6 +170,19 @@ def _note_bake_reading(job: "_RenderJob", line: str, now_ms: int) -> None:
     m = _BAKE_LEFT_RE.search(line)
     if m:
         job.bake_left = {"sec": int(m.group(1)), "at": now_ms}
+
+
+_UNCONVERTED_RE = re.compile(r"\bexported unconverted: (\[.*\])$")
+
+
+def _note_unconverted(job: "_RenderJob", line: str) -> None:
+    """Keep the clips render.js could not convert, from its line at the export's end."""
+    m = _UNCONVERTED_RE.search(line)
+    if m:
+        try:
+            job.unconverted = [str(p) for p in json.loads(m.group(1))]
+        except ValueError:
+            pass    # some other line that happens to read like it
 
 
 def _render_phase_for(line: str) -> str | None:
@@ -379,6 +393,7 @@ async def _run_render_detached(project_id: str, cmd: list[str], env: dict,
                 job.lines.append(text)
                 _echo_render_line(project_id, text, echo_state)
                 _note_bake_reading(job, text, int(time.time() * 1000))
+                _note_unconverted(job, text)
                 p = _render_phase_for(text)
                 # sdr_derive is the last phase before done. The SDR rendition
                 # is a compose of its own (PV42), so its "concatenating" line
@@ -6789,6 +6804,9 @@ async def render_status(project_id: str, project_dir: Path = Depends(get_project
         paths = job.result.splitlines() or [job.result]
         out["outputPath"] = paths[0]
         out["outputPaths"] = paths
+        # The clips it shows as they are, because their conversion failed. Once
+        # one of them has been converted after all, this file is out of date.
+        out["unconverted"] = job.unconverted
     elif job.status == "error":
         out["error"] = job.result
         # Without this an agent driving a render remotely sees ONLY

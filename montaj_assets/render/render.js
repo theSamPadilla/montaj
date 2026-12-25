@@ -981,6 +981,10 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
     log('intermediate files cleaned')
   }
 
+  // Read by serve (projects.py _note_unconverted): once such a clip has been
+  // converted after all, this export no longer shows the project as it is.
+  if (unconverted.size) log(`exported unconverted: ${JSON.stringify([...unconverted])}`)
+
   // Step output convention: final path on stdout. --export both emits two files;
   // the master keeps line 1 so every single-path reader (montaj render, Hub,
   // serve's job.result) still sees the same thing it always has, and the SDR
@@ -2917,6 +2921,9 @@ function normalizedMasterCache(out, src, projectColorSpace, tonemapped, { untagg
 // each of them spawned the same encode, to the same file.
 const normalizeInflight = new Map()
 
+/** The clips whose conform failed: this export shows them as they are. */
+export const unconverted = new Set()
+
 /** How long the conform's temporary output may stay the same size before it is called stalled: the conform's own limit
  * (lib/normalize.py). Not less, because a finished file is written once more to put its index first (+faststart), and
  * for a long clip on a slow disk that takes minutes in which it does not grow. */
@@ -3033,6 +3040,7 @@ function runNormalize(src, projectColorSpace, out) {
         // Surface stderr to render's log so the user sees what went wrong.
         log(`normalize of ${basename(src)} failed (${killedFor ? killedFor : signal ? `killed by ${signal}` : `exit ${code}`}); rendering the unconformed source`)
         if (stderr.trim()) log(`normalize stderr: ${ffmpegErrorTail(stderr)}`)
+        unconverted.add(src)
         resolve(src)
         return
       }
@@ -3043,6 +3051,7 @@ function runNormalize(src, projectColorSpace, out) {
     proc.on('error', (err) => {
       clearInterval(timer)
       log(`normalize spawn error: ${err.message}`)
+      unconverted.add(src)
       resolve(src)
     })
   })
