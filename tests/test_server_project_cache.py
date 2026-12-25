@@ -220,10 +220,13 @@ def test_a_project_that_appears_is_found_at_the_next_look(tmp_path, settled):
 # ---------------------------------------------------------------------------
 
 def _move(src: Path, dst: Path):
+    give_up = time.monotonic() + 30
     while True:
         try:
             return src.rename(dst)
         except PermissionError:   # Windows, while a file in the folder is open
+            if time.monotonic() > give_up:
+                raise
             time.sleep(0.001)
 
 
@@ -255,6 +258,8 @@ def test_threads_looking_while_a_folder_moves_away_and_back_get_it_or_nothing(tm
         answers = set()
         while not done.is_set():
             answers.add(sc.find_project_dir(ws, "aaa"))
+            if os.name == "nt":   # eight that never pause always have the file open, and then the folder cannot move
+                time.sleep(0.005)
         return answers
 
     with ThreadPoolExecutor(8) as pool:

@@ -114,7 +114,9 @@ def _project_id_at(pj: Path) -> object:
         known = _id_by_file.get(key)
         if known is not None and known[0] == signature:
             return known[1]
-        pid = json.loads(f.read()).get("id")
+        text = f.read()
+    # Parsed once it is closed: Windows refuses to move or replace a file that is open.
+    pid = json.loads(text).get("id")
     if _HAS_CHANGE_TIME and now - max(st.st_mtime_ns, st.st_ctime_ns) > _SETTLED_NS:
         _id_by_file[key] = (signature, pid)
     return pid
