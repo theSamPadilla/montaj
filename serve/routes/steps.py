@@ -79,9 +79,10 @@ def _step_timeout(schema: dict, body: dict) -> int:
     whisper then fails as the step's structured transcription_timeout, not as
     this 504. A trim-spec input is sized by its source (an upper bound). A step
     may declare a longer ceiling of its own: export_editor renders one movie per
-    overlay, and transcribe goes phrase by phrase, each a whole whisper window
-    whatever its length. Never below STEP_TIMEOUT_S, so MONTAJ_STEP_TIMEOUT still
-    raises every step."""
+    overlay, transcribe goes phrase by phrase, each a whole whisper window
+    whatever its length, and proxy and normalize_window encode a clip, which
+    stops by itself when it stands still (lib/normalize._run_atomic_encode).
+    Never below STEP_TIMEOUT_S, so MONTAJ_STEP_TIMEOUT still raises every step."""
     if schema.get("name") == "kling_generate":
         return max(STEP_TIMEOUT_S, _kling_timeout(body))
     declared = schema.get("timeout_s")
@@ -1069,7 +1070,7 @@ async def proxy_video(body: dict = Body(...), request: Request = None):
 
 async def run_proxy_job(job_id: str, input_path: str, *, out: str, tonemap: bool | None = None) -> None:
     """Drive one proxy encode to completion on `job_id`: resolve the step, decide
-    the tonemap arm, size the timeout, then hand off to `_run_proxy_to_job`.
+    the tonemap arm, then hand off to `_run_proxy_to_job`.
 
     Split out of `proxy_video` so a caller that needs to OWN the scheduling can
     reuse the exact same encode. The project-open look migration
@@ -1101,20 +1102,6 @@ async def run_proxy_job(job_id: str, input_path: str, *, out: str, tonemap: bool
             step_body["input"], graded = await asyncio.to_thread(proxy_source_for, input_path)
             if graded:
                 step_body["tonemap"] = True
-
-        # lib/proxy.py's own timeout (max(900, duration * 2)) is duration-scaled so
-        # a long-form source doesn't get killed mid-encode — but that math only
-        # applies once ffmpeg is already running. The subprocess wrapper here needs
-        # its OWN timeout sized the same way, or run_subprocess kills the encode at
-        # the flat STEP_TIMEOUT_S (900s) regardless. get_duration() can raise
-        # SystemExit (this repo's fail() convention), which a bare `except
-        # Exception` would NOT catch — probe failures degrade to the flat default
-        # instead of taking down the request.
-        from lib.common import get_duration
-        try:
-            proxy_timeout = max(STEP_TIMEOUT_S, int(get_duration(step_body["input"]) * 3))
-        except (Exception, SystemExit):
-            proxy_timeout = STEP_TIMEOUT_S
     except ProbeError as e:
         # The grade is unknown (PV57): no encode, and the job fails with the
         # same named error as the route, naming the file and the reason. A
@@ -1129,4 +1116,4 @@ async def run_proxy_job(job_id: str, input_path: str, *, out: str, tonemap: bool
         set_error(job_id, {"error": "step_failed", "message": str(e)})
         return
 
-    await _run_proxy_to_job(job_id, schema, py_path, step_body, timeout=proxy_timeout)
+    await _run_proxy_to_job(job_id, schema, py_path, step_body, timeout=_step_timeout(schema, step_body))

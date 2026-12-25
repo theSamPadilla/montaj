@@ -6,6 +6,7 @@ long CPU transcription is not killed part-way and a stuck one fails as the
 step's structured transcription_timeout rather than a bare 504.
 """
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -89,6 +90,17 @@ def test_transcribe_has_time_for_a_long_talk_in_short_phrases(duration):
     schema = json.loads((Path(__file__).parent.parent / "steps/speech/transcribe.json").read_text(encoding="utf-8"))
     duration["value"] = 600
     assert steps._step_timeout(schema, {"input": "/talk.mp4"}) == lib_common.WHISPER_PHRASES_BACKSTOP_S > 110 * 37
+
+
+def test_every_step_that_encodes_a_clip_has_time_for_it(monkeypatch):
+    """Such an encode stops itself when it stands still. If serve cut it short, only the step's own process would go,
+    and its ffmpeg would work on for nobody."""
+    encoder = re.compile(r"^from (?:lib\.)?(?:normalize|proxy) import .*\b(?:normalize|normalize_window|make_proxy)\b", re.M)
+    root = Path(__file__).parent.parent / "steps"
+    found = {p.stem: json.loads(p.with_suffix(".json").read_text(encoding="utf-8"))
+             for p in root.rglob("*.py") if encoder.search(p.read_text(encoding="utf-8"))}
+    assert {"normalize_window", "proxy"} <= set(found)
+    assert {name: steps._step_timeout(schema, {}) for name, schema in found.items()} == dict.fromkeys(found, 12 * 3600)
 
 
 @pytest.mark.parametrize("declared", [float("inf"), float("-inf"), float("nan"), 0, -5])

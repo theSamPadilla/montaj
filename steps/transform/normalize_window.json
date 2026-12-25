@@ -1,6 +1,7 @@
 {
   "name": "normalize_window",
   "description": "Normalize a windowed segment [inpoint, outpoint) of a video clip to the project's working color space + codec. Uses input-level fast seek (-ss/-t before -i) so only the requested window is decoded — the output starts at time 0 and is dense-keyframe conformant (same GOP contract as the full normalize step). Handles SDR↔HDR colorspace conversion via zscale when needed.",
+  "timeout_s": 43200,
   "input": {
     "type": "video",
     "description": "Source video file (any codec/color space; probed automatically)"
