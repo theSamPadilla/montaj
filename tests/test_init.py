@@ -824,10 +824,8 @@ def test_init_probe_cache_is_consumed_by_normalize_loop(tmp_path):
     # Per-clip ffprobe call accounting:
     #   - probe_video()       = 3 ffprobe calls (stream info + keyframe interval + rotation)
     #   - get_duration()      = 1 ffprobe call (duration probe after normalize)
-    #   - make_proxy()        = 1 ffprobe call (probe_video()'s info dict carries
-    #                           no duration, so make_proxy's timeout sizing does
-    #                           its own cheap get_duration() — accepted per SP3
-    #                           T1 review rather than reshaping probe_cache)
+    #   - make_proxy()        = 0 (it is stopped when it stands still, so it needs
+    #                           no duration to size a timeout from)
     #   - proxy_source_for()  = 1 ffprobe call (the proxy's provenance, PV42:
     #                           the container comment and fingerprint, which
     #                           probe_video does not read)
@@ -835,17 +833,16 @@ def test_init_probe_cache_is_consumed_by_normalize_loop(tmp_path):
     # Detection runs probe_video for each clip = 3 × n_clips.
     # _normalize_one reads from probe_cache (0 extra) and passes the cached
     # `info` into normalize() (which skips its internal probe = 0 extra).
-    # Then get_duration is called once = 1 × n_clips, the proxy's provenance
-    # adds 1 × n_clips, and the proxy encode's own duration probe adds another
-    # 1 × n_clips.
-    # Expected total: 6 × n_clips.
+    # Then get_duration is called once = 1 × n_clips, and the proxy's provenance
+    # adds 1 × n_clips.
+    # Expected total: 5 × n_clips.
     #
     # Without cache OR without info-passthrough, we'd see:
     #   - cache miss in _normalize_one: +3 × n_clips
     #   - normalize() internal probe:   +3 × n_clips
-    #   → 12 × n_clips total.
-    expected = 6 * n_clips
-    expected_no_caching = 12 * n_clips
+    #   → 11 × n_clips total.
+    expected = 5 * n_clips
+    expected_no_caching = 11 * n_clips
     assert ffprobe_count == expected, (
         f"probe caching appears bypassed: ffprobe ran {ffprobe_count} times for "
         f"{n_clips} clips. Expected {expected} (cache hit + info passthrough), "
