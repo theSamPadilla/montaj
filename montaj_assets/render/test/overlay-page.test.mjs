@@ -20,7 +20,7 @@ import { bundleComponent, cleanupBundle } from '../bundle.js'
 import { exportPages } from '../export-pages.js'
 import { FFMPEG } from '../ffmpeg-bin.js'
 import { LIBRARIES, lacksLibrary, librariesUsed, wholePage } from '../overlay-page.js'
-import { renderAllSegments } from '../renderer.js'
+import { launchWorkerBrowser, renderAllSegments, renderChunk } from '../renderer.js'
 import { createSampleSession, sampleOverlay } from '../sample-frame.js'
 
 const RENDER = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -318,6 +318,22 @@ describe('an overlay that reaches a library the search missed', () => {
     assert.equal(later.lines.length, 1)
   })
 
+  test('a frame that is captured again is reported once', { timeout: 120_000 }, async () => {
+    const [componentPath] = files({ 'o.jsx': LATE }), worker = await launchWorkerBrowser({})
+    const b = await bundleComponent({ componentPath, ...PAGE, durationFrames: 30 })
+    try {
+      let reported = 0
+      await renderChunk(worker, {
+        id: 'o', componentPath, htmlPath: b.htmlPath, fps: 30, width: 200, height: 200, captureScale: 1, frameStart: 0, frameEnd: 30, totalChunks: 1, chunkIndex: 0,
+        outputPath: join(dirname(componentPath), 'out.mkv'), boundary: b.boundary, needsGoogleFonts: false,
+      }, { onFrame: () => reported++ })
+      assert.equal(reported, 30)
+    } finally {
+      cleanupBundle(b.workDir)
+      await worker.close()
+    }
+  })
+
   test('the pieces of one film, on several browsers, share one page with every library', { timeout: 240_000 }, async () => {
     const { frames, lines, left } = await film(`${MISSED}${MISSES.Ph[0]}\n`, { frameCount: 400, workers: 3 })
     assert.equal(frames.length, 400)
@@ -353,8 +369,9 @@ describe('an overlay that reaches a library the search missed', () => {
     const b = await bundleComponent({ componentPath, ...PAGE })
     try {
       const first = readFileSync(join(b.workDir, 'bundle.js'), 'utf8'), html = readFileSync(b.htmlPath, 'utf8')
-      const [one, two] = await Promise.all([wholePage(b.htmlPath), wholePage(b.htmlPath)])
-      assert.equal(one, two)
+      const asked = wholePage(b.htmlPath)
+      assert.equal(wholePage(b.htmlPath), asked, 'who asks meanwhile waits for the same build')
+      const one = await asked
       assert.equal(one, join(b.workDir, 'whole.html'))
       assert.equal(readFileSync(one, 'utf8'), html.replace('bundle.js', 'whole.js'))
       assert.equal(readFileSync(join(b.workDir, 'bundle.js'), 'utf8'), first)
