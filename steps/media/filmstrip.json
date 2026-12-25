@@ -3,11 +3,11 @@
   "description": "Tile a uniform time-grid of frames into filmstrip contact sheets, with an index JSON mapping every tile to its timestamp. Input is a video (pure ffmpeg), an overlay .jsx or engine:scene3d (one Chromium session). Feeds a timeline scrubber thumbnail strip — unlike shot_sheet this samples on a fixed time grid, not per detected shot.",
   "input": {
     "type": "video_or_jsx",
-    "description": "Source video file (all-intra proxy expected for cheap per-tile seeking), an overlay .jsx (needs duration), or engine:scene3d (needs duration, project, props {scene, inPoint})"
+    "description": "Source video file (cheapest as an all-intra H.264 proxy), an overlay .jsx (needs duration), or engine:scene3d (needs duration, project, props {scene, inPoint})"
   },
   "output": {
     "type": "json",
-    "description": "{sheets:[{path, cols, rows, tiles:[{t, row, col}]}], interval, tileWidth}; an overlay adds tileHeight, coverage and visual, writes PNG sheets with alpha and is cached under out-dir"
+    "description": "{sheets:[{path, cols, rows, tiles:[{t, row, col}]}], interval, tileWidth}, cached under out-dir; an overlay adds tileHeight, coverage and visual and writes PNG sheets with alpha"
   },
   "params": [
     { "name": "out-dir", "type": "string", "required": true, "description": "Directory to write sheet images into" },
