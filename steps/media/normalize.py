@@ -92,7 +92,7 @@ def _audio_encode_args(info):
 
 def _measure_output(path):
     """Integrated loudness and true peak of a written file (loudnorm's pass-1 measurement)."""
-    r = run([ffmpeg_bin(), "-i", ff_input(path), "-af", "loudnorm=print_format=json", "-f", "null", "-"],
+    r = run([ffmpeg_bin(), "-i", ff_input(path), "-vn", "-af", "loudnorm=print_format=json", "-f", "null", "-"],
             check=False)
     try:
         j = json.loads(r.stderr[r.stderr.rfind("{"):r.stderr.rfind("}") + 1])
@@ -134,8 +134,8 @@ def main():
 
     seek_flags = ["-ss", ff_seconds(args.window_in), "-t", ff_seconds(args.window_out - args.window_in)] if windowed else []
 
-    # First pass: measure loudness
-    r = run([ffmpeg_bin(), *seek_flags, "-i", ff_input(args.input),
+    # First pass: measure loudness (-vn: without it ffmpeg decodes every picture too)
+    r = run([ffmpeg_bin(), *seek_flags, "-i", ff_input(args.input), "-vn",
              "-af", f"loudnorm=I={target_lufs}:TP=-1.5:LRA=11:print_format=json",
              "-f", "null", "-"], check=False)
 

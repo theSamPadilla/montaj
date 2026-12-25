@@ -275,3 +275,44 @@ def test_normalize_pass_two_refuses_a_measurement_that_is_not_a_number(monkeypat
         mod.main()
     assert len(calls) == 1
     assert json.loads(capsys.readouterr().err.strip().splitlines()[-1])["error"] == "loudnorm_error"
+
+
+# --- the sound alone is decoded ----------------------------------------------
+
+@pytest.mark.parametrize("name, extra", [
+    ("talk.mp4", ["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"]),
+    # Two sounds: ffmpeg takes the one with more channels, here the second.
+    ("two.mp4", ["-f", "lavfi", "-i", "aevalsrc='0.05*sin(880*PI*t)|0.1*sin(660*PI*t)':s=48000:d=5",
+                 "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "aac"]),
+    ("song.m4a", ["-map", "0:v", "-map", "1:a", "-c:v", "mjpeg", "-frames:v", "1", "-disposition:v:0", "attached_pic", "-f", "mp4"]),
+    # No sound: the same error, word for word.
+    ("silent film.mp4", ["-map", "0:v", "-c:v", "libx264"]),
+])
+def test_loudness_is_the_same_as_with_the_picture(tmp_path, monkeypatch, capsys, name, extra):
+    src = tmp_path / name
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=5",
+                    "-f", "lavfi", "-i", "aevalsrc='0.5*sin(880*PI*t)*between(t,1,4)':s=48000:d=5", *extra, str(src)],
+                   check=True, capture_output=True, timeout=60)
+    mod = _load_normalize_step()
+    real, logs = mod.run, []
+
+    def measured(with_picture):
+        def run(cmd, **kw):
+            r = real([a for a in cmd if a != "-vn"] if with_picture else cmd, **kw)
+            logs.append(r.stderr)
+            return r
+        monkeypatch.setattr(mod, "run", run)
+        code = 0
+        for flags in ([], ["--window-in", "1.5", "--window-out", "3.5"]):
+            monkeypatch.setattr(sys, "argv", ["normalize.py", "--input", str(src), "--measure-only", *flags])
+            try:
+                mod.main()
+            except SystemExit as e:
+                code = e.code
+        out = capsys.readouterr()
+        return code, out.out, out.err, mod._measure_output(str(src))
+
+    now = measured(with_picture=False)
+    assert "Video:" not in "".join(log.split("Stream mapping")[1] for log in logs if "Stream mapping" in log)
+    assert now == measured(with_picture=True)
+    assert (now[0] == 0) == (name != "silent film.mp4")
