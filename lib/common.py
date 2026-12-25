@@ -154,10 +154,13 @@ def ffmpeg_error_tail(stderr, lines: int = 10) -> str:
     return "\n".join(kept[-lines:])
 
 
-def run(cmd: list[str], timeout: int = 300, check: bool = True, cwd: str = None) -> subprocess.CompletedProcess:
+def run(cmd: list[str], timeout: int = 300, check: bool = True, cwd: str = None, done=None) -> subprocess.CompletedProcess:
     """Run a command without a shell, capture output. ``cwd`` defaults to the
-    caller's own (unchanged)."""
-    r = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    caller's own (unchanged). ``done``: for a command that does many things one
+    after another, a function that says how many are finished; ``timeout`` then
+    starts again with each of them (``_run_each``)."""
+    r = (subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=timeout, cwd=cwd) if done is None
+         else _run_each(cmd, timeout, cwd, done))
     if check and r.returncode != 0:
         # §541: a tool that reports a full disk in its own words (ffmpeg's
         # "Error writing trailer: No space left on device") is disk_full.
@@ -166,6 +169,30 @@ def run(cmd: list[str], timeout: int = 300, check: bool = True, cwd: str = None)
             _disk_space.print_and_exit(_disk_space.DiskFull(free=_disk_space.free_bytes(root), path=root))
         fail("unexpected_error", f"Command failed: {' '.join(cmd)}\n{ffmpeg_error_tail(r.stderr, 20)}")
     return r
+
+
+LOOK_S = 2.0    # how often _run_each asks how far the command is; the command's end is noticed at once
+
+
+def _run_each(cmd, timeout, cwd, done):
+    """``subprocess.run`` whose ``timeout`` starts again each time ``done()`` has grown. The time is counted in looks,
+    so the hours a computer sleeps are one look, not a command that is stuck."""
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd) as proc:
+        try:
+            before, quiet = done(), 0.0
+            while True:
+                try:
+                    out, err = proc.communicate(timeout=LOOK_S)     # asked again, it has lost no output
+                    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    now = done()
+                    quiet = 0.0 if now > before else quiet + LOOK_S
+                    before = now
+                    if quiet >= timeout:
+                        raise subprocess.TimeoutExpired(cmd, timeout) from None
+        except BaseException:
+            proc.kill()
+            raise
 
 
 def run_stopping(cmd: list[str], timeout: float, env: dict = None, text: bool = False, grace: float = 10.0) -> subprocess.CompletedProcess:
@@ -469,17 +496,23 @@ _WHISPER_BY_CAPABILITY = (
 )
 
 # ── Whisper runaway guard ────────────────────────────────────────────────────
-# NOT a performance budget. Nobody has measured whisper on a Windows CPU: the
-# only timing on record is Apple silicon with Metal, where the PV27 spike's 75 s
-# clip took ~4 s. Turbo runs on the CPU on Windows and is far slower there, and
-# the flat limits it used to run under (300 s for the whisper-cli call, 900 s
-# for the serve step) killed long transcriptions part-way through. These only
-# exist to stop a hung whisper from running forever: the limit is
-# WHISPER_RUNAWAY_FACTOR times the audio's duration, and never below the old
-# 900 s, so no clip that finished before can time out now. Do not tune them
-# down to "how long whisper should take": that number is unknown.
+# NOT a performance budget. On Apple silicon with Metal the PV27 spike's 75 s
+# clip took ~4 s. Turbo runs on the CPU on Windows and is far slower there: 18 to
+# 37 s for every clip of up to 30 s, however short, on 4 processors (GitHub's
+# runners, 2026-12). The flat limits it used to run under (300 s for the
+# whisper-cli call, 900 s for the serve step) killed long transcriptions part-way
+# through. These only exist to stop a hung whisper from running forever: the
+# limit is WHISPER_RUNAWAY_FACTOR times the audio's duration, and never below the
+# old 900 s, so no clip that finished before can time out now. A command with
+# many clips starts it again with each clip it finishes (run_whisper's `done`).
+# Do not tune them down to "how long whisper should take": that number is
+# unknown.
 WHISPER_RUNAWAY_FLOOR_S = 900
 WHISPER_RUNAWAY_FACTOR = 4
+# What a process that transcribes phrase by phrase may take as a whole. How many
+# phrases a file has is not known before, and every phrase in it has the guard
+# above, so this is a flat backstop.
+WHISPER_PHRASES_BACKSTOP_S = 12 * 3600
 
 
 def whisper_runaway_timeout(duration_s) -> int:
@@ -518,11 +551,14 @@ def _absolute_whisper_paths(args: list[str]) -> list[str]:
 
 
 def run_whisper(cmd: list[str], audio_path: str, check: bool = False,
-                duration_s=None) -> subprocess.CompletedProcess:
+                duration_s=None, done=None) -> subprocess.CompletedProcess:
     """Run a whisper-cli command under the runaway guard (``check`` as in
     ``run``). ``duration_s``: the seconds of audio the command transcribes when
     that is not one file's length (a command with many ``-f`` clips: their sum);
     the guard is then ``whisper_runaway_timeout(duration_s)``, the same rule.
+    ``done``: how many of those clips are finished, as a function; the guard then
+    starts again with each. Whisper encodes 30 s for a phrase of 2 s, so what 40
+    of them take together says nothing about being stuck.
     A run that outlives the guard is stopped and fails with
     ``transcription_timeout``, naming the limit, rather than escaping as a raw
     TimeoutExpired traceback that serve would pass on as the error message."""
@@ -536,10 +572,10 @@ def run_whisper(cmd: list[str], audio_path: str, check: bool = False,
     exe = os.path.abspath(shutil.which(cmd[0]) or cmd[0])
     cmd = [exe] + _absolute_whisper_paths(cmd[1:])
     try:
-        return run(cmd, timeout=timeout, check=check, cwd=os.path.dirname(exe))
+        return run(cmd, timeout=timeout, check=check, cwd=os.path.dirname(exe), done=done)
     except subprocess.TimeoutExpired:
         fail("transcription_timeout",
-             f"whisper.cpp was stopped after {timeout}s without finishing. The limit is a "
+             f"whisper.cpp was stopped after {timeout}s without finishing{'' if done is None else ' a phrase'}. The limit is a "
              f"runaway guard: {WHISPER_RUNAWAY_FACTOR}x the audio's length, at least "
              f"{WHISPER_RUNAWAY_FLOOR_S}s.")
 
