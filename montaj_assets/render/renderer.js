@@ -1375,12 +1375,38 @@ export function chunkEncodeArgs(job, chunkMkv, { blurInPage = blursInPage(job), 
 }
 
 /**
+ * The exposure of the shot that `job` names (`props.exposureFrom`: linkExposures, scene3d-host.js), measured by the host on
+ * that shot's own page, loaded as its chunk's is; or null, and `job` keeps its own: a host without shotExposure, or a
+ * measurement that failed, which is said and never fails the render.
+ */
+async function exposureOf(worker, job) {
+  const { exposureSpec: from, captureScale, subframes, shutter } = job
+  try {
+    const host = await scene3dHost()
+    if (typeof host?.shotExposure !== 'function') throw new Error('this renderer cannot')
+    const of = { ...from, captureScale, subframes, shutter, frameStart: 0, frameEnd: from.frameCount, exposureSpec: undefined, exposureOnly: true }
+    const kept = await host.shotExposure({ page: null, job: of, log })
+    if (kept) return kept
+    const got = {}
+    await captureChunkFrames(worker, of, () => { throw new Error('an exposure writes no frame') }, got, null)
+    if (!got.exposure) throw new Error('it gave none')
+    return got.exposure
+  } catch (err) {
+    if (worker.browser?.connected === false) throw err // Chrome is gone: the chunk's own retry handles it
+    log(`${STAGE_WARNING_PREFIX}model3d: "${String(job.id).replace(/^overlay-\d+--/, '')}" keeps its own exposure: the shot it names could not be measured.`)
+    log(`exposure of ${from.id} for ${job.id}: ${err?.message ?? err}`)
+    return null
+  }
+}
+
+/**
  * Loads the chunk's page and streams its frames into the chunk's ffmpeg
  * (`sinkFor(blurInPage)`, frameSink: renderChunk); returns its page guard.
  * `recorder` (§737, a 3D chunk's: read-set.js) sees every request the guard
  * lets through and every props URL it serves.
  */
 async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = null) {
+  if (job.cinematic === true && job.exposureSpec && !job.exposureOnly) job = { ...job, exposure: await exposureOf(worker, job) }
   const { id, htmlPath, width, height, frameStart, frameEnd, captureScale, subframes = 1 } = job
 
   const page = worker.watchPage(await worker.browser.newPage())
@@ -1511,6 +1537,10 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
       const host = await scene3dHost()
       if (!host) throw new CinematicUnavailableError('The path-traced renderer is not available on this machine.')
       at.phase = 'cinematic'
+      if (job.exposureOnly) {
+        at.exposure = await host.shotExposure({ page, job, frameTimes: (frame) => frameTimes(job, frame, cuts), log })
+        return guard
+      }
       const hosted = await host.captureChunk({
         page, job, cuts, log,
         frameTimes: (frame) => frameTimes(job, frame, cuts),

@@ -95,7 +95,8 @@ import { loudnessFilter }                 from './mix-audio.js'
 import { effectiveItemAudio, enabledTrackItems, enabledTracks, trackItems } from './project-tracks.js'
 import { captionOverlayFields }           from './caption-spec.js'
 import { materializeScene3d, Scene3dError, isThreeStageOverlay, cloneSharingSceneText } from './scene3d.js'
-import { look3dOf, look3dQualityOf, look3dDenoiseOf, stampCinematic, estimateKeysOf, LOOK3D_CINEMATIC, onCinematicFrame } from './scene3d-host.js'
+import { STAGE_WARNING_PREFIX } from './stage-warnings.js'
+import { look3dOf, look3dQualityOf, look3dDenoiseOf, stampCinematic, estimateKeysOf, linkExposures, LOOK3D_CINEMATIC, onCinematicFrame } from './scene3d-host.js'
 import {
   CINEMATIC_STILLS_DIR, planCinematicStills, cinematicStillKey, stillFiles, keptStill, keepStillMeta, pruneStills,
 } from './cinematic-stills.js'
@@ -746,6 +747,7 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
   // 2. Collect segments and items
   const segmentSpecs = collectPuppeteerSegments(projectJson, fps, renderWidth, renderHeight, segDir)
   // 3D36: each cinematic spec gets its host's cache key now, before any chunk is planned (no host fails here).
+  logExposureNotes(linkExposures(segmentSpecs, exposureItemId))
   try { await stampCinematic(segmentSpecs) } catch (e) { fail(e.code || 'render_error', e.message) }
   const { imageItems, videoItems } = collectAllItems(projectJson)
 
@@ -1406,6 +1408,7 @@ export async function prepareCinematicStills(projectPath, { out = null, quality 
   const captureScale = captureScaleFor(settings.resolution)
   // The test's own key, taken as the test takes it (before any spec is stamped or scaled).
   const estimateKey = at == null ? cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur }) : null
+  logExposureNotes(linkExposures(specs, exposureItemId))
   await stampCinematic(shots)
   const root = join(renderDir, CINEMATIC_STILLS_DIR)
   const folderOf = new Map()
@@ -1431,6 +1434,11 @@ export async function prepareCinematicStills(projectPath, { out = null, quality 
   }
 }
 
+/** The item id in an overlay spec's id (`overlay-<track>--<item id>`, collectPuppeteerSegments). */
+function exposureItemId(spec) { return String(spec.id).replace(/^overlay-\d+--/, '') }
+/** linkExposures' sentences, as the 3D stage's own warnings are logged: the person hears them with the export. */
+function logExposureNotes(notes) { for (const n of new Set(notes)) log(`${STAGE_WARNING_PREFIX}model3d: ${n}`) }
+
 async function cinematicStillsMain(projectPath, opts = {}) {
   const {
     fps, motionBlur, renderWidth, renderHeight, projectDir, renderDir, testDir, plan, wanted, todo, folderOf, report, idOf,
@@ -1447,7 +1455,9 @@ async function cinematicStillsMain(projectPath, opts = {}) {
     const workDirs = []
     try {
       log(`cinematic stills: ${todo.length} of ${wanted.length} frame(s) to draw, ${wanted.length - todo.length} kept; drawing ${todo.map((w) => `${w.t} s`).join(', ')}...`)
-      for (const spec of drawn) workDirs.push(await bundleSegmentSpec(spec, { fps, width: renderWidth, height: renderHeight, projectDir }))
+      // A shot drawn at another's exposure needs that shot's page too, to measure it from.
+      const sources = drawn.map((s) => s.exposureSpec).filter((s) => s && !drawn.includes(s))
+      for (const spec of new Set([...drawn, ...sources])) workDirs.push(await bundleSegmentSpec(spec, { fps, width: renderWidth, height: renderHeight, projectDir }))
       const trimmed = todo.map((w, i) => ({
         ...w.spec, frameFrom: w.frame, frameTo: w.frame + 1, cinematicTest: true, keepFrames: folderOf.get(w.spec).dir,
         outputPath: join(testDir, `test-${i}-${basename(w.spec.outputPath)}`),

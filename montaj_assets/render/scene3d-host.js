@@ -40,6 +40,12 @@
  *       cuts, never on the cached chunks, so turning it off or changing it renders nothing again. null: no filter.
  *       Not in cacheKey: it never changes a chunk.
  *
+ *   export async function shotExposure({ page, job, frameTimes, log }): Promise<object | null>   (optional)
+ *       The exposure of shot `job`, for another shot that names it (`props.exposureFrom`, linkExposures). Called first with
+ *       `page` null: what an earlier measurement left, or null when the shot has to be measured, and then again with that
+ *       shot's own page, loaded and guarded as for its chunk. What it gives goes to captureChunk as `job.exposure`. The
+ *       host's cacheKey covers `job.exposureSpec` (the named shot's spec), so a change to that shot renders this one again.
+ *
  * No host configured, or one that fails to load or lacks this contract, fails
  * the render with `cinematic_unavailable` before any chunk is drawn: a
  * cinematic render never falls back silently.
@@ -75,6 +81,34 @@ export function reportCinematicFrame(id, info) {
     for (const k of ['peakBytes', 'gpuBytes', 'gpuLimitBytes']) if (Number.isFinite(info[k]) && info[k] > 0) mem[k] = info[k]
     try { cb({ id, frame: info.frame, ms: info.ms, ...mem }) } catch { /* a listener never fails the render */ }
   }
+}
+
+/**
+ * `props.exposureFrom` on a cinematic 3D item: the id of another item whose exposure it is drawn at, so two shots of one
+ * place match at the cut. Sets `exposureSpec` on such a spec: the spec it names, or, when that one names another in turn, the
+ * last of the chain. A name that leads nowhere (no such item, one not drawn in Cinematic, a circle) sets nothing: the shot
+ * keeps its own exposure, and the answer holds a sentence about it. `itemIdOf` gives a spec's item id. Specs without the
+ * prop are untouched.
+ */
+export function linkExposures(specs, itemIdOf) {
+  const cine = new Map(), notes = []
+  for (const s of specs) if (s.cinematic === true && !cine.has(itemIdOf(s))) cine.set(itemIdOf(s), s)
+  const named = (s) => { const v = s.props?.exposureFrom; return v === undefined || v === null || v === '' ? null : v }
+  for (const spec of specs) {
+    if (spec.cinematic !== true || named(spec) === null) continue
+    const seen = new Set([spec])
+    let at = spec, why = null
+    while (named(at) !== null) {
+      const next = cine.get(named(at))
+      if (!next) { why = `"${named(at)}" is not a shot drawn in Cinematic`; break }
+      if (seen.has(next)) { why = 'the names go in a circle'; break }
+      seen.add(next)
+      at = next
+    }
+    if (why) notes.push(`"${itemIdOf(spec)}" keeps its own exposure: ${why} (exposureFrom).`)
+    else spec.exposureSpec = at
+  }
+  return notes
 }
 
 /** The project's 3D look: 'cinematic' when asked for, else 'standard'. */
