@@ -2043,7 +2043,7 @@ async function sampleFrameAt({
       // is HDR-only, so SDR projects stay byte-identical.
       else if (!isCutout && decodedTransferOf(src) === 'unknown') vfParts.unshift(UNTAGGED_AS_BT709_VF)
     }
-    if (vfParts.length) ffmpegExtractArgs.push('-vf', vfParts.join(','))
+    ffmpegExtractArgs.push(...oneFrameVf(fineSeek, vfParts))
 
     ffmpegExtractArgs.push('-frames:v', '1', '-update', '1', framePng)
 
@@ -2760,6 +2760,18 @@ function shouldUseProxy(item, preferProxy, exists) {
 }
 
 /**
+ * The `-vf` of a one-frame extract whose `-ss` after `-i` is `fineSeek`: `filters` behind a trim to the same instant.
+ * The run-up (SEEK_PREROLL_S, up to 120 frames) has to be decoded, and only that: ffmpeg cuts for its `-ss` at the END
+ * of the chain, after every frame went through the filters and the conversion to the PNG's rgb. The trim cuts what the
+ * `-ss` cuts, on the same clock, so the frame that comes out is the same.
+ */
+export function oneFrameVf(fineSeek, filters = []) {
+  const after = ffSeconds(fineSeek)
+  const chain = [...(Number(after) > 0 ? [`trim=start=${after}`] : []), ...filters]
+  return chain.length ? ['-vf', chain.join(',')] : []
+}
+
+/**
  * The topmost video item of a resolved scene (the one the picture shows, by the
  * editor's track order), or null. Pure: the raw sampler's source choice.
  */
@@ -2809,7 +2821,7 @@ export async function sampleRawFrame({ projectJson, atSeconds, outPath, clampToE
     const fast = Math.max(0, seek - SEEK_PREROLL_S)
     log(`raw: decoding ${basename(ri.item.src)} at source t=${seek.toFixed(3)}s`)
     args = ['-y', '-v', 'error', ...(Number(ffSeconds(fast)) > 0 ? ['-ss', ffSeconds(fast)] : []),
-      '-i', ri.item.src, '-ss', ffSeconds(seek - fast), '-frames:v', '1', '-update', '1', outPath]
+      '-i', ri.item.src, '-ss', ffSeconds(seek - fast), ...oneFrameVf(seek - fast), '-frames:v', '1', '-update', '1', outPath]
   } else {
     const [w, h] = resolved.settings?.resolution ?? [1080, 1920]
     log('raw: no video under this time, writing a black frame')
