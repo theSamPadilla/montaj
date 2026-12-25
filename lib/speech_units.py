@@ -447,9 +447,11 @@ def language_of(arg, track, project_dir):
             lang = ((transcript_head(sc).get("result") or {}).get("language") or "").strip()
         except (OSError, ValueError):
             continue
-        words = [{"start": w.start} for w in load_words(sc)]
+        ws = load_words(sc)
         span = max(float(it.get("outPoint", 0)) - float(it.get("inPoint", 0)), float(it.get("sourceDuration") or 0), 1e-6)
-        if lang and not hardly_speech(words, span) and not made_up(
-                [{"text": w.text, "start": w.start, "end": w.end} for w in load_words(sc)]) and len(words) > best_n:
+        if not lang or len(ws) <= best_n:           # another piece of the same clip: nothing to win
+            continue
+        words = [{"text": w.text, "start": w.start, "end": w.end} for w in ws]
+        if not hardly_speech(words, span) and not made_up(words):
             best, best_n = lang, len(words)
     return best or "en"

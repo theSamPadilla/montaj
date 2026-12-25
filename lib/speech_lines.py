@@ -191,12 +191,14 @@ def refine(words: list[Word], sils: list[tuple[float, float]]) -> tuple[list[Wor
     A word entirely inside a pause keeps its raw span and is listed in stats["inside_words"].
     Returns (words, stats) with stats keys inside, inside_words, attached, orphan.
     """
+    from lib.near import near
+    beside = near(sils)
     stats: dict = {"inside": 0, "inside_words": [], "attached": 0, "orphan": 0}
     spans: list[list[float]] = []
     leftovers: list[list[tuple[float, float]]] = []
     mains: list[tuple[float, float]] = []
     for i, w in enumerate(words):
-        segs = _sound_segments(w.start, w.end, sils)
+        segs = _sound_segments(w.start, w.end, [sils[n] for n in beside(w.start, w.end)])
         if segs is None:
             main, rest = (w.start, w.end), []
         elif not segs:

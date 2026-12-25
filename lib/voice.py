@@ -251,18 +251,25 @@ def noise_frames(env, line, voice, keep=()):
     return out
 
 
+def _voiceless_end(env, voice, line, a, b, keep):
+    """Where the piece of sound (`pieces`) that frames [a, b) lie in ends, when it holds no voiced frame and no frame of
+    keep; None when it holds one. The walk to both sides stops there, so a piece may be as long as the recording."""
+    if not _no_voice(voice, keep, a, b):
+        return None
+    for k, step in ((a - 1, -1), (b, 1)):
+        while 0 <= k < len(env) and (env[k] >= line or k in keep):
+            if k in keep or k < len(voice) and voice[k]:
+                return None
+            k += step
+    return k
+
+
 def joined(env, voice, line, a, b, keep=()):
     """Whether frames [a, b) (sound) reach a voiced frame through continuously audible frames (at or over `line`, or
     in keep): the pieces they lie in hold a voiced frame or a frame of keep. True when voice is None (no check)."""
     if voice is None:
         return True
-    n = len(env)
-    lo, hi = a, b
-    while lo - 1 >= 0 and (env[lo - 1] >= line or lo - 1 in keep):
-        lo -= 1
-    while hi < n and (env[hi] >= line or hi in keep):
-        hi += 1
-    return not _no_voice(voice, keep, lo, hi)
+    return _voiceless_end(env, voice, line, a, b, keep) is None
 
 
 def noise_word(env, voice, line, a, b, keep=()):
@@ -273,7 +280,10 @@ def noise_word(env, voice, line, a, b, keep=()):
     if voice is None:
         return False
     hit = [f for f in range(a, b) if env[f] >= line]
-    if not hit:
-        return False
-    return all(_no_voice(voice, keep, p0, p1) for p0, p1 in pieces(env, line, keep) if p0 < b and p1 > a
-               and any(p0 <= f < p1 for f in hit))
+    end = 0
+    for f in hit:
+        if f >= end:                     # the next piece that holds one of them
+            end = _voiceless_end(env, voice, line, f, f + 1, keep)
+            if end is None:
+                return False
+    return bool(hit)
