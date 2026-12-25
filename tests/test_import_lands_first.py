@@ -316,8 +316,10 @@ def test_two_clips_of_one_name_show_their_own_footage(project, encodes, probes, 
         return clips
 
     first, second = asyncio.run(run())
-    came_as = [Path(project / n) for n in ("harbour.mov", "harbour_clip2.mp4")]
-    assert [first["src"], second["src"]] == [str(p) for p in came_as]
+    came_as = [Path(c["src"]) for c in (first, second)]
+    # The first one to come keeps its name; of two at once that is either.
+    assert [p.name for p in came_as] in [["harbour.mov", "harbour_clip2.mp4"], ["harbour_clip2.mov", "harbour.mp4"]][:2 if together else 1]
+    assert {p.parent for p in came_as} == {Path(project)}
     assert sorted(encodes.normalize) == sorted((str(p), _swapped(p, SDR)) for p in came_as)
     assert [_source(project, c)["src"] for c in (first, second)] == [_swapped(p, SDR) for p in came_as]
 
