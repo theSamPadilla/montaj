@@ -28,7 +28,7 @@ import { tmpdir }                                         from 'os'
 import { randomBytes }                                    from 'crypto'
 import { toFileHref, fontsCssHref, assetResolverSource, isAbsPath } from './file-url.js'
 import { overlayEsbuildOptions, overlayReadBoundary }     from './overlay-build.js'
-import { buildPage, openPage }                            from './overlay-page.js'
+import { buildPage }                                      from './overlay-page.js'
 import { resolveTemplatePath }                            from './shipped-template.js'
 import { overlayPageLaunchOptions, installPageGuard, prefetchPropsUrls, overlayPageCspMeta, pageNeedsGoogleFonts } from './page-guard.js'
 import { parseGoogleFonts } from './google-fonts.js'
@@ -221,7 +221,7 @@ async function main(projectJsonPath, { out, clean, scale = DEFAULT_SCALE, pdf = 
             await page.setViewport({ width, height, deviceScaleFactor: scale })
             // Before the page loads: what it may read, and that it sends nothing out.
             const guard = await installPageGuard(page, { boundary, propsCache, needsGoogleFonts })
-            await openPage(page, htmlPath, () => page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0', timeout: 30_000 }))
+            await page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0', timeout: 30_000 })
 
             // Belt-and-suspenders: wait for all images to finish loading
             const imagesLoaded = () => page.evaluate(() =>
@@ -244,9 +244,6 @@ async function main(projectJsonPath, { out, clean, scale = DEFAULT_SCALE, pdf = 
             )
 
             await imagesLoaded()
-            // And to be decoded, as renderer.js does: a big one is not when it
-            // has loaded, and would be drawn without.
-            await guard.settleImages()
             await fontsReady()
 
             // If a font loaded after the slide mounted, remount it so anything
@@ -256,7 +253,6 @@ async function main(projectJsonPath, { out, clean, scale = DEFAULT_SCALE, pdf = 
             // then let the result composite before the screenshot.
             if (await page.evaluate(() => window.__remountIfFontsChanged?.() ?? false)) {
               await imagesLoaded()
-              await guard.settleImages()
               await fontsReady()
               await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
             }

@@ -1,14 +1,12 @@
 // render/test/overlay-page.test.mjs
 //
-// overlay-page.js: a page holds only the libraries its overlay uses, and one with nothing left to do opens without
-// Chrome's 2 s. What must never happen is an overlay that drew before and does not now, so most of this is about the
-// pages that stay as they were, with every library and the whole wait:
+// overlay-page.js: a page holds only the libraries its overlay uses. What must never happen is an overlay that drew
+// before and does not now, so most of this is about the pages that stay as they were, with every library:
 //
 //   (a) the search: every name an overlay is handed belongs to a library or to every page, every library is found by
 //       each of its names, and every way to reach one without naming it, or to go on by itself, asks for them all;
 //   (b) the page that is built: what it weighs, what it reports as its inputs, how it fails;
-//   (c) what it draws, in a real browser;
-//   (d) how long its opening waits, and for what.
+//   (c) what it draws, in a real browser.
 import { test, describe, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -16,13 +14,9 @@ import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import puppeteer, { HTTPRequest } from 'puppeteer'
 import { bundleComponent, cleanupBundle } from '../bundle.js'
 import { FFMPEG } from '../ffmpeg-bin.js'
-import { fromFileHref, toFileHref } from '../file-url.js'
-import { LIBRARIES, librariesUsed, openPage } from '../overlay-page.js'
-import { installPageGuard, overlayPageLaunchOptions } from '../page-guard.js'
-import { renderAllSegments } from '../renderer.js'
+import { LIBRARIES, librariesUsed } from '../overlay-page.js'
 import { sampleOverlay } from '../sample-frame.js'
 
 const RENDER = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -227,127 +221,5 @@ describe('the picture', () => {
     assert.deepEqual(await centre({
       'o.jsx': `export default function O() { return <BarChart width={200} height={200} data={[{ v: 1 }]} margin={{ top: 0, right: 0, bottom: 0, left: 0 }} barCategoryGap={0}><Bar dataKey="v" fill="#0000ff" isAnimationActive={false} /></BarChart> }\n`,
     }), [0, 0, 255])
-  })
-})
-
-// ---------------------------------------------------------------------------
-// (d) how long its opening waits
-// ---------------------------------------------------------------------------
-
-const DOT = 'data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw=='
-
-describe('a still page', () => {
-  test('holds React, icons at most, and no doubt, and says so in its folder', { timeout: 120_000 }, async () => {
-    const still = async (text) => (await built({ 'o.jsx': text })).left.includes('still')
-    assert.equal(await still(draws('plain')), true)
-    assert.equal(await still(draws('<Ph.Heart />')), true)
-    assert.equal(await still(draws('{THREE.REVISION}')), false)
-    assert.equal(await still(draws('<PieChart />')), false)
-    assert.equal(await still(draws(`{String(window['Ph'])}`)), false)
-    assert.equal(await still(`setTimeout(() => {}, 1200)\n${draws('late')}`), false)
-  })
-})
-
-describe('the opening', () => {
-  let browser
-  before(async () => { browser = await puppeteer.launch(overlayPageLaunchOptions({ disableWebSecurity: true })) })
-  after(async () => { await browser?.close() })
-
-  /** Opens an overlay's page as renderer.js does. `ticks` counts what its intervals have run, `ms` is the time since the document was there. */
-  async function open(text, props = {}) {
-    const [componentPath] = files({ 'o.jsx': text })
-    const b = await bundleComponent({ componentPath, ...PAGE, props })
-    const page = await browser.newPage()
-    try {
-      await page.evaluateOnNewDocument(() => {
-        window.__ticks = 0
-        const every = window.setInterval
-        window.setInterval = (f, ms) => every(() => { window.__ticks += 1; f() }, ms)
-      })
-      await installPageGuard(page, { boundary: b.boundary })
-      await openPage(page, b.htmlPath, () => page.goto(toFileHref(b.htmlPath), { waitUntil: 'networkidle0' }))
-      const now = () => page.evaluate(() => ({ ticks: window.__ticks, left: '__montajOpened' in window, ms: performance.now() - performance.getEntriesByType('navigation')[0].domContentLoadedEventEnd, text: document.body.innerText.trim() }))
-      const opened = await now()
-      await new Promise((r) => setTimeout(r, 350))
-      return { ...opened, later: await now() }
-    } finally {
-      await page.close()
-      cleanupBundle(b.workDir)
-    }
-  }
-
-  test('of a still page is over after half a second, and nothing ticks from then on', { timeout: 120_000 }, async () => {
-    const runs = []
-    for (let i = 0; i < 3; i++) runs.push(await open(draws('plain')))
-    for (const r of runs) {
-      assert.ok(r.ticks >= 4, `${r.ticks} ticks`)
-      assert.equal(r.later.ticks, r.ticks)
-      assert.equal(r.left, false)
-    }
-    assert.ok(Math.min(...runs.map((r) => r.ms)) < 1700, `${runs.map((r) => Math.round(r.ms))} ms`)
-  })
-
-  test('of any other page is the caller\'s own and nothing else', { timeout: 120_000 }, async () => {
-    for (const text of [`setTimeout(() => {}, 1200)\n${draws('late')}`, draws('{THREE.REVISION}'), draws('<PieChart />')]) {
-      const [componentPath] = files({ 'o.jsx': text }), did = []
-      const b = await bundleComponent({ componentPath, ...PAGE })
-      try {
-        await openPage({ evaluateOnNewDocument: () => did.push('a script'), evaluate: () => did.push('a call') }, b.htmlPath, () => did.push('goto'))
-      } finally { cleanupBundle(b.workDir) }
-      assert.deepEqual(did, ['goto'], text)
-    }
-  })
-
-  test('has its tick stopped by what moves by itself, and by a CSS or SVG picture, wherever it came from', { timeout: 180_000 }, async () => {
-    const HTML = `export default function O({ html }) { return <div style={{ position: 'absolute', inset: 0 }} dangerouslySetInnerHTML={{ __html: html }} /> }\n`
-    for (const html of [
-      `<style>@keyframes go { to { opacity: 0 } } p { animation: go 9s }</style><p>x</p>`,
-      `<p style="background-image: url(${DOT})">x</p>`, `<style>p { background: url('${DOT}') }</style><p>x</p>`,
-      `<svg><image href="${DOT}"></image></svg>`, `<svg><filter id="f"><feImage href="${DOT}"></feImage></filter></svg>`, `<svg><rect><animate attributeName="x" to="9" dur="9s"></animate></rect></svg>`,
-      `<video></video>`, `<iframe srcdoc="x"></iframe>`, `<img src="${DOT}">`,
-    ]) {
-      const r = await open(HTML, { html })
-      assert.ok(r.ticks <= 3, `${r.ticks} ticks with ${html}`)
-    }
-    for (const html of [
-      `<svg><defs><linearGradient id="g"></linearGradient></defs><rect style="fill: url(#g)" width="9" height="9"></rect></svg>`,
-      `<style>@font-face { font-family: X; src: url(data:font/woff2;base64,AAAA) }</style><p style="font-family: X">x</p>`,
-    ]) {
-      const r = await open(HTML, { html })
-      assert.ok(r.ticks >= 4, `${r.ticks} ticks with ${html}`)
-    }
-  })
-
-  test('waits for a CSS picture that is slow to come, through the renderer', { timeout: 120_000 }, async () => {
-    const [componentPath] = files({ 'o.jsx': `export default ({ picture }) => <div style={{ position: 'absolute', inset: 0, backgroundImage: 'url("' + picture + '")', backgroundSize: 'cover' }} />\n` })
-    const picture = join(dirname(componentPath), 'slow.png')
-    const made = spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x2266cc:s=64x64', '-frames:v', '1', picture], { encoding: 'utf8' })
-    assert.equal(made.status, 0, made.stderr)
-    // Held back before Chrome loads it, as image-load-wait.integration.test.mjs holds an <img>.
-    const go = HTTPRequest.prototype.continue
-    HTTPRequest.prototype.continue = async function (...args) {
-      const url = this.url()
-      if (url.startsWith('file:') && fromFileHref(url) === picture) await new Promise((r) => setTimeout(r, 1500))
-      return go.apply(this, args)
-    }
-    let b
-    try {
-      b = await bundleComponent({ componentPath, ...PAGE, props: { picture }, projectDir: dirname(componentPath) })
-      const [film] = await renderAllSegments([{ id: 'slow', htmlPath: b.htmlPath, fps: 30, width: 200, height: 200, captureScale: 1, frameCount: 1, startSeconds: 0, endSeconds: 1 / 30, outputPath: join(dirname(componentPath), 'out.mkv'), boundary: b.boundary, needsGoogleFonts: false }], { workers: 1 })
-      const r = spawnSync(FFMPEG, ['-v', 'error', '-i', film.webmPath, '-vf', 'crop=2:2:100:100,scale=1:1:flags=area,format=rgb24', '-frames:v', '1', '-f', 'rawvideo', '-'], { encoding: 'buffer' })
-      assert.equal(r.status, 0, `ffmpeg: ${r.stderr}`)
-      assert.ok([0x22, 0x66, 0xcc].every((v, i) => Math.abs(v - r.stdout[i]) <= 8), `the first frame shows ${[...r.stdout]}`)
-    } finally {
-      HTTPRequest.prototype.continue = go
-      if (b) cleanupBundle(b.workDir)
-    }
-  })
-
-  test('of a slide is the same, and its pictures are decoded before it is taken', () => {
-    const source = (f) => readFileSync(join(RENDER, f), 'utf8')
-    for (const f of ['renderer.js', 'render-carousel.js']) {
-      assert.match(source(f), /await openPage\(page, htmlPath, \(\) => page\.goto\(toFileHref\(htmlPath\), \{ waitUntil: 'networkidle0'/, f)
-    }
-    assert.equal(source('render-carousel.js').match(/await imagesLoaded\(\)\n(?:\s*\/\/.*\n)*\s*await guard\.settleImages\(\)/g)?.length, source('render-carousel.js').match(/await imagesLoaded\(\)/g).length)
   })
 })
