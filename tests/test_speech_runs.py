@@ -140,6 +140,15 @@ def test_the_guard_hears_of_every_finished_clip(tmp_path, fake, monkeypatch):
     assert [c["done"] for c in f.calls] == [[0, 1, 2, 3], [0, 1, 2]]
 
 
+def test_the_clip_the_language_was_heard_on_counts_again(tmp_path, fake):
+    """"auto" hears the longest clip once for its language and then all of them, that one included. What the first
+    hearing wrote is no finished clip of the second."""
+    f = fake(detected="de")
+    media = make_wav(tmp_path / "a.wav", [(0.5, 3.0), (4.5, 5.2)], 6.0)
+    sr.transcribe_runs(media, str(tmp_path / "out"), "model.bin", "auto")
+    assert [c["done"] for c in f.calls] == [[0, 1], [0, 1, 2]]
+
+
 # ── words: context dropped, clamped in order ────────────────────────────────
 
 def test_context_words_are_dropped_and_words_are_clamped_into_their_run(tmp_path, fake):
