@@ -41,7 +41,7 @@ from pathlib import Path
 
 from lib.common import (_absolute_whisper_paths, fail, ff_path, ffmpeg_bin, find_whisper_bin, quiet_failures, run,
                         run_whisper, whisper_language)
-from lib import speech_energy, voice
+from lib import speech_energy
 
 VERSION = "speech-runs v1"
 BLIP_S = 0.1                     # a run with less voice than this is a blip: no clip (whisper writes "Thank you." on it)
@@ -66,10 +66,10 @@ def voiced_runs(media, max_pause=speech_energy.DEFAULT_MAX_PAUSE_S):
     return _runs_and_shares(media, max_pause)[0]
 
 
-def _runs_and_shares(media, max_pause=speech_energy.DEFAULT_MAX_PAUSE_S):
+def _runs_and_shares(media, max_pause=speech_energy.DEFAULT_MAX_PAUSE_S, cached=False):
     """(voiced_runs, the share of each run's frames lib/voice reads as voiced, or None with no voice check)."""
-    env = speech_energy.envelope(media)
-    lay = speech_energy.layer1(media, env, max_pause, spectral=voice.flags(media, len(env)))
+    env, spectral = speech_energy.readings(media, cached)
+    lay = speech_energy.layer1(media, env, max_pause, spectral=spectral)
     runs = [(float(a), float(b)) for a, b in lay.voiced if b - a >= BLIP_S]
     if lay.voice is None:
         return runs, [None] * len(runs)
@@ -427,12 +427,13 @@ def detect_languages(medias, model_path):
     return {m: (got[0] if got else None) for m, got in detect_languages_p(medias, model_path).items()}
 
 
-def transcribe_runs(media, out_prefix, model, language, detect=False):
+def transcribe_runs(media, out_prefix, model, language, detect=False, cached=False):
     """Transcribe `media` run by run (see the module docstring) and write `<out_prefix>.json` and `.srt`. `model` is
     the weight's path. {"words", "srt", "runs", "detected"}; with no voiced run nothing is written and {"fell_back":
     True, "runs": 0} says so. `detect`: also hear the language of the longest run (one detect, from the clip already
-    cut: at most DETECT_S of it), answered as "detected": (code, p, voice_s) or None; the transcript is made in `language`."""
-    runs, shares = _runs_and_shares(media)
+    cut: at most DETECT_S of it), answered as "detected": (code, p, voice_s) or None; the transcript is made in `language`.
+    `cached`: `media` is the recording itself, so what is heard of it here is kept for `cut` (speech_energy.readings)."""
+    runs, shares = _runs_and_shares(media, cached=cached)
     if not runs:
         return {"fell_back": True, "runs": 0}
     whisper_bin = find_whisper_bin()
