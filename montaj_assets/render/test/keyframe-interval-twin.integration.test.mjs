@@ -59,9 +59,10 @@ const FILES = {
   'one keyframe.mkv': [NONE, (out) => again('one keyframe.mp4', [], out)],
   'one keyframe.ts': [NONE, (out) => again('one keyframe.mp4', [], out)],
   'was an MKV.mp4': [NONE, (out) => again('one keyframe.mkv', [], out)],
-  'was an MKV, with two pictures a millisecond apart.mp4': [NONE, (out) => {
+  // Two pictures a millisecond apart, and the last one shown for one: every time is a whole number of milliseconds.
+  'was an MKV, in steps of a millisecond.mp4': [NONE, (out) => {
     again('no B-frames.mp4', [], path.join(dir, 'no B-frames.mkv'))
-    again('no B-frames.mkv', ['-bsf:v', "setts=ts='if(eq(N,90),TS-32,TS)'"], out)
+    again('no B-frames.mkv', ['-bsf:v', "setts=ts='if(eq(N,90),TS-32,TS)':duration='if(eq(N,179),1,DURATION)'"], out)
   }],
   '23.976 a second in ticks of 90000.mp4': [NONE, (out) => ff([...picture(4, '24000/1001'), ...h264(), '-video_track_timescale', '90000', out])],
   // One keyframe in the 10 s that are read, and more to come, or less than the header says.
