@@ -16,7 +16,7 @@ import { tmpdir } from 'os'
 import { randomBytes } from 'crypto'
 import { propFilePath, toFileHref, fontsCssHref } from './file-url.js'
 import { overlayEsbuildOptions, overlayInputsFromMetafile, overlayReadBoundary, resolveFilePath } from './overlay-build.js'
-import { buildPage } from './overlay-page.js'
+import { buildPage, forgetPage } from './overlay-page.js'
 import { overlayPageCspMeta, pageNeedsGoogleFonts } from './page-guard.js'
 import { parseGoogleFonts } from './google-fonts.js'
 
@@ -59,6 +59,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
  *   fonts.googleapis.com. Unset (the default, and every OSS caller) ⇒ the page is
  *   byte-identical to before. See `vendoredFontsHref` for the shape and the why.
  * @param {boolean} [opts.stubIcons]  Leave the icon packages out of the bundle whatever its files say (for an overlay known to use none).
+ * @param {boolean} [opts.everyLibrary]  Leave no other library out (overlay-page.js): for a page that is handed on, not drawn here.
  * @param {boolean} [opts.awaitMount]  The first frame waits for the overlay's mount: for a page opened without an idle wait.
  * @param {string} [opts.projectDir]
  *   The project's directory, a root of the read boundary (overlay-build.js).
@@ -75,7 +76,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 // keyframes only `scale` at its static size. Left undefined, they drop out of
 // the bake's JSON and geometryAt falls back to the animated `scale`, exactly as
 // the preview does.
-export async function bundleComponent({ componentPath, props, fps, durationFrames, width, height, offsetX = 0, offsetY = 0, scale = 1, scaleX, scaleY, rotation = 0, opacity = 1, keyframes = null, opaque = false, googleFonts = [], fontsBaseDir = '', projectDir = null, stubIcons = false, awaitMount = false }) {
+export async function bundleComponent({ componentPath, props, fps, durationFrames, width, height, offsetX = 0, offsetY = 0, scale = 1, scaleX, scaleY, rotation = 0, opacity = 1, keyframes = null, opaque = false, googleFonts = [], fontsBaseDir = '', projectDir = null, stubIcons = false, everyLibrary = false, awaitMount = false }) {
   const id      = randomBytes(8).toString('hex')
   const workDir = join(tmpdir(), `montaj-bundle-${id}`)
   mkdirSync(workDir, { recursive: true })
@@ -85,7 +86,6 @@ export async function bundleComponent({ componentPath, props, fps, durationFrame
   const boundary = overlayReadBoundary({ projectDir, workDir, fontsDir: fontsBaseDir, props, files: [componentPath] })
 
   const shimPath   = join(workDir, 'shim.jsx')
-  const bundlePath = join(workDir, 'bundle.js')
   const htmlPath   = join(workDir, 'index.html')
 
   // The MINIMAL `GeometryItem` (@bycrux/timeline-core/src/geometry.js) the bake
@@ -121,12 +121,12 @@ export async function bundleComponent({ componentPath, props, fps, durationFrame
   let result
   try {
     // The icons, three.js and Recharts only when one of the overlay's files uses them (overlay-page.js).
-    result = await buildPage(options, workDir, (options) => esbuild.build({
+    result = await buildPage(options, workDir, (options, outfile) => esbuild.build({
       ...options,
       entryPoints: [shimPath],
-      outfile:     bundlePath,
+      outfile,
       metafile:    true,
-    }), { stubIcons })
+    }), { stubIcons, everyLibrary })
   } catch (err) {
     cleanupBundle(workDir)
     throw err
@@ -143,6 +143,7 @@ export async function bundleComponent({ componentPath, props, fps, durationFrame
 export function cleanupBundle(workDir) {
   rmSync(workDir, { recursive: true, force: true })
   liveBundles.delete(workDir)
+  forgetPage(workDir)
 }
 
 /** Every bundle's temp directory not yet cleaned up, from the moment it is made (bundling takes a while). */

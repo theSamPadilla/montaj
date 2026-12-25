@@ -38,6 +38,7 @@ import { createHash } from 'crypto'
 import { createInterface } from 'readline'
 
 import { bundleComponent, cleanupBundle, resolveFilePath } from './bundle.js'
+import { lacksLibrary, wholePage } from './overlay-page.js'
 import { overlayPageLaunchOptions, installPageGuard, prefetchPropsUrls } from './page-guard.js'
 import { installFxRead, keyProps } from './fx-read.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
@@ -878,7 +879,7 @@ export async function sampleInSessions({ count, sampleWith, order = [...Array(co
 
 /**
  * PL89: an overlay's page, bundled, loaded and mounted, ready for captureOverlay: { browser, page, guard, pageErrors,
- * fontFailures, stageWarnings, workDir, recordedInputs }. With a session the browser is the session's (createSampleSession) and stays
+ * fontFailures, stageWarnings, htmlPath, load, workDir, recordedInputs }. With a session the browser is the session's (createSampleSession) and stays
  * open; without one it is this page's own, and the caller closes it. On a failure what it opened is closed.
  */
 async function openOverlayPage({ componentPath, props, fps, effectiveDuration, width, height, googleFonts, projectDir, session = null, deviceScaleFactor = 1 }) {
@@ -947,17 +948,20 @@ async function openOverlayPage({ componentPath, props, fps, effectiveDuration, w
     // networkidle0 is critical for font loading — fonts are not loaded until
     // React commits to DOM, and we need the woff2 fetches to complete before
     // we measure text layout. A ready stage has no page font and holds each frame for what it loads itself.
-    await page.goto(toFileHref(htmlPath), { waitUntil: readyStage ? 'load' : 'networkidle0' })
+    const load = async (path) => {
+      await page.goto(toFileHref(path), { waitUntil: readyStage ? 'load' : 'networkidle0' })
 
-    // Verify the component mounted
-    const ready = await page.evaluate(() => typeof window.__setFrame === 'function')
-    if (!ready) {
-      const errDetail = pageErrors.length ? pageErrors.join(' | ') : 'no JS errors captured'
-      const err = new Error(`window.__setFrame not initialized: ${errDetail}`)
-      err.sampleError = 'overlay_eval_failed'
-      throw err
+      // Verify the component mounted
+      const ready = await page.evaluate(() => typeof window.__setFrame === 'function')
+      if (!ready) {
+        const errDetail = pageErrors.length ? pageErrors.join(' | ') : 'no JS errors captured'
+        const err = new Error(`window.__setFrame not initialized: ${errDetail}`)
+        err.sampleError = 'overlay_eval_failed'
+        throw err
+      }
     }
-    return { browser, page, guard, pageErrors, fontFailures, stageWarnings, workDir, recordedInputs }
+    await load(htmlPath)
+    return { browser, page, guard, pageErrors, fontFailures, stageWarnings, htmlPath, load, workDir, recordedInputs }
   } catch (err) {
     if (page && session) await page.close().catch(() => {})
     if (browser && !session) await browser.close()
@@ -967,9 +971,27 @@ async function openOverlayPage({ componentPath, props, fps, effectiveDuration, w
 }
 
 /**
- * PL89: one frame of an open overlay page (openOverlayPage) to `outPath`: { measurements, degraded, warnings }.
+ * PL89: one frame of an open overlay page (openOverlayPage) to `outPath`: { measurements, degraded, warnings }. An overlay
+ * that asks for a library its page was built without (overlay-page.js) is loaded again with every library, and its frame
+ * taken from that.
  */
-export async function captureOverlay({ page, guard, pageErrors, fontFailures, stageWarnings = new Set(), componentPath, frame, measure, width, height, outPath }) {
+export async function captureOverlay(ctx) {
+  let shot, failed = null
+  try { shot = await captureFrame(ctx) } catch (err) { failed = err }
+  const lacks = await lacksLibrary(ctx.page)
+  if (lacks) {
+    log(`${basename(ctx.componentPath)} uses ${lacks} in a way its files do not show: drawn from a page with every library`)
+    ctx.pageErrors.length = 0
+    ctx.stageWarnings?.clear()
+    await ctx.load(await wholePage(ctx.htmlPath))
+    return captureFrame(ctx)
+  }
+  if (failed) throw failed
+  return shot
+}
+
+/** captureOverlay's frame, from the page as it is. */
+async function captureFrame({ page, guard, pageErrors, fontFailures, stageWarnings = new Set(), componentPath, frame, measure, width, height, outPath }) {
   let measurements = undefined
   // A sample the page guard blocked anything in is not cached: what it shows
   // may depend on things outside the cache key (the workspace, the network).

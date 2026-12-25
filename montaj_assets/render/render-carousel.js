@@ -28,7 +28,7 @@ import { tmpdir }                                         from 'os'
 import { randomBytes }                                    from 'crypto'
 import { toFileHref, fontsCssHref, assetResolverSource, isAbsPath } from './file-url.js'
 import { overlayEsbuildOptions, overlayReadBoundary }     from './overlay-build.js'
-import { buildPage }                                      from './overlay-page.js'
+import { buildPage, forgetPage, lacksLibrary, wholePage } from './overlay-page.js'
 import { resolveTemplatePath }                            from './shipped-template.js'
 import { overlayPageLaunchOptions, installPageGuard, prefetchPropsUrls, overlayPageCspMeta, pageNeedsGoogleFonts } from './page-guard.js'
 import { parseGoogleFonts } from './google-fonts.js'
@@ -221,40 +221,11 @@ async function main(projectJsonPath, { out, clean, scale = DEFAULT_SCALE, pdf = 
             await page.setViewport({ width, height, deviceScaleFactor: scale })
             // Before the page loads: what it may read, and that it sends nothing out.
             const guard = await installPageGuard(page, { boundary, propsCache, needsGoogleFonts })
-            await page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0', timeout: 30_000 })
-
-            // Belt-and-suspenders: wait for all images to finish loading
-            const imagesLoaded = () => page.evaluate(() =>
-              Promise.all(
-                [...document.images].map(img =>
-                  img.complete ? null : new Promise(r => { img.onload = img.onerror = r })
-                )
-              )
-            )
-
-            // Wait for declared web fonts to be ready so text paints with the
-            // real family (e.g. Archivo Black) rather than a fallback — matching
-            // the editor preview. Raced against a 5s cap: a slow/blocked font
-            // fetch must never hang the render (it proceeds with the fallback).
-            const fontsReady = () => page.evaluate(() =>
-              Promise.race([
-                document.fonts ? document.fonts.ready : Promise.resolve(),
-                new Promise(r => setTimeout(r, 5000)),
-              ])
-            )
-
-            await imagesLoaded()
-            await fontsReady()
-
-            // If a font loaded after the slide mounted, remount it so anything
-            // it measured at mount is measured again with the real font (see
-            // __remountIfFontsChanged in bundleSlide's shim). The remounted
-            // <img> elements are new, so wait for them again, then for fonts,
-            // then let the result composite before the screenshot.
-            if (await page.evaluate(() => window.__remountIfFontsChanged?.() ?? false)) {
-              await imagesLoaded()
-              await fontsReady()
-              await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+            await openSlide(page, htmlPath)
+            const lacks = await lacksLibrary(page)
+            if (lacks) {
+              log(`  slide ${i + 1} uses ${lacks} in a way its files do not show: drawn from a page with every library`)
+              await openSlide(page, await wholePage(htmlPath))
             }
 
             // A slide image the page asked for and could not get fails the
@@ -277,6 +248,7 @@ async function main(projectJsonPath, { out, clean, scale = DEFAULT_SCALE, pdf = 
           }
         } finally {
           rmSync(workDir, { recursive: true, force: true })
+          forgetPage(workDir)
         }
 
         manifestSlides.push({ index: i + 1, file: fileName })
@@ -352,6 +324,48 @@ async function main(projectJsonPath, { out, clean, scale = DEFAULT_SCALE, pdf = 
   if (failures.length > 0) {
     log(`render completed with ${failures.length} failed slide(s) of ${slides.length}`)
     process.exitCode = 1
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Open one slide's page and wait until everything on it is there: images, fonts, and what was measured with them.
+// ---------------------------------------------------------------------------
+
+async function openSlide(page, htmlPath) {
+  await page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0', timeout: 30_000 })
+
+  // Belt-and-suspenders: wait for all images to finish loading
+  const imagesLoaded = () => page.evaluate(() =>
+    Promise.all(
+      [...document.images].map(img =>
+        img.complete ? null : new Promise(r => { img.onload = img.onerror = r })
+      )
+    )
+  )
+
+  // Wait for declared web fonts to be ready so text paints with the
+  // real family (e.g. Archivo Black) rather than a fallback — matching
+  // the editor preview. Raced against a 5s cap: a slow/blocked font
+  // fetch must never hang the render (it proceeds with the fallback).
+  const fontsReady = () => page.evaluate(() =>
+    Promise.race([
+      document.fonts ? document.fonts.ready : Promise.resolve(),
+      new Promise(r => setTimeout(r, 5000)),
+    ])
+  )
+
+  await imagesLoaded()
+  await fontsReady()
+
+  // If a font loaded after the slide mounted, remount it so anything
+  // it measured at mount is measured again with the real font (see
+  // __remountIfFontsChanged in bundleSlide's shim). The remounted
+  // <img> elements are new, so wait for them again, then for fonts,
+  // then let the result composite before the screenshot.
+  if (await page.evaluate(() => window.__remountIfFontsChanged?.() ?? false)) {
+    await imagesLoaded()
+    await fontsReady()
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
   }
 }
 
@@ -486,7 +500,6 @@ createRoot(document.getElementById('root')).render(<Root />)
 `
 
   const shimPath   = join(workDir, 'shim.jsx')
-  const bundlePath = join(workDir, 'bundle.js')
   const htmlPath   = join(workDir, 'index.html')
 
   writeFileSync(shimPath, shim)
@@ -496,14 +509,15 @@ createRoot(document.getElementById('root')).render(<Root />)
   const options = overlayEsbuildOptions({ boundary })
   try {
     // The icons, three.js and Recharts only when one of the slide's overlays uses them (overlay-page.js).
-    await buildPage(options, workDir, (options) => esbuild.build({
+    await buildPage(options, workDir, (options, outfile) => esbuild.build({
       ...options,
       entryPoints: [shimPath],
-      outfile:     bundlePath,
+      outfile,
       metafile:    true,
     }))
   } catch (err) {
     rmSync(workDir, { recursive: true, force: true })
+    forgetPage(workDir)
     throw err
   }
 

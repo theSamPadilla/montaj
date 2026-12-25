@@ -1,12 +1,14 @@
 // render/test/overlay-page.test.mjs
 //
 // overlay-page.js: a page holds only the libraries its overlay uses. What must never happen is an overlay that drew
-// before and does not now, so most of this is about the pages that stay as they were, with every library:
+// before and does not now, so most of this is about the pages that stay as they were, with every library, and about the
+// picture of an overlay the search was wrong about:
 //
 //   (a) the search: every name an overlay is handed belongs to a library or to every page, every library is found by
 //       each of its names, and every way to reach one without naming it, or to go on by itself, asks for them all;
 //   (b) the page that is built: what it weighs, what it reports as its inputs, how it fails;
-//   (c) what it draws, in a real browser.
+//   (c) what it draws, in a real browser;
+//   (d) an overlay that reaches a library the search missed: a sample, a sheet, an export and a slide all show it.
 import { test, describe, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -15,9 +17,11 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { bundleComponent, cleanupBundle } from '../bundle.js'
+import { exportPages } from '../export-pages.js'
 import { FFMPEG } from '../ffmpeg-bin.js'
-import { LIBRARIES, librariesUsed } from '../overlay-page.js'
-import { sampleOverlay } from '../sample-frame.js'
+import { LIBRARIES, lacksLibrary, librariesUsed, wholePage } from '../overlay-page.js'
+import { renderAllSegments } from '../renderer.js'
+import { createSampleSession, sampleOverlay } from '../sample-frame.js'
 
 const RENDER = join(dirname(fileURLToPath(import.meta.url)), '..')
 const EVERY = Object.keys(LIBRARIES)
@@ -193,14 +197,19 @@ describe('the page', () => {
 // (c) what it draws
 // ---------------------------------------------------------------------------
 
-/** RGB of the centre pixel of a sample of the first file. */
-async function centre(texts) {
-  const [componentPath] = files(texts), out = join(dir, `s${++n}.png`)
-  const res = await sampleOverlay({ componentPath, props: {}, frame: 0, fps: 30, width: 200, height: 200, outPath: out })
-  assert.deepEqual(res.warnings ?? [], [])
-  const r = spawnSync(FFMPEG, ['-v', 'error', '-i', out, '-vf', 'crop=1:1:100:100', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { encoding: 'buffer' })
+/** RGB of the centre pixel of every frame of a picture or a film. */
+function centres(file) {
+  const r = spawnSync(FFMPEG, ['-v', 'error', '-i', file, '-vf', 'crop=2:2:iw/2:ih/2,scale=1:1:flags=area,format=rgb24', '-f', 'rawvideo', '-'], { encoding: 'buffer' })
   assert.equal(r.status, 0, `ffmpeg: ${r.stderr}`)
-  return [...r.stdout.subarray(0, 3)]
+  return Array.from({ length: r.stdout.length / 3 }, (_, i) => [...r.stdout.subarray(i * 3, i * 3 + 3)])
+}
+
+/** RGB of the centre pixel of a sample of the first file. */
+async function centre(texts, { frame = 0, ...opts } = {}) {
+  const [componentPath] = files(texts), out = join(dir, `s${++n}.png`)
+  const res = await sampleOverlay({ componentPath, props: {}, frame, fps: 30, width: 200, height: 200, outPath: out, ...opts })
+  assert.deepEqual(res.warnings ?? [], [])
+  return centres(out)[0]
 }
 const paints = (colour) => `export default function O() { return <div style={{ position: 'absolute', inset: 0, background: ${colour} }} /> }\n`
 
@@ -221,5 +230,171 @@ describe('the picture', () => {
     assert.deepEqual(await centre({
       'o.jsx': `export default function O() { return <BarChart width={200} height={200} data={[{ v: 1 }]} margin={{ top: 0, right: 0, bottom: 0, left: 0 }} barCategoryGap={0}><Bar dataKey="v" fill="#0000ff" isAnimationActive={false} /></BarChart> }\n`,
     }), [0, 0, 255])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// (d) what the search misses
+// ---------------------------------------------------------------------------
+
+// A way to the global object that the search does not know. Should it learn this one, find another: what is tested here is
+// what happens when it is wrong.
+const MISSED = `const root = top\nconst get = (...parts) => root[parts.join('')]\n`
+const FILL = `position: 'absolute', inset: 0`
+/** Overlays that fill the frame with one colour, each by a library the search misses. */
+const MISSES = {
+  THREE: [`export default () => <div style={{ ${FILL}, background: '#' + new (get('TH', 'REE').Color)(0, 1, 0).getHexString() }} />`, [0, 255, 0]],
+  Ph: [`export default () => { const Icon = get('P', 'h').Square; return <div style={{ ${FILL} }}><Icon size={200} weight="fill" color="#ff0000" /></div> }`, [255, 0, 0]],
+  FaIcon: [`export default () => { const Icon = get('Fa', 'Icon'); return <div style={{ ${FILL} }}><Icon icon={get('Fa', 'Solid').faSquare} style={{ color: '#ff00ff', width: 400, height: 400, marginLeft: -100, marginTop: -100 }} /></div> }`, [255, 0, 255]],
+  BarChart: [`export default () => { const Chart = get('Ba', 'rChart'), One = get('Ba', 'r'); return <Chart width={200} height={200} data={[{ v: 1 }]} margin={{ top: 0, right: 0, bottom: 0, left: 0 }} barCategoryGap={0}><One dataKey="v" fill="#0000ff" isAnimationActive={false} /></Chart> }`, [0, 0, 255]],
+}
+/** One that is white until frame 20 and only then asks for three.js. */
+const LATE = `${MISSED}export default ({ frame }) => <div style={{ ${FILL}, background: frame < 20 ? '#ffffff' : '#' + new (get('TH', 'REE').Color)(0, 1, 0).getHexString() }} />\n`
+
+/** What `work` returns, and the lines it wrote to stderr that say a picture was taken again. */
+async function takenAgain(work) {
+  const write = process.stderr.write, lines = []
+  process.stderr.write = function (text, ...rest) {
+    if (/with every library/.test(text)) lines.push(String(text))
+    return write.call(this, text, ...rest)
+  }
+  try { return { result: await work(), lines } } finally { process.stderr.write = write }
+}
+
+/** Renders `frameCount` frames of the overlay as an export does; returns the centre of each frame, and what was reported. */
+async function film(text, { frameCount, workers = 1 }) {
+  const [componentPath] = files({ 'o.jsx': text })
+  const b = await bundleComponent({ componentPath, ...PAGE, durationFrames: frameCount })
+  try {
+    const { result: [seg], lines } = await takenAgain(() => renderAllSegments([{
+      id: 'o', componentPath, htmlPath: b.htmlPath, fps: 30, width: 200, height: 200, captureScale: 1, frameCount, startSeconds: 0, endSeconds: frameCount / 30,
+      outputPath: join(dirname(componentPath), 'out.mkv'), boundary: b.boundary, needsGoogleFonts: false,
+    }], { workers }))
+    return { frames: centres(seg.webmPath), lines, left: readdirSync(b.workDir) }
+  } finally { cleanupBundle(b.workDir) }
+}
+const near = (a, b) => a.every((v, i) => Math.abs(v - b[i]) <= 3)
+
+describe('an overlay that reaches a library the search missed', () => {
+  test('is one: the search finds nothing in any of these', async () => {
+    for (const text of [...Object.values(MISSES).map(([text]) => MISSED + text), LATE]) assert.deepEqual(await used(text), [], text)
+  })
+
+  test('a sample shows it, and says so in the log only', { timeout: 180_000 }, async () => {
+    for (const [name, [text, colour]] of Object.entries(MISSES)) {
+      const { result, lines } = await takenAgain(() => centre({ 'o.jsx': `${MISSED}${text}\n` }))
+      assert.deepEqual(result, colour, name)
+      assert.equal(lines.length, 1, `${name}: ${lines}`)
+      assert.match(lines[0], new RegExp(`o\\.jsx uses ${name} in a way`))
+    }
+  })
+
+  test('a sheet shows it in the frame that first asks for it, and keeps that page', { timeout: 120_000 }, async () => {
+    const [componentPath] = files({ 'o.jsx': LATE }), session = createSampleSession()
+    try {
+      const { result, lines } = await takenAgain(async () => {
+        const seen = []
+        for (const frame of [0, 25, 5, 30]) {
+          const outPath = join(dir, `s${++n}.png`)
+          await sampleOverlay({ componentPath, props: {}, frame, fps: 30, width: 200, height: 200, durationFrames: 60, outPath, session })
+          seen.push(centres(outPath)[0])
+        }
+        return seen
+      })
+      assert.deepEqual(result, [[255, 255, 255], [0, 255, 0], [255, 255, 255], [0, 255, 0]])
+      assert.equal(lines.length, 1)
+    } finally { await session.close() }
+  })
+
+  test('a film shows it, whether asked for at once or in a later frame, and every frame once', { timeout: 240_000 }, async () => {
+    const at = await film(`${MISSED}${MISSES.THREE[0]}\n`, { frameCount: 5 })
+    assert.equal(at.frames.length, 5)
+    assert.ok(at.frames.every((c) => near(c, [0, 255, 0])), JSON.stringify(at.frames))
+    assert.equal(at.lines.length, 1)
+    assert.ok(at.left.includes('whole.js'))
+    const later = await film(LATE, { frameCount: 40 })
+    assert.equal(later.frames.length, 40)
+    later.frames.forEach((c, f) => assert.ok(near(c, f < 20 ? [255, 255, 255] : [0, 255, 0]), `frame ${f}: ${c}`))
+    assert.equal(later.lines.length, 1)
+  })
+
+  test('the pieces of one film, on several browsers, share one page with every library', { timeout: 240_000 }, async () => {
+    const { frames, lines, left } = await film(`${MISSED}${MISSES.Ph[0]}\n`, { frameCount: 400, workers: 3 })
+    assert.equal(frames.length, 400)
+    assert.ok(frames.every((c) => near(c, [255, 0, 0])))
+    assert.ok(lines.length >= 1 && lines.length <= 3, `${lines.length} pieces were taken again`)
+    assert.deepEqual(left.filter((f) => f.startsWith('whole')).sort(), ['whole.html', 'whole.js'])
+  })
+
+  test('a slide shows it', { timeout: 120_000 }, async () => {
+    const own = join(dir, `o${++n}`)
+    mkdirSync(own)
+    writeFileSync(join(own, 'o.jsx'), `${MISSED}${MISSES.Ph[0]}\n`)
+    writeFileSync(join(own, 'project.json'), JSON.stringify({ version: '0.2', id: 'c', name: 'c', projectType: 'carousel', settings: { aspect: '1:1', resolution: [1080, 1080] }, slides: [{ id: 's', background: { type: 'color', color: '#ffffff' }, elements: [{ id: 'e', type: 'overlay', x: 0, y: 0, w: 200, h: 200, overlay: { template: join(own, 'o.jsx'), props: {} } }] }] }))
+    const r = spawnSync(process.execPath, [join(RENDER, 'render-carousel.js'), '--project-json', join(own, 'project.json'), '--out', join(own, 'out')], { encoding: 'utf8', env: { ...process.env, MONTAJ_WORKSPACE_DIR: dir } })
+    assert.equal(r.status, 0, r.stderr)
+    assert.match(r.stderr, /slide 1 uses Ph in a way its files do not show/)
+    const c = spawnSync(FFMPEG, ['-v', 'error', '-i', join(own, 'out', 'slide_01.png'), '-vf', 'crop=2:2:100:100,scale=1:1:flags=area,format=rgb24', '-f', 'rawvideo', '-'], { encoding: 'buffer' })
+    assert.deepEqual([...c.stdout], [255, 0, 0], r.stderr)
+  })
+
+  test('one whose libraries were found is never taken again, and its page has nothing on their names', { timeout: 120_000 }, async () => {
+    const { lines, left, frames } = await film(paints(`'#' + new THREE.Color(0, 1, 0).getHexString()`), { frameCount: 3 })
+    assert.ok(frames.every((c) => near(c, [0, 255, 0])))
+    assert.deepEqual(lines, [])
+    assert.ok(!left.some((f) => f.startsWith('whole')), `${left}`)
+    const wired = async (text, opts) => (await built({ 'o.jsx': text }, opts)).text.match(/__montajLacks \?\?= name; return value/g)?.length ?? 0
+    assert.equal(await wired(draws('plain')), 1)
+    assert.equal(await wired(draws(`{String(window['Ph'])}`)), 0, 'a page with every library is as it always was')
+  })
+
+  test('the page with every library is built once, beside the first, which stays as it was', { timeout: 120_000 }, async () => {
+    const [componentPath] = files({ 'o.jsx': `${MISSED}${MISSES.Ph[0]}\n` })
+    const b = await bundleComponent({ componentPath, ...PAGE })
+    try {
+      const first = readFileSync(join(b.workDir, 'bundle.js'), 'utf8'), html = readFileSync(b.htmlPath, 'utf8')
+      const [one, two] = await Promise.all([wholePage(b.htmlPath), wholePage(b.htmlPath)])
+      assert.equal(one, two)
+      assert.equal(one, join(b.workDir, 'whole.html'))
+      assert.equal(readFileSync(one, 'utf8'), html.replace('bundle.js', 'whole.js'))
+      assert.equal(readFileSync(join(b.workDir, 'bundle.js'), 'utf8'), first)
+      assert.equal(readFileSync(b.htmlPath, 'utf8'), html)
+      assert.ok(statSync(join(b.workDir, 'whole.js')).size > 10 * first.length)
+    } finally { cleanupBundle(b.workDir) }
+  })
+
+  test('a page with every library that could not be built can be asked for again', { timeout: 60_000 }, async () => {
+    const [componentPath] = files({ 'o.jsx': `${MISSED}${MISSES.Ph[0]}\n` }), text = readFileSync(componentPath, 'utf8')
+    const b = await bundleComponent({ componentPath, ...PAGE })
+    try {
+      rmSync(componentPath)
+      await assert.rejects(wholePage(b.htmlPath), /Could not resolve/)
+      writeFileSync(componentPath, text)
+      assert.equal(await wholePage(b.htmlPath), join(b.workDir, 'whole.html'))
+    } finally { cleanupBundle(b.workDir) }
+  })
+
+  test('a page that has crashed, hangs, or answers something else lacks nothing: its own error is the one reported', async (t) => {
+    const says = (evaluate) => lacksLibrary({ evaluate })
+    assert.equal(await says(async () => 'THREE'), 'THREE')
+    assert.equal(await says(async () => null), null)
+    assert.equal(await says(async () => ({ of: 'the overlay' })), null)
+    assert.equal(await says(async () => { throw new Error('Target closed') }), null)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const hangs = says(() => new Promise(() => {}))
+    t.mock.timers.tick(10_000)
+    assert.equal(await hangs, null)
+  })
+
+  test('a page that is exported as a file holds what it held before the search: nobody could ask it', { timeout: 120_000 }, async () => {
+    const own = join(dir, `o${++n}`)
+    mkdirSync(own)
+    writeFileSync(join(own, 'o.jsx'), `${MISSED}${MISSES.THREE[0]}\n`)
+    writeFileSync(join(own, 'project.json'), JSON.stringify({ version: '0.2', id: 'p', name: 'p', status: 'draft', settings: { resolution: [200, 200], fps: 30 }, tracks: [[], [{ id: 'e', type: 'overlay', src: join(own, 'o.jsx'), start: 0, end: 1, props: {} }]] }))
+    const cwd = process.cwd()
+    try {
+      const { dir: out, pages } = await exportPages({ projectPath: join(own, 'project.json'), outDir: join(own, 'pages') })
+      assert.ok(statSync(join(out, pages[0].file)).size > 600_000, 'three.js is in the page')
+    } finally { process.chdir(cwd) }
   })
 })
