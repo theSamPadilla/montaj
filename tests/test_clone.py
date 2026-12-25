@@ -23,6 +23,7 @@ import lib.ingest as ingest_mod
 import project.init as init_mod
 import serve.routes.files as files_mod
 import serve.save_media as save_media
+from lib.converted import stem_is_taken
 from serve.server import app
 
 on_a_mac = pytest.mark.skipif(sys.platform != "darwin", reason="clonefile is macOS only")
@@ -275,7 +276,11 @@ def test_what_a_crash_leaves_is_swept_when_the_project_is_opened(folder, monkeyp
 
 # --- names ------------------------------------------------------------------------------------------------------------
 
-NAMES = ("clip.mov", "clip.mp4", "CLIP.MOV", "dusk.mp4", "Größe 1.mov")
+NAMES = ("clip.mov", "clip.mp4", "CLIP.MOV", "dusk.mp4", "Größe 1.mov", "noon.mov")
+
+
+def _a_stem_each(folder):
+    return not any(stem_is_taken(folder, n, in_place=True) for n in os.listdir(folder))
 
 
 @both
@@ -286,14 +291,16 @@ def test_a_clone_gets_the_name_a_copy_gets(tmp_path, cloning, copies, settled, m
         there.mkdir()
         (there / "clip.mov").write_bytes(b"there before")
         (there / "dusk.mp4").symlink_to(tmp_path / "nowhere.mp4")
+        (there / "noon_normalized_sdr_bt709.mp4").write_bytes(b"made from a noon.mov that is gone")
         if way == "copied":
             monkeypatch.setattr(clone, "_clonefile_fn", lambda: None)
         names[way] = [os.path.basename(bring_in(_clip(tmp_path, n), there)) for n in NAMES]
         assert (there / "clip.mov").read_bytes() == b"there before"
         assert not (tmp_path / "nowhere.mp4").exists(), "never written through a link"
-        assert len(os.listdir(there)) == 7
-    assert names["cloned"] == names["copied"] == ["clip_clip2.mov", "clip_clip3.mp4", "CLIP_clip4.MOV", "dusk_clip2.mp4", "Größe 1.mov"]
-    assert cloning.made == 5 and len(copies) == 5
+        assert len(os.listdir(there)) == 9 and _a_stem_each(there)
+    assert names["cloned"] == names["copied"]
+    assert names["cloned"][:5] == ["clip_clip2.mov", "clip_clip3.mp4", "CLIP_clip4.MOV", "dusk_clip2.mp4", "Größe 1.mov"]
+    assert cloning.made == 6 and len(copies) == 6
 
 
 @both
@@ -311,8 +318,7 @@ def test_imports_of_one_name_at_once_each_get_a_file(tmp_path, folder, cloning, 
         t.join(30)
     assert copies == [] and len(made) == 12
     assert all(Path(dest).read_bytes() == src.read_bytes() for src, dest in made.items())
-    assert len({Path(dest).stem.lower() for dest in made.values()}) == 12, "a stem each"
-    assert len(os.listdir(folder)) == 12
+    assert len(os.listdir(folder)) == 12 and _a_stem_each(folder)
 
 
 # --- room on the disk -------------------------------------------------------------------------------------------------
@@ -523,10 +529,11 @@ def test_an_upload_that_cannot_be_cloned_is_written_as_before(ws, client, writes
 def test_uploads_of_one_name_at_once_each_get_a_file(ws, client, cloning_open_files):
     bodies = [bytes([i]) * (MB + 1 + i) for i in range(8)]
     made = {}
-    threads = [threading.Thread(target=lambda b=b: made.__setitem__(b[:1], _upload(client, b))) for b in bodies]
+    threads = [threading.Thread(target=lambda b=b: made.__setitem__(b[:1], _upload(client, b, ("clip.mov", "CLIP.MP4")[b[0] % 2]))) for b in bodies]
     for t in threads:
         t.start()
     for t in threads:
         t.join(60)
     assert len(set(made.values())) == 8 and len(cloning_open_files) == 8
-    assert all(made[b[:1]].read_bytes() == b for b in bodies) and len(os.listdir(ws / "_uploads")) == 8
+    assert all(made[b[:1]].read_bytes() == b for b in bodies)
+    assert len(os.listdir(ws / "_uploads")) == 8 and _a_stem_each(ws / "_uploads")
