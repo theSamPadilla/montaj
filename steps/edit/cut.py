@@ -32,7 +32,7 @@ from lib.project_versions import commit_version, is_own_repo
 from lib.speech_apply import apply
 from lib.speech_build import DEFAULT_FEEL, FEELS
 from lib.speech_carry import TimeMap, carry
-from lib.speech_lines import _ends_sentence, load_words, norm, sidecar_for
+from lib.speech_lines import _ends_sentence, load_words, norm, read_once, sidecar_for
 from lib.take_select import BREAK_GAP_S, Selection, Unit, phrase_retakes, select
 from lib.speech_units import (FALLBACK_ERRORS, HESITATION_S, NON_MEDIA as _NON_MEDIA, UNIT_MAX_TOKENS,  # noqa: F401
                                build_units as _units, filler_test as _filler_test, find_track as _track,
@@ -1340,10 +1340,11 @@ def main():
     lo, hi = SILENCE_THRESHOLD_RANGE
     if args.silence_threshold is not None and not lo <= args.silence_threshold <= hi:
         fail("invalid_params", f"silence-threshold is a level in dB from {lo:.0f} to {hi:.0f}.")
-    if args.plan is not None:
-        _apply_plan(args, project_path, project_dir)
-    else:
-        _make_plan(args, project_path, project_dir)
+    with read_once():
+        if args.plan is not None:
+            _apply_plan(args, project_path, project_dir)
+        else:
+            _make_plan(args, project_path, project_dir)
 
 
 def _make_plan(args, project_path, project_dir):

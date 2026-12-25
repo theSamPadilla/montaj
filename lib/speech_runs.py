@@ -38,6 +38,7 @@ import threading
 import wave
 from pathlib import Path
 
+from lib.speech_lines import transcript_head
 from lib.common import (_absolute_whisper_paths, fail, ff_path, ffmpeg_bin, find_whisper_bin, quiet_failures, run,
                         run_whisper, whisper_language)
 from lib import speech_energy, voice
@@ -506,8 +507,7 @@ def transcribe_runs(media, out_prefix, model, language, detect=False):
 
 def _montaj_block(sidecar_path):
     try:
-        with open(sidecar_path, encoding="utf-8") as f:
-            block = json.load(f).get("montaj")
+        block = transcript_head(sidecar_path).get("montaj")
     except (OSError, ValueError, AttributeError):
         return None
     return block if isinstance(block, dict) else None

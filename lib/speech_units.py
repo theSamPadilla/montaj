@@ -9,7 +9,7 @@ from pathlib import Path
 from lib import speech_runs, write_places
 from lib.common import fail
 from lib.project_tracks import normalize_tracks
-from lib.speech_lines import _ends_sentence, load_words, sidecar_for
+from lib.speech_lines import _ends_sentence, load_words, sidecar_for, transcript_head
 from lib.speech_text import take_span
 from lib.take_select import BREAK_GAP_S, Unit
 
@@ -444,8 +444,7 @@ def language_of(arg, track, project_dir):
         if not sc:
             continue
         try:
-            with open(sc, encoding="utf-8") as f:
-                lang = ((json.load(f).get("result") or {}).get("language") or "").strip()
+            lang = ((transcript_head(sc).get("result") or {}).get("language") or "").strip()
         except (OSError, ValueError):
             continue
         words = [{"start": w.start} for w in load_words(sc)]
