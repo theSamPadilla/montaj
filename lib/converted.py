@@ -12,6 +12,7 @@ import functools
 import os
 import re
 import subprocess
+import unicodedata
 
 from lib.common import ff_path, ffprobe_bin
 from lib.look import MASTER_LOOK, PREVIOUS_MASTER_LOOKS
@@ -19,7 +20,8 @@ from lib.types.colorspace import ALL_COLOR_SPACES
 
 _CONVERTED = re.compile(r"^(?P<stem>.+)_normalized_(?:%s)(?:_(?:%s))?(?:_w203)?\.mp4$" % tuple(
     "|".join(map(re.escape, names)) for names in (ALL_COLOR_SPACES, (*PREVIOUS_MASTER_LOOKS, MASTER_LOOK))))
-CLIP_EXTENSIONS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi")
+CLIP_EXTENSIONS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".mts", ".m2ts", ".ts", ".3gp", ".mxf", ".mpg", ".mpeg",
+                   ".wmv", ".flv")      # render.js VIDEO_EXT
 
 
 def source_stem(path: str) -> str | None:
@@ -38,6 +40,27 @@ def clips_named(stem: str) -> list[str]:
         return []
     clips = [stem + n[len(name):] for n in found if n.startswith(name + ".") and n[len(name):].lower() in CLIP_EXTENSIONS]
     return [c for c in clips if os.path.isfile(c)]
+
+
+def stem_is_taken(folder, name: str, in_place: bool = False) -> bool:
+    """Whether a video named `name` would share its stem with one in `folder`, or with a file made from one that is gone.
+    Converted files and previews are named after the stem alone, so `a.mp4` beside `a.mov` would show, and write over,
+    the ones of `a.mov`. What lies there for a clip (`a.json`, `a.srt`) is no other clip. `in_place`: `name` is in the
+    folder already, and what was made from its stem may be its own."""
+    def parts(n):       # names that differ in case, or in how an accent is written, are one file on macOS
+        return os.path.splitext(unicodedata.normalize("NFC", n).casefold())
+
+    stem, ending = parts(name)
+    if ending not in CLIP_EXTENSIONS:
+        return False
+    try:
+        held = [parts(n) for n in os.listdir(folder)]
+    except OSError:
+        return False
+    clips = sum(s == stem and e in CLIP_EXTENSIONS for s, e in held)
+    if in_place:
+        return clips > 1
+    return clips > 0 or any(s.startswith((f"{stem}_normalized_", f"{stem}_proxy_")) for s, _ in held)
 
 
 def original_of(path: str) -> str:

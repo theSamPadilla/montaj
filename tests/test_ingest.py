@@ -13,6 +13,7 @@ deterministic.
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -334,8 +335,10 @@ def test_lazy_hdr_into_sdr_proxy_tonemaps_no_transcode(tmp_path, monkeypatch):
     monkeypatch.setattr(ing, "normalize", fail_normalize)
     monkeypatch.setattr(ing, "make_proxy", fake_make_proxy)
 
-    clip = ingest_source(str(proj), str(src), "sdr_bt709", "lazy")
+    probed = []
+    clip = ingest_source(str(proj), str(src), "sdr_bt709", "lazy", on_probe=probed.append)
 
+    assert probed == [info]
     staged = str(proj / "hdr.mov")
     assert clip["src"] == staged  # unchanged — no transcode
     assert len(proxy_calls) == 1
@@ -398,6 +401,29 @@ def test_staging_collision_suffix(tmp_path, monkeypatch):
     # probe failure → no dimensions, no proxy
     assert "sourceWidth" not in clip_a
     assert "proxySrc" not in clip_a
+
+
+def test_a_clip_never_shares_its_stem_with_another(tmp_path, monkeypatch):
+    """Converted files and previews are named after the stem alone, so `shot.mp4` would show those of `shot.mov`.
+    Added at once, one of them from the project's own folder."""
+    proj = tmp_path / "proj"
+    for f in ("proj/shot.mov", "a/shot.mp4", "b/shot.mkv", "c/shot.MOV", "d/shot.webm", "e/talk.mp4"):
+        (tmp_path / f).parent.mkdir(exist_ok=True)
+        (tmp_path / f).write_bytes(f.encode())
+    (proj / "talk_normalized_sdr_bt709.mp4").write_bytes(b"of a clip that is gone")
+    (proj / "shot.json").write_text("{}")
+    monkeypatch.setattr(ing, "probe_video", lambda _p: None)
+    monkeypatch.setattr(ing, "get_duration", lambda _p: 1.0)
+
+    files = [str(p) for p in tmp_path.rglob("*.*") if p.stem in ("shot", "talk") and p.suffix != ".json"]
+    with ThreadPoolExecutor(len(files)) as pool:
+        got = list(pool.map(lambda f: ingest_source(str(proj), f, "sdr_bt709")["src"], files))
+
+    assert [Path(g).read_bytes() for g in got] == [Path(f).read_bytes() for f in files]
+    assert all(Path(g).parent == proj and Path(g).suffix == Path(f).suffix for g, f in zip(got, files))
+    assert len({Path(g).stem.lower() for g in got}) == len(files)
+    assert Path(got[files.index(str(tmp_path / "e" / "talk.mp4"))]).name == "talk_clip2.mp4"
+    assert (proj / "shot.mov").read_bytes() == b"proj/shot.mov"
 
 
 def test_src_already_in_project_dir_uses_file_in_place(tmp_path, monkeypatch):

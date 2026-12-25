@@ -29,6 +29,7 @@ from audio_level import is_silent_audio
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))  # add repo root so `from lib.types...` works
 from lib.color_provenance import ProbeError, proxy_source_for
+from lib.converted import stem_is_taken
 from lib.disk_space import create_new, file_sizes, preflight, remove_partial
 from lib.normalize import probe_video, is_audio_only, is_normalized, normalized_output_path, normalize
 from lib.proxy import proxy_path_for, is_proxy_fresh, make_proxy
@@ -47,7 +48,8 @@ def _stage_into_project(src: str, project_dir: str, prefix: str) -> str:
 
     Faithful replication of project/init.py:_copy_into_workspace's copy path: on
     collision the destination is renamed ``<base>_<prefix><N><ext>`` where N
-    starts at 2. Returns the copied file's path.
+    starts at 2; ``a.mp4`` collides with ``a.mov`` too (`stem_is_taken`).
+    Returns the copied file's path.
 
     Replicated rather than imported: that helper is private, and importing
     project.init into a lib/ module would both invert the lib<-project
@@ -61,11 +63,12 @@ def _stage_into_project(src: str, project_dir: str, prefix: str) -> str:
     (say) ``<project_dir>/uploads/shot.mp4`` would get copied a second time to
     ``<project_dir>/shot.mp4`` (or ``shot_clip2.mp4`` on a name collision),
     leaving a duplicate on disk. Native-picker sources (outside project_dir)
-    are unaffected and still get copied in as before.
+    are unaffected and still get copied in as before, and so is a file beside
+    another clip of its stem, to get one of its own.
     """
-    if _is_inside(src, project_dir):
-        return src
     name = os.path.basename(src)
+    if _is_inside(src, project_dir) and not stem_is_taken(os.path.dirname(os.path.realpath(src)), name, in_place=True):
+        return src
     # §541: refuse before copying when the source will not fit (with headroom;
     # an unreadable size or free space never blocks).
     preflight(project_dir, file_sizes([src]))
@@ -73,7 +76,7 @@ def _stage_into_project(src: str, project_dir: str, prefix: str) -> str:
     # one name at once (GX010001.MP4 repeats across cards) never pick the same
     # file, and a failed copy removes only the file this import created.
     base, ext = os.path.splitext(name)
-    dest = create_new(project_dir, name, lambda _n, i: f"{base}_{prefix}{i}{ext}")
+    dest = create_new(project_dir, name, lambda _n, i: f"{base}_{prefix}{i}{ext}", taken=stem_is_taken)
     try:
         shutil.copy2(src, dest)
     except BaseException:
@@ -91,6 +94,7 @@ def ingest_source(
     proxy: bool = True,
     clip_id: str | None = None,
     should_stop=None,
+    on_probe=None,
 ) -> dict:
     """Ingest one source video into an initialized project; return its clip dict.
 
@@ -113,6 +117,8 @@ def ingest_source(
         OMITTED entirely so the caller (e.g. the add-clip route) assigns the
         final id when appending to ``project["sources"]`` — this keeps id
         allocation the caller's responsibility, exactly as init owns ``clip-<i>``.
+      on_probe: called with probe_video's answer for the staged file (None for
+        one that isn't video), so a caller that needs it doesn't ask again.
 
     Returns a clip dict of the same shape init writes, plus source dimensions:
         {"id"?, "type": "video" (or "audio" for an audio file), "src", "start": 0.0, "end": 0.0,
@@ -130,6 +136,8 @@ def ingest_source(
 
     staged_src = os.path.abspath(_stage_into_project(os.path.abspath(src_path), project_dir, "clip"))
     info = probe_video(staged_src)
+    if on_probe is not None:
+        on_probe(info)
 
     clip: dict = {}
     if clip_id is not None:

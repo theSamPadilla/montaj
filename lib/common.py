@@ -154,13 +154,19 @@ def ffmpeg_error_tail(stderr, lines: int = 10) -> str:
     return "\n".join(kept[-lines:])
 
 
-def run(cmd: list[str], timeout: int = 300, check: bool = True, cwd: str = None, done=None) -> subprocess.CompletedProcess:
+def run(cmd: list[str], timeout: int = 300, check: bool = True, cwd: str = None, done=None, with_us: bool = False,
+        **popen) -> subprocess.CompletedProcess:
     """Run a command without a shell, capture output. ``cwd`` defaults to the
     caller's own (unchanged). ``done``: for a command that does many things one
     after another, a function that says how many are finished; ``timeout`` then
-    starts again with each of them (``_run_each``)."""
-    r = (subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=timeout, cwd=cwd) if done is None
-         else _run_each(cmd, timeout, cwd, done))
+    starts again with each of them (``_run_each``). ``with_us``: the command ends
+    when this process does (``_ends_with_us``). ``popen``: more arguments for
+    subprocess, such as ``creationflags``."""
+    if with_us:
+        with _ends_with_us(cmd) as (watched, more):
+            return run(watched, timeout, check, cwd, done, **popen, **more)
+    r = (subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=timeout, cwd=cwd, **popen) if done is None
+         else _run_each(cmd, timeout, cwd, done, **popen))
     if check and r.returncode != 0:
         # §541: a tool that reports a full disk in its own words (ffmpeg's
         # "Error writing trailer: No space left on device") is disk_full.
@@ -173,11 +179,31 @@ def run(cmd: list[str], timeout: int = 300, check: bool = True, cwd: str = None,
 
 LOOK_S = 2.0    # how often _run_each asks how far the command is; the command's end is noticed at once
 
+# Becomes "$@" and leaves a watcher beside it, which kills it if standard input ends without a line.
+_UNTIL_STDIN_ENDS = 'exec 3<&0; { read -r _ <&3 || kill -9 $$; } >/dev/null 2>&1 & exec "$@" </dev/null 3<&-'
 
-def _run_each(cmd, timeout, cwd, done):
+
+@contextlib.contextmanager
+def _ends_with_us(cmd):
+    """``cmd`` and the subprocess arguments with which it ends when this process does, killed or not. On macOS and Linux
+    a killed process leaves its commands running; a pipe it held tells them. Windows: as it is, the app ends serve's
+    whole tree there."""
+    if os.name != "posix":
+        yield cmd, {}
+        return
+    theirs, ours = os.pipe()
+    try:
+        yield ["/bin/sh", "-c", _UNTIL_STDIN_ENDS, "sh", *cmd], {"stdin": theirs}
+    finally:
+        os.write(ours, b"\n")      # the command is over, the watcher may go
+        os.close(ours)
+        os.close(theirs)
+
+
+def _run_each(cmd, timeout, cwd, done, **popen):
     """``subprocess.run`` whose ``timeout`` starts again each time ``done()`` has grown. The time is counted in looks,
     so the hours a computer sleeps are one look, not a command that is stuck."""
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd) as proc:
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd, **popen) as proc:
         try:
             before, quiet = done(), 0.0
             while True:

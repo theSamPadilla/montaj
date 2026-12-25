@@ -13,6 +13,7 @@ HAS_ZSCALE = HAS_FFMPEG and "zscale" in subprocess.run(
     [FFMPEG_BIN, "-hide_banner", "-filters"], capture_output=True, text=True).stdout
 
 sys.path.insert(0, str(REPO_ROOT))
+from lib.common import get_duration
 from lib.project_tracks import track_items
 
 
@@ -495,7 +496,7 @@ def test_assets_are_typed_from_the_file(tmp_path):
 # (require ffmpeg)
 # ---------------------------------------------------------------------------
 
-def _make_clip(path: Path, *, width=640, height=480, sample_rate=48000, duration=1, rotation=0, fps=30):
+def _make_clip(path: Path, *, width=640, height=480, sample_rate=48000, duration=1, rotation=0, fps=30, pix_fmt="yuv420p"):
     """Make a small synthetic video clip — used by parallel + modal-resolution tests.
 
     Pass `rotation` (e.g. -90) to simulate iPhone vertical recording — adds a
@@ -507,7 +508,7 @@ def _make_clip(path: Path, *, width=640, height=480, sample_rate=48000, duration
         "-f", "lavfi", "-i", f"color=red:size={width}x{height}:rate={fps}:duration={duration}",
         "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={sample_rate}:duration={duration}",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
-        "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "30",
+        "-pix_fmt", pix_fmt, "-g", "30", "-keyint_min", "30",
         "-c:a", "aac", "-ar", str(sample_rate),
     ]
     if rotation:
@@ -2018,6 +2019,22 @@ def test_init_lazy_proxy_concurrent_children_freshness_short_circuits(tmp_path):
         f"expected exactly 1 proxy encode for the shared source, got {len(encode_blocks)} "
         f"— freshness short-circuit did not dedupe concurrent children"
     )
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not available")
+@pytest.mark.parametrize("mode", ["eager", "lazy"])
+def test_two_clips_of_one_name_keep_their_own_footage(tmp_path, mode):
+    """harbour.mp4 and harbour.mov. Converted files and previews are named after a clip's stem alone
+    (lib.converted.stem_is_taken), and the second clip used to get the first one's."""
+    clips = [tmp_path / "harbour.mp4", tmp_path / "harbour.mov"]
+    for clip, length in zip(clips, (1, 2)):
+        _make_clip(clip, duration=length, pix_fmt="yuv422p")        # which eager converts
+    result = run_init("--clips", *map(str, clips), "--normalize", mode, "--prompt", "test",
+                      env_override={"MONTAJ_WORKSPACE_DIR": str(tmp_path / "ws")})
+    assert result.returncode == 0, result.stderr
+    sources = json.loads(_project_path_from_stdout(result.stdout).read_text())["sources"]
+    for field in ("src", "proxySrc"):
+        assert [round(get_duration(s[field])) for s in sources] == [1, 2], field
 
 
 # ---------------------------------------------------------------------------

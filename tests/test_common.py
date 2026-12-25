@@ -621,6 +621,43 @@ def test_run_leaves_cwd_unset_for_other_callers(monkeypatch):
     assert seen["kw"].get("cwd") is None
 
 
+@pytest.mark.parametrize("done", [None, lambda: 0])
+def test_run_hands_other_arguments_to_the_process(done):
+    r = common.run([sys.executable, "-c", "import os; print(os.environ['SAID'])"], done=done, env={**os.environ, "SAID": "yes"})
+    assert r.stdout.strip() == "yes"
+
+
+def processes_with(mark, wait=10):
+    """The command lines on this computer that hold `mark`, once there are none or `wait` seconds have passed."""
+    until = time.monotonic() + wait
+    while True:
+        out = subprocess.run(["ps", "-Awwo", "args"], capture_output=True, text=True, check=True).stdout
+        left = [line for line in out.splitlines() if mark in line]
+        if not left or time.monotonic() > until:
+            return left
+        time.sleep(0.05)
+
+
+def test_run_with_us_is_the_command_as_without(tmp_path):
+    said = "import sys; print(sys.argv[2:]); print('no', file=sys.stderr); sys.exit(7)"
+    args = ["a b", "$HOME", "it's", '"q"', "*", "", "-n", "; exit 1"]
+    for done in (None, lambda: 0):
+        r = common.run([sys.executable, "-c", said, str(tmp_path), *args], check=False, done=done, with_us=True)
+        assert (r.returncode, r.stdout.strip(), r.stderr.strip()) == (7, str(args), "no")
+    if os.name == "posix":
+        assert common.run(["/bin/sh", "-c", "read x; kill -TERM $$", str(tmp_path)], check=False, with_us=True).returncode == -15
+        assert processes_with(str(tmp_path)) == []        # nor is the watcher left
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
+def test_run_with_us_that_stands_still_is_stopped(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "LOOK_S", 0.05)
+    for done in (None, lambda: 0):
+        with pytest.raises(subprocess.TimeoutExpired):
+            common.run([sys.executable, "-c", "import time; time.sleep(60)", str(tmp_path)], timeout=1, done=done, with_us=True)
+        assert processes_with(str(tmp_path)) == []
+
+
 # ── ff_seconds() (§478) ──────────────────────────────────────────────────────
 # ffmpeg refuses a time in exponent notation ("Invalid duration"), and str() writes any |x| under 1e-4 that way.
 

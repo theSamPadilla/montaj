@@ -648,6 +648,31 @@ def test_run_atomic_encode_is_stopped_when_it_stands_still(tmp_path, monkeypatch
     assert os.listdir(out.parent) == []
 
 
+@pytest.mark.skipif(os.name != "posix", reason="the app ends serve's whole tree on Windows")
+@pytest.mark.parametrize("behind", [False, True])
+def test_an_encode_ends_with_the_process_that_runs_it(tmp_path, behind):
+    """The app kills a serve that does not stop at once. Its encode went on for minutes, for a temp nobody renames, and
+    beside the one the next serve starts. `behind`: at a background conversion's priority."""
+    from tests.test_common import processes_with
+    serve = ("import sys\n"
+             "from lib.normalize import _run_atomic_encode\n"
+             "from serve.routes.steps import _behind_the_steps\n"
+             "tmp, out, behind = sys.argv[1:]\n"
+             "_run_atomic_encode([sys.executable, '-c', 'import sys, time; open(sys.argv[1], \"w\"); time.sleep(60)', tmp], tmp, out,\n"
+             "                   label='x', priority=_behind_the_steps if behind else None)\n")
+    tmp = tmp_path / "encode.tmp"
+    proc = subprocess.Popen([sys.executable, "-c", serve, str(tmp), str(tmp_path / "out.mp4"), "yes" if behind else ""],
+                            cwd=REPO_ROOT)
+    try:
+        while not tmp.exists():
+            assert proc.poll() is None
+            time.sleep(0.05)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert processes_with(str(tmp)) == []
+
+
 def test_run_atomic_encode_that_moves_its_index_does_not_stand_still(tmp_path, monkeypatch):
     """ffmpeg's +faststart writes a finished file once more to put the index first. The size stays the same."""
     again = ("for i in range(5):\n"

@@ -9,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from lib.canvas import SOURCE_DEFAULT, SOURCE_EXPLICIT, SOURCE_FOOTAGE, fps_from_rate, modal_dims
 from lib.common import SAFE_NAME, fail, ffprobe_bin, progress, ff_path
+from lib.converted import stem_is_taken
 from lib.audio_level import schedule_silent_audio
 from lib import disk_space
 from lib.fs_remove import rmtree_force
@@ -446,15 +447,14 @@ def _try_clone(src: str, dest: str) -> bool:
 def _free_name(dest_dir: str, name: str, prefix: str) -> str:
     """*dest_dir*/*name*, or the first ``<base>_<prefix><N><ext>`` (N from 2)
     nothing holds. Any entry counts as taken, a dangling symlink included
-    (``lexists``): copying to a dangling link's name would write through it."""
-    dest = os.path.join(dest_dir, name)
-    if os.path.lexists(dest):
-        base, ext = os.path.splitext(name)
-        counter = 2
-        while os.path.lexists(os.path.join(dest_dir, f"{base}_{prefix}{counter}{ext}")):
-            counter += 1
-        dest = os.path.join(dest_dir, f"{base}_{prefix}{counter}{ext}")
-    return dest
+    (``lexists``): copying to a dangling link's name would write through it.
+    So does a video whose stem another one has (`stem_is_taken`)."""
+    base, ext = os.path.splitext(name)
+    free, counter = name, 2
+    while os.path.lexists(os.path.join(dest_dir, free)) or stem_is_taken(dest_dir, free):
+        free = f"{base}_{prefix}{counter}{ext}"
+        counter += 1
+    return os.path.join(dest_dir, free)
 
 
 def _copy_into_workspace(src: str, dest_dir: str, prefix: str, link: bool = False, name: str | None = None) -> str:
@@ -484,7 +484,7 @@ def _copy_into_workspace(src: str, dest_dir: str, prefix: str, link: bool = Fals
         # two copies at once never pick one name, and a failed copy removes
         # only the file it created. Same names as `_free_name`: <base>_<prefix>N.
         base, ext = os.path.splitext(name)
-        dest = disk_space.create_new(dest_dir, name, lambda _n, i: f"{base}_{prefix}{i}{ext}")
+        dest = disk_space.create_new(dest_dir, name, lambda _n, i: f"{base}_{prefix}{i}{ext}", taken=stem_is_taken)
         _copy_or_remove(src, dest)
         return dest
     dest = _free_name(dest_dir, name, prefix)
