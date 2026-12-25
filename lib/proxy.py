@@ -29,7 +29,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))  # add lib/ so `from common` works in all invocation modes
-from common import ffmpeg_bin, get_duration, progress, ff_path
+from common import ffmpeg_bin, progress, ff_path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))  # add repo root so `from lib.types.colorspace` works
 from lib.normalize import UNTAGGED_AS_BT709_VF, _build_tonemap_vf_to_sdr, _run_atomic_encode, _sweep_stale_temps, _tmp_for
@@ -235,18 +235,6 @@ def _build_proxy_cmd(input_path: str, out_path: str, *, tonemap: bool, info: dic
     return cmd, used_fallback_tonemap
 
 
-def _source_duration(src: str, info: dict) -> float:
-    """Source duration in seconds, for timeout sizing.
-
-    `info` (probe_video()'s dict) doesn't carry duration in its standard
-    shape, so this probes it fresh unless a caller has already attached one.
-    """
-    duration = info.get("duration")
-    if duration is not None:
-        return float(duration)
-    return get_duration(src)
-
-
 def make_proxy(src: str, out: str, *, tonemap: bool, info: dict) -> str:
     """Encode the full-source editing proxy for `src` to `out`.
 
@@ -257,8 +245,8 @@ def make_proxy(src: str, out: str, *, tonemap: bool, info: dict) -> str:
     for has_audio (silent-source handling) and color_transfer (the grade).
 
     Writes atomically (per-pid temp + os.replace, via normalize.py's
-    machinery) so a killed/timed-out encode never poisons `out`. Timeout
-    scales with source duration: `max(900, duration * 2)`.
+    machinery) so a killed/timed-out encode never poisons `out`. It is stopped
+    when it stands still, however long it takes (`_run_atomic_encode`).
 
     Returns `out` on success; raises SystemExit (via fail()) on ffmpeg error.
     """
@@ -276,8 +264,7 @@ def make_proxy(src: str, out: str, *, tonemap: bool, info: dict) -> str:
 
     progress(f"Encoding proxy for {src}: h264-crf20-fast ({PROXY_LOOK})")
 
-    timeout = max(900, _source_duration(src, info) * 2)
-    _run_atomic_encode(cmd, tmp_path, out, label="ffmpeg proxy", timeout=timeout)
+    _run_atomic_encode(cmd, tmp_path, out, label="ffmpeg proxy")
 
     if used_fallback_tonemap:
         progress("⚠⚠⚠ FALLBACK TONEMAP WAS USED — PROXY COLORS ARE DEGRADED ⚠⚠⚠")

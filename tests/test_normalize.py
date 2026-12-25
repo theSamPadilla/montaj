@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -476,7 +477,7 @@ def test_run_atomic_encode_success_replaces(tmp_path, monkeypatch):
             f.write("good-bytes")
         return _FakeCompleted(0)
 
-    monkeypatch.setattr(nm.subprocess, "run", fake_run)
+    monkeypatch.setattr(nm, "run", fake_run)
     _run_atomic_encode(["ffmpeg"], tmp, str(out), label="x")
     assert out.read_text() == "good-bytes"
     assert not list(tmp_path.glob("*.tmp.*"))  # temp cleaned up
@@ -492,7 +493,7 @@ def test_run_atomic_encode_failure_leaves_no_cache(tmp_path, monkeypatch):
             f.write("half-written-garbage")  # the corruption we used to ship
         return _FakeCompleted(1, "ffmpeg boom")
 
-    monkeypatch.setattr(nm.subprocess, "run", fake_run)
+    monkeypatch.setattr(nm, "run", fake_run)
     with pytest.raises(SystemExit):
         _run_atomic_encode(["ffmpeg"], tmp, str(out), label="x")
     assert not out.exists()                   # the cache was never poisoned
@@ -510,7 +511,7 @@ def test_run_atomic_encode_failure_preserves_prior_good_cache(tmp_path, monkeypa
             f.write("partial")
         return _FakeCompleted(1, "boom")
 
-    monkeypatch.setattr(nm.subprocess, "run", fake_run)
+    monkeypatch.setattr(nm, "run", fake_run)
     with pytest.raises(SystemExit):
         _run_atomic_encode(["ffmpeg"], tmp, str(out), label="x")
     assert out.read_text() == "previous-good"
@@ -527,11 +528,71 @@ def test_run_atomic_encode_timeout_leaves_no_cache(tmp_path, monkeypatch):
             f.write("partial-on-kill")
         raise subprocess.TimeoutExpired(cmd, 600)
 
-    monkeypatch.setattr(nm.subprocess, "run", fake_run)
+    monkeypatch.setattr(nm, "run", fake_run)
     with pytest.raises(subprocess.TimeoutExpired):
         _run_atomic_encode(["ffmpeg"], tmp, str(out), label="x")
     assert not out.exists()
     assert not list(tmp_path.glob("*.tmp.*"))
+
+
+# Stands in for ffmpeg: writes its output in {n} pieces, one each 0.6 s, then goes on as {then}. The limit in these tests
+# is 2 s: longer than one piece (and Python's start), shorter than all of them.
+_PIECES = ("import sys, time\n"
+           "for i in range({n}):\n"
+           "    time.sleep(0.6)\n"
+           "    with open(sys.argv[1], 'ab') as f: f.write(b'x' * 1000)\n"
+           "{then}")
+
+
+def _encode_in_pieces(tmp_path, monkeypatch, n, then="", limit=2):
+    import common
+    monkeypatch.setattr(common, "LOOK_S", 0.05)
+    out = tmp_path / "clip" / "cache.mp4"
+    out.parent.mkdir()
+    tmp = _tmp_for(str(out))
+    return out, lambda: _run_atomic_encode([sys.executable, "-c", _PIECES.format(n=n, then=then), tmp], tmp, str(out),
+                                           label="x", timeout=limit)
+
+
+def test_run_atomic_encode_that_keeps_writing_outlives_its_limit(tmp_path, monkeypatch):
+    """A long clip on a slow computer: the encode takes longer than the limit and stands still for none of it."""
+    out, encode = _encode_in_pieces(tmp_path, monkeypatch, n=5)
+    t = time.monotonic()
+    encode()
+    assert time.monotonic() - t > 2.5
+    assert out.stat().st_size == 5000
+    assert os.listdir(out.parent) == ["cache.mp4"]
+
+
+def test_run_atomic_encode_is_stopped_when_it_stands_still(tmp_path, monkeypatch):
+    out, encode = _encode_in_pieces(tmp_path, monkeypatch, n=2, then="time.sleep(60)")
+    t = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        encode()
+    assert time.monotonic() - t < 30
+    assert os.listdir(out.parent) == []
+
+
+def test_run_atomic_encode_that_moves_its_index_does_not_stand_still(tmp_path, monkeypatch):
+    """ffmpeg's +faststart writes a finished file once more to put the index first. The size stays the same."""
+    again = ("for i in range(5):\n"
+             "    time.sleep(0.6)\n"
+             "    with open(sys.argv[1], 'r+b') as f: f.write(b'y' * 1000)\n")
+    out, encode = _encode_in_pieces(tmp_path, monkeypatch, n=1, then=again)
+    encode()
+    assert out.read_bytes() == b"y" * 1000
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows keeps a folder while a file in it is being written")
+def test_run_atomic_encode_ends_when_its_folder_is_gone(tmp_path, monkeypatch):
+    """Deleting a project renames its folder away first (serve _retire_project_dir)."""
+    gone = "import os; os.rename(os.path.dirname(sys.argv[1]), os.path.dirname(sys.argv[1]) + '-deleted'); time.sleep(60)"
+    out, encode = _encode_in_pieces(tmp_path, monkeypatch, n=1, then=gone, limit=45)
+    t = time.monotonic()
+    with pytest.raises(FileNotFoundError):
+        encode()
+    assert time.monotonic() - t < 30        # at the next look, not at the limit
+    assert not out.parent.exists()
 
 
 def test_sweep_stale_temps_reaps_dead_keeps_live_and_own(tmp_path):

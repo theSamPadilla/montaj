@@ -585,8 +585,8 @@ def test_run_atomic_encode_timeout_defaults_to_600():
 
 
 def test_run_atomic_encode_forwards_custom_timeout(tmp_path, monkeypatch):
-    """make_proxy relies on a duration-scaled timeout actually reaching
-    subprocess.run — prove _run_atomic_encode forwards it."""
+    """The limit reaches the runner, and with it what tells the runner that the
+    encode is not standing still."""
     out = tmp_path / "cache.mp4"
     from lib.normalize import _tmp_for
     tmp = _tmp_for(str(out))
@@ -594,53 +594,32 @@ def test_run_atomic_encode_forwards_custom_timeout(tmp_path, monkeypatch):
 
     def fake_run(cmd, **kw):
         seen["timeout"] = kw.get("timeout")
+        before = kw["done"]()
         with open(tmp, "w") as f:
             f.write("bytes")
+        assert kw["done"]() > before
         class _R:
             returncode = 0
         return _R()
 
-    monkeypatch.setattr(nm.subprocess, "run", fake_run)
+    monkeypatch.setattr(nm, "run", fake_run)
     _run_atomic_encode(["ffmpeg"], tmp, str(out), label="x", timeout=1234)
     assert seen["timeout"] == 1234
 
 
-# ── make_proxy() — timeout sizing from source duration ─────────────────────────
-
-def test_make_proxy_timeout_scales_with_duration(test_video, tmp_path, monkeypatch):
-    out = tmp_path / "proxy.mp4"
-    info = probe_video(str(test_video))
+def test_make_proxy_has_no_limit_on_how_long_it_takes(tmp_path, monkeypatch):
+    """Twice the clip's length was too short for 4K HDR on a slow computer. The encode's own limit is on standing still,
+    and it needs no duration, so an extra ffprobe is gone too."""
     captured = {}
 
-    def fake_run_atomic_encode(cmd, tmp_path_, out_path, *, label, timeout=600):
-        captured["timeout"] = timeout
-        # Satisfy make_proxy's contract without actually invoking ffmpeg.
+    def fake_run_atomic_encode(cmd, tmp_path_, out_path, **kw):
+        captured.update(kw)
         Path(out_path).write_bytes(b"fake")
 
     monkeypatch.setattr(proxy_mod, "_run_atomic_encode", fake_run_atomic_encode)
-    make_proxy(str(test_video), str(out), tonemap=False, info=info)
-    # test_video is a 3s clip: max(900, 3 * 2) == 900.
-    assert captured["timeout"] == 900
-
-
-def test_make_proxy_timeout_uses_info_duration_when_present(tmp_path, monkeypatch):
-    """When the caller's info dict already carries a duration, avoid a second
-    ffprobe call — use it directly."""
-    out = tmp_path / "proxy.mp4"
-    captured = {}
-
-    def fake_run_atomic_encode(cmd, tmp_path_, out_path, *, label, timeout=600):
-        captured["timeout"] = timeout
-        Path(out_path).write_bytes(b"fake")
-
-    monkeypatch.setattr(proxy_mod, "_run_atomic_encode", fake_run_atomic_encode)
-    monkeypatch.setattr(proxy_mod, "get_duration", lambda _p: (_ for _ in ()).throw(
-        AssertionError("get_duration should not be called when info has duration")))
-    make_proxy(
-        "unused-src.mp4", str(out), tonemap=False,
-        info={"has_audio": True, "duration": 600},
-    )
-    assert captured["timeout"] == 1200
+    monkeypatch.setattr(nm.subprocess, "run", lambda *a, **k: pytest.fail(f"no process is needed for this: {a}"))
+    make_proxy("unused-src.mp4", str(tmp_path / "proxy.mp4"), tonemap=False, info={"has_audio": True})
+    assert captured == {"label": "ffmpeg proxy"}
 
 
 def _decode_rgb(path, *, as709: bool, x=0.3):

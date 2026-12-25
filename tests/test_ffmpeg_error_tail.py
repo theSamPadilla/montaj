@@ -39,7 +39,7 @@ def test_tail_tolerates_none_and_bytes():
 def test_normalize_encode_failure_carries_real_reason(monkeypatch, tmp_path, capsys):
     from lib import normalize
     r = types.SimpleNamespace(returncode=1, stderr=STDERR, stdout="")
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: r)
+    monkeypatch.setattr(normalize, "run", lambda *a, **k: r)
     with pytest.raises(SystemExit):
         normalize._run_atomic_encode(["ffmpeg"], str(tmp_path / "t.mp4"), str(tmp_path / "o.mp4"), label="SDR normalize")
     msg = json.loads(capsys.readouterr().err.strip().splitlines()[-1])["message"]

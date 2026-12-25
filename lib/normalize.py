@@ -20,7 +20,7 @@ The sys.path.insert below adds lib/ itself so `from common import ...` works in 
 import sys, os, json, subprocess, argparse, glob, re, functools
 
 sys.path.insert(0, os.path.dirname(__file__))  # add lib/ so `from common` works in all invocation modes
-from common import ffmpeg_error_tail, fail, require_file, progress, ffmpeg_bin, ffprobe_bin, ffmpeg_filter_path, ff_seconds, ff_path
+from common import ffmpeg_error_tail, fail, require_file, progress, run, ffmpeg_bin, ffprobe_bin, ffmpeg_filter_path, ff_seconds, ff_path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))  # add repo root so `from lib.types.colorspace` works
 from lib.types.colorspace import (
@@ -712,12 +712,26 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
     the same path serialise on the rename (last writer wins) instead of
     interleaving bytes into one corrupt file.
 
-    ``timeout`` (seconds, default 600): callers with longer expected encodes
-    (e.g. lib/proxy.py's full-source proxy pass) pass a larger, duration-scaled
-    value. Default is unchanged from the original hardcoded 600s.
+    ``timeout`` (seconds) is how long the encode may stand still, not how long it
+    may take: it starts again whenever the temp has been written to. How long an
+    encode takes depends on the computer as much as on the clip, and a limit on
+    the whole of it threw long clips away part-way. Same rule as the render's
+    around this module (render.js runNormalize). An encode whose folder is gone
+    (its project was deleted) ends at once.
     """
+    folder = os.path.dirname(os.path.abspath(tmp_path))
+
+    def written():
+        try:
+            st = os.stat(tmp_path)
+            return st.st_size, st.st_mtime_ns     # +faststart writes the finished file once more, at the same size
+        except FileNotFoundError:
+            if not os.path.isdir(folder):
+                raise
+            return 0, 0
+
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = run(cmd, timeout=timeout, check=False, done=written)
         if r.returncode != 0:
             fail("encode_error", f"{label} failed:\n{ffmpeg_error_tail(r.stderr)}")
         os.replace(tmp_path, out_path)
