@@ -49,6 +49,7 @@ const FILES = {
   'pictures left out, the last too.mp4': [5.9, (out) => ff([...picture(6), '-vf', "select='lt(mod(n,9),6)'", '-fps_mode', 'vfr', ...h264(), out])],
   'the sound goes on.mp4': [4, (out) => ff([...picture(4), ...sound(12), ...h264(), '-c:a', 'pcm_s16le', '-f', 'mov', out])],
   '240 a second.mp4': [2, (out) => ff([...picture(2, 240), ...h264(), out])],
+  '1,000 a second.mp4': [1, (out) => ff([...picture(1, 1000), ...h264(), out])],
   '9.9 s.mp4': [9.9, (out) => ff([...picture(9.9), ...h264(), out])],
   '10 s.mp4': [10, (out) => ff([...picture(10), ...h264(), out])],
   'trimmed without encoding.mp4': [6, (out) => ff(['-ss', '2', '-i', path.join(dir, 'no B-frames.mp4'), '-c', 'copy', out])],

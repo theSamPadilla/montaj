@@ -217,6 +217,7 @@ def _probed(monkeypatch, found, returncode=0):
     (_one_keyframe(range(0, 1001 * 144, 1001), 1001 * 144, tick="1/24000"), 6.006),
     (_one_keyframe(range(0, 3003 * 90, 3003), 3003 * 90, tick="1/90000"), 3.003),
     (_one_keyframe(range(0, 5000, 40), 5000, tick="1/1000"), 5.0),
+    (_one_keyframe(range(0, 1000), 1000, tick="1/1000"), 1.0),      # 1,000 a second: even steps, however small
     # Trimmed without encoding: a seek still decodes the 2 s from before its start.
     (_one_keyframe(range(-2 * 15360, 4 * 15360, 512), 4 * 15360), 6.0),
     # Its first picture comes late, or its header counts one picture more or less.
