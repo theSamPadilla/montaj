@@ -256,10 +256,10 @@ export function nextEditFocus(prev: CaptionEditFocusRequest | null, id: string):
 export interface CaptionListPanelProps {
   captionTrack: Project['captions'] | undefined
   project: Project
-  /** Playhead time — drives the active-segment highlight. Supplied by a
-   *  clock-subscribing wrapper at the mount site (see VideoEditor.tsx's
-   *  `CaptionListPanelWithClock`, mirroring Timeline.tsx's
-   *  `TranscriptPanelWithClock`) so only this leaf re-renders per tick. */
+  /** Drives the active-segment highlight, and nothing else. The playhead time,
+   *  or any time with the same captions active: VideoEditor.tsx's
+   *  `CaptionListPanelWithClock` passes the last caption edge the playhead
+   *  passed, so the list re-renders only when the highlight can change. */
   currentTime: number
   /** Unified selection (D1: caption ids share `selectedIds` with clips and
    *  audio). Used only to derive which segment (if any) is selected. */
