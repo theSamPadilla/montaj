@@ -5,6 +5,7 @@ Now only its last component is used; empty, `.`, `..` and a NUL are refused; and
 never over an existing file or through a link."""
 import json
 import os
+import re
 
 import pytest
 from fastapi import HTTPException
@@ -97,9 +98,19 @@ def test_a_video_dropped_into_a_project_gets_a_stem_of_its_own(client, ws):
     proj.mkdir()
     (proj / "project.json").write_text(json.dumps({"id": "p-up"}))
     names = []
-    for raw in ("harbour.mov", "harbour.mp4", "harbour.MP4", "harbour.jpg", "harbour_normalized_sdr_bt709.mp4"):
+    for raw in ("harbour.mov", "harbour.mp4", "harbour.MP4", "harbour.jpg", "harbour_normalized_sdr_bt709.mp4",
+                "harbour_proxy_natural1_h264.mp4", "harbour_proxy_1080.mp4", "harbour_proxy_.mp4"):
         r = client.post("/api/projects/p-up/upload-asset", files={"file": (raw, raw.encode())})
         assert r.status_code == 200, r.text
         assert open(r.json()["path"], "rb").read() == raw.encode()
         names.append(os.path.basename(r.json()["path"]))
-    assert names == ["harbour.mov", "harbour_1.mp4", "harbour_2.MP4", "harbour.jpg", "harbour_normalized_sdr_bt709_1.mp4"]
+    assert names == ["harbour.mov", "harbour_1.mp4", "harbour_2.MP4", "harbour.jpg", "harbour_normalized_sdr_bt709_1.mp4",
+                     "harbour_proxy_natural1_h264_1.mp4", "harbour_proxy_1080.mp4", "harbour_proxy_.mp4"]
+
+
+def test_an_upload_is_stored_whatever_the_rule_for_names_says(client, ws, monkeypatch):
+    """One that refuses every name used to hold the whole server for ever."""
+    monkeypatch.setattr("serve.routes.files.stem_is_taken", lambda *_a: True)
+    r = client.post("/api/upload", files={"file": ("harbour.mov", b"clip")})
+    assert r.status_code == 200, r.text
+    assert re.fullmatch(r"harbour_[0-9a-f]{12}\.mov", os.path.basename(r.json()["path"]))

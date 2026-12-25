@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from lib import web_image
 from lib.common import ffmpeg_bin
 from lib.converted import stem_is_taken
-from lib.disk_space import is_disk_full, remove_partial
+from lib.disk_space import is_disk_full, names_to_try, remove_partial
 from lib.fs_safe import _is_link, open_write_no_follow
 from lib.path_match import spaced_twins
 from serve import disk_full
@@ -62,18 +62,15 @@ async def save_upload(file: UploadFile, dest_dir: Path) -> Path:
     project-scoped upload routes."""
     name = upload_name(file.filename)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / name
-    stem, suffix = dest.stem, dest.suffix
-    counter = 1
-    while True:
+    stem, suffix = Path(name).stem, Path(name).suffix
+    for free, is_random in names_to_try(name, lambda _n, i: f"{stem}_{i}{suffix}", first=1):
+        dest = dest_dir / free
         try:
-            if stem_is_taken(dest_dir, dest.name):
-                raise FileExistsError
-            f = open(dest, "xb")
-            break
+            if is_random or not stem_is_taken(dest_dir, free):
+                f = open(dest, "xb")
+                break
         except FileExistsError:
-            dest = dest_dir / f"{stem}_{counter}{suffix}"
-            counter += 1
+            pass
     try:
         with f:
             while chunk := await file.read(1024 * 1024):  # 1 MB chunks

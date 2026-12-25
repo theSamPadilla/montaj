@@ -450,11 +450,9 @@ def _free_name(dest_dir: str, name: str, prefix: str) -> str:
     (``lexists``): copying to a dangling link's name would write through it.
     So does a video whose stem another one has (`stem_is_taken`)."""
     base, ext = os.path.splitext(name)
-    free, counter = name, 2
-    while os.path.lexists(os.path.join(dest_dir, free)) or stem_is_taken(dest_dir, free):
-        free = f"{base}_{prefix}{counter}{ext}"
-        counter += 1
-    return os.path.join(dest_dir, free)
+    for free, is_random in disk_space.names_to_try(name, lambda _n, i: f"{base}_{prefix}{i}{ext}"):
+        if not os.path.lexists(os.path.join(dest_dir, free)) and (is_random or not stem_is_taken(dest_dir, free)):
+            return os.path.join(dest_dir, free)
 
 
 def _copy_into_workspace(src: str, dest_dir: str, prefix: str, link: bool = False, name: str | None = None) -> str:
