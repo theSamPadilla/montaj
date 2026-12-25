@@ -311,7 +311,7 @@ def build_video(src, out_dir, max_tiles, min_interval, cols, tile_width, tiles_p
         index = {"sheets": sheets, "interval": round(interval, 3), "tileWidth": tile_width}
         # Pictures of a file that was replaced meanwhile are an answer, but not one to keep for either version.
         changed = not _still(src, stamp)
-        folder = tempfile.mkdtemp(prefix="stale_", dir=out_dir) if changed else key_dir
+        folder = tempfile.mkdtemp(prefix=STALE_PREFIX, dir=out_dir) if changed else key_dir
         os.makedirs(folder, exist_ok=True)
         for s in sheets:
             _move_into(os.path.join(work, s["file"]), os.path.join(folder, s["file"]))
@@ -429,6 +429,7 @@ def _touch(path: str):
 
 # A strip is made in a work folder under its out-dir. One left by a run that was killed is pruned after a day.
 WORK_PREFIX = ".strip_"
+STALE_PREFIX = "stale_"
 WORK_AGE_S = 24 * 3600
 # Strip folders kept per out-dir; older ones are pruned after each new strip.
 # Overlays that share a jsx share its out-dir (one strip per item's props), so a count cap must sit far above any
@@ -436,22 +437,36 @@ WORK_AGE_S = 24 * 3600
 KEEP_STRIPS = 200
 KEEP_STRIP_AGE_S = 14 * 24 * 3600
 _KEY_DIR = re.compile(r"^[0-9a-f]{64}$")
+_TEMP_DIR = re.compile(r"^(?:%s|%s)[a-z0-9_]{8}$" % (re.escape(WORK_PREFIX), STALE_PREFIX))        # as mkdtemp names them
+_STRIP_FILE = re.compile(r"^(?:sheet_\d{2,}\.(?:jpg|png)|t_\d{4,}\.png|(?:index|imports)\.json(?:\.\d+\.tmp)?)$")
+
+
+def _is_ours(out_dir: str, name: str) -> bool:
+    """Whether the folder `name` in out_dir was made here: by its name, and by holding nothing but this step's files.
+    --out-dir can be any folder, with anyone's folders in it."""
+    if not (_KEY_DIR.match(name) or _TEMP_DIR.match(name)):
+        return False
+    try:
+        return all(_STRIP_FILE.match(f) for f in os.listdir(os.path.join(out_dir, name)))
+    except OSError:
+        return False
 
 
 def prune_strips(out_dir: str, keep: int = KEEP_STRIPS, max_age_s: float = KEEP_STRIP_AGE_S):
     """Best effort, never raises: remove finished strip folders (they hold an index.json; a cache hit touches its
     folder) and stale_* folders unused for `max_age_s`, and any past the `keep` newest, then the import lists whose
-    strip is gone.
+    strip is gone. Never a folder that isn't this step's own (`_is_ours`).
     A folder with no index.json yet may be a render in progress and is left, a work folder is until it is a day old."""
     try:
         done = []
         for name in os.listdir(out_dir):
             path = os.path.join(out_dir, name)
-            if not os.path.isdir(path):
+            if not _is_ours(out_dir, name):
                 continue
-            if name.startswith(WORK_PREFIX) and time.time() - os.path.getmtime(path) > WORK_AGE_S:
-                shutil.rmtree(path, ignore_errors=True)
-            if name.startswith("stale_") or (_KEY_DIR.match(name) and os.path.isfile(os.path.join(path, "index.json"))):
+            if name.startswith(WORK_PREFIX):
+                if time.time() - os.path.getmtime(path) > WORK_AGE_S:
+                    shutil.rmtree(path, ignore_errors=True)
+            elif name.startswith(STALE_PREFIX) or os.path.isfile(os.path.join(path, "index.json")):
                 done.append((os.path.getmtime(path), path))
         done.sort(reverse=True)
         cutoff = time.time() - max_age_s
@@ -459,7 +474,7 @@ def prune_strips(out_dir: str, keep: int = KEEP_STRIPS, max_age_s: float = KEEP_
             if i >= keep or mtime < cutoff:
                 shutil.rmtree(path, ignore_errors=True)
         for name in os.listdir(out_dir):
-            imports = _read_json(os.path.join(out_dir, name, "imports.json")) if _KEY_DIR.match(name) else None
+            imports = _read_json(os.path.join(out_dir, name, "imports.json")) if _is_ours(out_dir, name) else None
             if isinstance(imports, list) and not os.path.isdir(os.path.join(out_dir, overlay_key(name, imports))):
                 shutil.rmtree(os.path.join(out_dir, name), ignore_errors=True)
     except OSError:
@@ -593,7 +608,7 @@ def build_overlay(jsx, duration, out_dir, max_tiles, min_interval, cols, tile_wi
         # An edit landed while the strip rendered: it is a fine picture of the old file, but no entry for the new
         # key. Checked before anything moves into a key folder; its sheets go to a stale_ folder instead.
         changed = _inputs_changed(jsx, jsx_sha, inputs, hold)
-        key_dir = tempfile.mkdtemp(prefix="stale_", dir=out_dir) if changed else os.path.join(out_dir, overlay_key(base, imports))
+        key_dir = tempfile.mkdtemp(prefix=STALE_PREFIX, dir=out_dir) if changed else os.path.join(out_dir, overlay_key(base, imports))
         os.makedirs(key_dir, exist_ok=True)
 
         coverage = [tile_coverage(png) for png in got["pngs"][:len(timestamps)]]

@@ -456,11 +456,28 @@ def test_a_file_replaced_meanwhile_is_answered_but_not_kept(proxy, tmp_path, mon
 
 def test_what_a_killed_run_left_is_pruned(proxy, tmp_path):
     out = tmp_path / "out"
-    for name, age in ((".strip_old", fs.WORK_AGE_S + 60), (".strip_now", 0)):
+    for name, age in ((".strip_old_left", fs.WORK_AGE_S + 60), (".strip_now_here", 0)):
         (out / name).mkdir(parents=True)
         (out / name / "sheet_01.jpg").write_bytes(b"x")
         os.utime(out / name, (time.time() - age, time.time() - age))
     (out / "sheet_01.jpg").write_bytes(b"of an earlier version, or anyone's")
     strip(proxy, out)
     names = {p.name for p in out.iterdir()}
-    assert ".strip_old" not in names and {".strip_now", "sheet_01.jpg"} <= names
+    assert ".strip_old_left" not in names and {".strip_now_here", "sheet_01.jpg"} <= names
+
+
+def test_only_folders_of_its_own_are_pruned(tmp_path):
+    """--out-dir can be any folder, with a person's folders in it."""
+    a, b, c, d = (x * 64 for x in "abcd")
+    theirs = ["stale_takes/interview.mp4", "stale_sheets/sheet_01.jpg", "stale_tuesday2/interview.mp4", ".strip_poker_night/sheet_01.jpg",
+              ".strip_holidays/beach.jpg", f"{a}/index.json", f"{a}/take.mov", f"{b}/imports.json", f"{b}/notes/sheet_01.jpg", "takes/sheet_01.jpg"]
+    ours = ["stale_x1_y2_z3/sheet_01.jpg", ".strip_x1_y2_z3/t_0000.png", ".strip_x1_y2_z3/sheet_01.png", f"{c}/index.json", f"{c}/sheet_100.jpg",
+            f"{c}/index.json.4321.tmp", f"{d}/imports.json"]
+    for f in (*theirs, *ours):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text("[]")
+    long_ago = time.time() - fs.KEEP_STRIP_AGE_S - 60
+    for folder in tmp_path.iterdir():
+        os.utime(folder, (long_ago, long_ago))
+    fs.prune_strips(str(tmp_path))
+    assert sorted(str(p.relative_to(tmp_path).as_posix()) for p in tmp_path.rglob("*") if p.is_file()) == sorted(theirs)
