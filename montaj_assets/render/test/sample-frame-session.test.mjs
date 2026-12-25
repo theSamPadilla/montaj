@@ -2,11 +2,12 @@
 // A contact sheet of eight 3D times went from about 44 s (a browser, a bundle and a scene load per time) to about 8 s.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { createSampleSession, lanesFor, sampleInSessions, scenesAlone, SHEET_LANES } from '../sample-frame.js'
+import { createSampleSession, lanesFor, sampleInSessions, sampleOverlay, scenesAlone, SHEET_LANES } from '../sample-frame.js'
 import { bakeRunning } from '../scene3d.js'
 
 const SCRIPT = new URL('../sample-frame.js', import.meta.url).pathname
@@ -287,6 +288,91 @@ test('captures in a session never overlap, even of different pages; their pages 
   assert.deepEqual(order.sort(), ['a', 'b', 'c'])
   assert.equal(f.opened.length, 3)
   await s.close()
+})
+
+test("windowFor: the browser's own window for a page alone, one more for each page beside it, closed with the page", async () => {
+  const windows = []
+  const pageIn = (where) => Object.assign(new EventEmitter(), { where, async close() { this.emit('close') } })
+  const browser = {
+    newPage: async () => pageIn('own'),
+    createBrowserContext: async () => {
+      const w = { closed: false, newPage: async () => pageIn(w), close: () => { w.closed = true; return new Promise(() => {}) } } // never answers, and is not waited for
+      windows.push(w)
+      return w
+    },
+    close: async () => { browser.closed = true },
+  }
+  let launched = 0
+  const s = createSampleSession({ closeCapMs: 20 })
+  const open = async () => { const window = await s.windowFor('plain', async () => { launched++; return browser }); return { window, page: await window.newPage() } }
+  const a = await open()
+  assert.deepEqual([a.page.where, a.window.beside], ['own', false])
+  const [b, c] = await Promise.all([open(), open()])
+  assert.deepEqual([b.page.where, c.page.where, launched], [windows[0], windows[1], 1])
+  assert.deepEqual([a, b, c].map((x) => x.window.beside), [true, true, true])
+  await b.page.close()
+  assert.deepEqual(windows.map((w) => w.closed), [true, false], 'a window goes with its page')
+  assert.equal((await open()).page.where, windows[2], 'a is still in the own window')
+  await a.page.close()
+  assert.equal((await open()).page.where, 'own', 'free again')
+  await s.close()
+  assert.equal(browser.closed, true)
+  await assert.rejects(open(), /sampling session closed/)
+})
+
+// A session's pages were tabs of one window, where only the front one gets animation frames. One that opened during a
+// capture left that page without any, so its moment waited out the 60 s; one that loaded behind it could be ready 20 s late.
+test('an overlay that opens while another is captured neither hides it nor loads behind it', { skip: !canSample && 'no browser', timeout: 120_000 }, async () => {
+  const s = createSampleSession()
+  const draw = (name, session) => sampleOverlay({ componentPath: join(two.dir, `${name}.jsx`), width: 320, height: 240, fps: 10, outPath: join(two.dir, `${name}.png`), session })
+  // a's capture holds until b's page is loading.
+  let begun
+  const seen = []
+  const holding = { ...s, sample: (key, open, capture) => s.sample(key, open, async (ctx) => {
+    begun()
+    const browser = ctx.page.browser()
+    const isOverlay = (x) => x.url().startsWith('file:')
+    for (let i = 0; i < 400 && browser.targets().filter(isOverlay).length < 2; i++) await new Promise((r) => setTimeout(r, 50))
+    const look = async () => seen.push(await Promise.all((await browser.pages()).filter(isOverlay).map((p) => p.evaluate(() => document.visibilityState))))
+    await look()
+    await ctx.page.bringToFront()
+    await look()
+    return capture(ctx)
+  }) }
+  try {
+    const capturing = new Promise((r) => { begun = r })
+    const a = draw('a', holding)
+    await Promise.race([capturing, a])
+    await Promise.all([a, draw('b', s)])
+  } finally {
+    await s.close()
+  }
+  assert.deepEqual(seen, [['visible', 'visible'], ['visible', 'visible']], 'both, when b has opened and when a is in front again')
+})
+
+// Pages of one browser wake each other, and Chrome then calls a page ready after half a second instead of two.
+test('an overlay beside others is drawn no earlier after its page has loaded than Chrome takes for one alone', { timeout: 120_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'since-'))
+  const names = ['a', 'b', 'c', 'd']
+  // Says how long ago its page had loaded, and goes on by itself: after 1.2 s it has something to do.
+  for (const n of ['kept', ...names]) writeFileSync(join(dir, `${n}.jsx`), `export default function Since() {
+  React.useEffect(() => { const t = setTimeout(() => {}, 1200); return () => clearTimeout(t) }, [])
+  return <div style={{ position: 'absolute', fontSize: 20 }}>{Math.round(performance.now() - performance.getEntriesByType('navigation')[0].loadEventEnd)}</div>
+}\n`)
+  const session = createSampleSession()
+  const draw = (n, measure) => sampleOverlay({ componentPath: join(dir, `${n}.jsx`), props: { call: process.pid }, frame: 5, width: 320, height: 240, measure, session, outPath: join(dir, `${n}.png`) })
+  try {
+    await draw('kept', false) // its page stays open, so every other one is beside it
+    const drawn = await Promise.all(names.map((n) => draw(n, true)))
+    const since = drawn.map((d) => Number(d.measurements.texts[0].text))
+    assert.ok(since.every((ms) => ms >= 2000), `drawn ${since.join(', ')} ms after they had loaded`)
+  } catch (err) {
+    if (err.code === 'ERR_ASSERTION' || canSample) throw err
+    t.skip(`no browser: ${err.message.slice(-200)}`)
+  } finally {
+    await session.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) // Windows lets go of it a moment later
+  }
 })
 
 // PL89c: two contact sheets of 17 and 19 times over 12 overlays and a 3D scene took about 130 s each in one session
