@@ -4,6 +4,7 @@ SDR white moved from 100 to 203 nits (PV42), so an SDR clip normalized into an
 HDR project is named `_w203` and carries SDR_ORIGIN_MARKER; every other name is
 unchanged. Real ffmpeg, tiny clips.
 """
+import asyncio
 import json
 import shutil
 import subprocess
@@ -11,7 +12,9 @@ import subprocess
 import pytest
 
 import lib.normalize as nm
-from serve.routes.steps import _normalize_sync
+from serve.audio_conform import _low_priority
+from serve.jobs import create_job, get_job
+from serve.routes.steps import _normalize_sync, run_normalize_job
 
 from tests.conftest import HAS_FFMPEG  # the ffmpeg the code runs (PV52)
 
@@ -52,3 +55,20 @@ def test_sdr_clip_into_sdr_keeps_its_name(tmp_path):
     res = _normalize_sync(str(tmp_path / "c2.mp4"), "sdr_bt709", None)
     assert res["skipped"] is False
     assert res["path"] == str(tmp_path / "c2_normalized_sdr_bt709.mp4")
+
+
+def test_a_background_conversion_runs_below_the_steps_and_one_that_is_waited_for_does_not(tmp_path, monkeypatch):
+    src = tmp_path / "clip.mp4"
+    _sdr_clip(src)
+    ran, run = [], nm.run
+    monkeypatch.setattr(nm, "run", lambda cmd, **kw: ran.append((cmd, kw)) or run(cmd, **kw))
+
+    job = create_job("normalize")
+    asyncio.run(run_normalize_job(job, str(src), "hdr_hlg", out=str(tmp_path / "behind.mp4")))
+    assert get_job(job)["status"] == "done" and (tmp_path / "behind.mp4").is_file()
+    assert _normalize_sync(str(src), "hdr_hlg", str(tmp_path / "waited_for.mp4"))["skipped"] is False
+
+    (behind, behind_kw), (waited_for, waited_for_kw) = ran
+    prefix, kw = _low_priority([], 19)      # POSIX: nice -n 19; Windows: below normal, where the steps are normal
+    assert behind[:len(prefix) + 1] == [*prefix, nm.ffmpeg_bin()] and kw.items() <= behind_kw.items()
+    assert waited_for[0] == nm.ffmpeg_bin() and "creationflags" not in waited_for_kw

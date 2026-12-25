@@ -701,7 +701,7 @@ def _sweep_stale_temps(out_path: str) -> None:
             pass
 
 
-def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout: float = 600) -> None:
+def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout: float = 600, priority=None) -> None:
     """Run an ffmpeg encode that writes ``tmp_path`` then atomically renames it
     onto ``out_path``.
 
@@ -718,6 +718,9 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
     the whole of it threw long clips away part-way. Same rule as the render's
     around this module (render.js runNormalize). An encode whose folder is gone
     (its project was deleted) ends at once.
+
+    ``priority``: called with ``cmd``, returns the command and the subprocess
+    arguments that run it at another priority.
     """
     folder = os.path.dirname(os.path.abspath(tmp_path))
 
@@ -731,7 +734,8 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
             return 0, 0
 
     try:
-        r = run(cmd, timeout=timeout, check=False, done=written)
+        cmd, popen = priority(cmd) if priority else (cmd, {})
+        r = run(cmd, timeout=timeout, check=False, done=written, **popen)
         if r.returncode != 0:
             fail("encode_error", f"{label} failed:\n{ffmpeg_error_tail(r.stderr)}")
         os.replace(tmp_path, out_path)
@@ -764,13 +768,14 @@ def _encoder_args(spec: dict, threads: int = X265_THREADS) -> list[str]:
     return out
 
 
-def normalize(input_path, out_path, project_color_space: ColorSpaceKey, info=None):
+def normalize(input_path, out_path, project_color_space: ColorSpaceKey, info=None, priority=None):
     """Normalize a video clip to the project's working color space + codec.
 
     `info` (optional): pre-probed dict from probe_video(). When provided, skips
     the internal probe — important for callers like init.py that have already
     probed during smart-detection. Without this, normalize would re-probe every
     clip (2 redundant ffprobe calls per clip on heavy footage).
+    `priority`: see `_run_atomic_encode`.
 
     Returns the output path on success; raises SystemExit (via fail()) on error.
     Raises ValueError if project_color_space is unknown (clear message; see
@@ -822,7 +827,7 @@ def normalize(input_path, out_path, project_color_space: ColorSpaceKey, info=Non
         f"{info['codec']} {info.get('color_transfer', '?')} {info['pix_fmt']} "
         f"→ {spec['encoder']} {spec['output_pix_fmt']} ({project_color_space})"
     )
-    _run_atomic_encode(cmd, tmp_path, out_path, label="ffmpeg normalize")
+    _run_atomic_encode(cmd, tmp_path, out_path, label="ffmpeg normalize", priority=priority)
 
     if used_fallback_tonemap:
         progress("⚠⚠⚠ FALLBACK TONEMAP WAS USED — OUTPUT COLORS ARE DEGRADED ⚠⚠⚠")

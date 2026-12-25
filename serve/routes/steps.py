@@ -13,6 +13,7 @@ from lib.color_provenance import ProbeError, is_probe_retryable
 from lib.credentials import CredentialError, build_env_overlay
 from lib.path_match import spaced_twins
 from lib.step_schema import flag_value
+from serve.audio_conform import _low_priority
 from serve.disk_full import STATUS as disk_full_status, child_disk_full, workspace_root as disk_full_root
 from serve.common import (
     MONTAJ_ROOT,
@@ -911,7 +912,7 @@ async def normalize_video(body: dict = Body(...), request: Request = None):
     return await asyncio.to_thread(_normalize_sync, input_path, color_space, explicit_out)
 
 
-def _normalize_sync(input_path: str, color_space: str, explicit_out: str | None) -> dict:
+def _normalize_sync(input_path: str, color_space: str, explicit_out: str | None, priority=None) -> dict:
     """Blocking normalize — probe, freshness short-circuit, encode.
 
     Split out of `normalize_video` so the look-migration job wrapper below can
@@ -935,11 +936,17 @@ def _normalize_sync(input_path: str, color_space: str, explicit_out: str | None)
                                                  sdr_stretch=sdr_stretch)
 
     try:
-        result_path = normalize(input_path, out, color_space, info=info)
+        result_path = normalize(input_path, out, color_space, info=info, priority=priority)
     except SystemExit:
         raise server_error("normalize_failed", "Normalization failed — check ffmpeg and zscale availability")
 
     return {"path": result_path or out, "skipped": False}
+
+
+def _behind_the_steps(cmd: list[str]) -> tuple[list[str], dict]:
+    """The priority of a background conversion: below the steps, which run at 10 (playback_gate.NICE_LEVEL). Nobody waits
+    for it, and at the same priority it makes a Whisper that has only the processor, as on any PC, up to 5 times as slow."""
+    return _low_priority(cmd, 19)
 
 
 async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, out: str | None = None) -> None:
@@ -955,7 +962,7 @@ async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, o
     """
     try:
         async with heavy_slot("normalize"):  # §683: a background re-encode waits out playback
-            result = await asyncio.to_thread(_normalize_sync, input_path, color_space, out)
+            result = await asyncio.to_thread(_normalize_sync, input_path, color_space, out, _behind_the_steps)
         set_done(job_id, result)
     except HTTPException as e:
         set_error(job_id, e.detail)

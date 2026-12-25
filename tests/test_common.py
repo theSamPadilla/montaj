@@ -621,6 +621,12 @@ def test_run_leaves_cwd_unset_for_other_callers(monkeypatch):
     assert seen["kw"].get("cwd") is None
 
 
+@pytest.mark.parametrize("done", [None, lambda: 0])
+def test_run_hands_other_arguments_to_the_process(done):
+    r = common.run([sys.executable, "-c", "import os; print(os.environ['SAID'])"], done=done, env={**os.environ, "SAID": "yes"})
+    assert r.stdout.strip() == "yes"
+
+
 # ── ff_seconds() (§478) ──────────────────────────────────────────────────────
 # ffmpeg refuses a time in exponent notation ("Invalid duration"), and str() writes any |x| under 1e-4 that way.
 
