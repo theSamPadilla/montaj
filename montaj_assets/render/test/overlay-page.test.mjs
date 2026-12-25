@@ -16,7 +16,6 @@ import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import { makeOverlayGlobals } from 'montaj-overlay-runtime'
 import puppeteer, { HTTPRequest } from 'puppeteer'
 import { bundleComponent, cleanupBundle } from '../bundle.js'
 import { FFMPEG } from '../ffmpeg-bin.js'
@@ -50,7 +49,9 @@ const used = (text, name = 'overlay.jsx') => librariesUsed(files({ [name]: text 
 // ---------------------------------------------------------------------------
 
 describe('which libraries a page holds', () => {
-  test('every name an overlay is handed is in every page or belongs to one library', () => {
+  test('every name an overlay is handed is in every page or belongs to one library', async () => {
+    // Loaded here, so that the rest of this file runs where the libraries are not installed.
+    const { makeOverlayGlobals } = await import('montaj-overlay-runtime')
     const always = ['interpolate', 'spring', 'springStep', 'springSum', 'Motion', 'captionOuterStyle', 'captionInnerStyle', 'useCanvas2DFrame']
     assert.deepEqual([...always, ...EVERY.flatMap((key) => LIBRARIES[key].names)].sort(), Object.keys(makeOverlayGlobals('render')).sort())
   })
