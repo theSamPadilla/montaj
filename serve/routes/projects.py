@@ -3718,7 +3718,9 @@ async def reload_project(project_id: str, request: Request, project_dir: Path = 
 
 
 @router.post("/projects/{project_id}/reserve-path")
-async def reserve_path(project_id: str, body: dict = Body(...)):
+def reserve_path(project_id: str, body: dict = Body(...)):
+    # A plain `def`, so it runs in a worker thread: an id that is not in the workspace is looked for in all of it, and
+    # on the loop every other request would wait for that.
     prefix = body.get("prefix", "")
     extension = body.get("extension", "")
     if not prefix or not _SAFE_NAME.match(prefix):

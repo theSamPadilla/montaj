@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import re
+import time
 import unicodedata
 
 from lib.proc import kill_tree, detached_kwargs
@@ -18,6 +19,12 @@ MONTAJ_ROOT = Path(__file__).resolve().parent.parent
 
 # §682: where a deleted project's folder is moved before it is removed (in the workspace, so the move is one rename).
 DELETING_DIR = ".montaj-deleting"
+
+# montaj's own folders in the workspace root: `.cache` (filmstrips, waveforms, conformed audio, overlay previews) and
+# `.sources` (originals that several projects share, and their proxies). They are never projects and hold none, and they
+# can be most of a workspace's folders, so a look for projects stays out of them. In the root only: a folder of the same
+# name further down is searched like any other.
+APP_ROOT_DIRS = frozenset({".cache", ".sources"})
 
 # §682: the subprocesses a project's own requests have running (a step), so deleting the project can stop them first.
 _project_procs: "dict[str, set]" = {}
@@ -80,17 +87,51 @@ class _DuplicateIds:
 _project_dir_cache: dict[str, "Path | _DuplicateIds"] = {}
 
 
+# project.json path -> (the file's signature, its id), so a file that did not change is opened, but not read and parsed
+# again just to compare its id. An entry counts only while the file has the signature it was read at, so nothing has to
+# empty this.
+_id_by_file: "dict[str, tuple[tuple, object]]" = {}
+
+# Two writes within one tick of a file system's clock (2 s on FAT, the coarsest) can leave the same signature, so the id
+# of a file written less than this long ago is not remembered: the file is read at every look, as it always was.
+_SETTLED_NS = 2_000_000_000
+
+# os.stat has no change time on Windows (st_ctime is the creation time), so a rewrite of the same length that puts the
+# old modification time back would not show in the signature. There no id is remembered.
+_HAS_CHANGE_TIME = os.name != "nt"
+
+
+def _project_id_at(pj: Path) -> object:
+    """The `id` in the project.json at `pj`, read only when the file changed since it was last read. Raises OSError when
+    it cannot be opened, ValueError or AttributeError when it is not a JSON object; neither is remembered."""
+    key = os.fspath(pj)
+    now = time.time_ns()
+    # Stat and text are of one open file, so folders that change places during a look cannot leave one file's id with the
+    # other's signature. The stat comes first: a write in between leaves the older one, and the next look reads again.
+    with open(key) as f:
+        st = os.fstat(f.fileno())
+        signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        known = _id_by_file.get(key)
+        if known is not None and known[0] == signature:
+            return known[1]
+        pid = json.loads(f.read()).get("id")
+    if _HAS_CHANGE_TIME and now - max(st.st_mtime_ns, st.st_ctime_ns) > _SETTLED_NS:
+        _id_by_file[key] = (signature, pid)
+    return pid
+
+
 def _dir_claims_id(workspace: Path, project_id: str, project_dir: Path) -> bool:
     """True when `project_dir` is still a topmost (non-nested) project folder
-    under `workspace` whose project.json carries `project_id`. One cheap read;
-    the check a cache hit has always made, factored out so the duplicate sentinel
-    can re-validate each of its folders the same way a single entry is."""
+    under `workspace` whose project.json carries `project_id`. The file is
+    opened, and read when it changed (`_project_id_at`); the check a cache hit
+    has always made, factored out so the duplicate sentinel can re-validate each
+    of its folders the same way a single entry is."""
     try:
         pj = project_dir / "project.json"
         return (
             project_dir.is_relative_to(workspace)
             and not is_nested_project_json(pj, workspace)
-            and json.loads(pj.read_text()).get("id") == project_id
+            and _project_id_at(pj) == project_id
         )
     except (OSError, ValueError, AttributeError):
         return False
@@ -117,10 +158,12 @@ def is_nested_project_json(path: Path, workspace: Path) -> bool:
     project itself. Comparing versions writes one at
     `<project>/render/versions/<commit>/project.json`, a snapshot carrying the
     project's own id. Plain folders above a project (`teamA/abc`) hold no
-    project.json, so nested layouts are unaffected."""
+    project.json, so nested layouts are unaffected. One in montaj's own folders
+    in the workspace root (`APP_ROOT_DIRS`) is no project either."""
     try:
         # §682: a deleted project waits here to be removed; it is never a project.
-        if DELETING_DIR in path.relative_to(workspace).parts:
+        parts = path.relative_to(workspace).parts
+        if DELETING_DIR in parts or parts[0] in APP_ROOT_DIRS:
             return True
     except ValueError:
         pass
@@ -138,14 +181,15 @@ def topmost_project_jsons(workspace: Path) -> "list[Path]":
     found without walking INTO a project (§688). A project's own folders (render
     chunks, proxies, models and their textures, caches) hold most of the files
     in a workspace, and the old walk visited every one of them on each scan, on
-    serve's loop. Symlinked folders are not followed, as rglob does not."""
+    serve's loop. Nor does it walk into montaj's own folders in the root
+    (`APP_ROOT_DIRS`). Symlinked folders are not followed, as rglob does not."""
     out: list[Path] = []
     root = os.fspath(workspace)
     for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):
         # A file (or a link to one): the old scan's `is_file()` rule for a parent,
         # so a broken link or a folder named project.json neither counts nor stops the walk.
         # §682: a deleted project waits in DELETING_DIR to be removed; it is never a project.
-        dirnames[:] = [d for d in dirnames if d != DELETING_DIR]
+        dirnames[:] = [d for d in dirnames if d != DELETING_DIR and not (dirpath == root and d in APP_ROOT_DIRS)]
         if "project.json" in filenames and os.path.isfile(os.path.join(dirpath, "project.json")):
             out.append(Path(dirpath) / "project.json")
             # A project.json at the workspace root makes nothing below it nested.
@@ -177,9 +221,12 @@ def find_project_dir(workspace: Path, project_id: str) -> Path | None:
 
     A module-level id -> dir cache backs this (it's behind a Depends() used by
     ~22 routes, and the full rglob + per-file JSON parse is the dominant cost
-    on every request). The cached entry is re-validated on every hit with a
-    single read of that project's project.json, so a moved/deleted project
-    just falls through to a full rescan instead of returning stale data.
+    on every request). The cached entry is re-validated on every hit against
+    that project's project.json (opened each time, read when it changed), so a
+    moved/deleted project just falls through to a full rescan instead of
+    returning stale data. An id that is not found is never remembered: its
+    project can appear at any moment (a copied folder, a sync, a git checkout)
+    and the next look finds it.
 
     A project is the TOPMOST folder holding a project.json: a project.json
     nested inside a project's folder (`is_nested_project_json`) is skipped.
@@ -209,11 +256,11 @@ def find_project_dir(workspace: Path, project_id: str) -> Path | None:
                 raise DuplicateProjectId(project_id, live)
             # Down to one (or zero) live folder: the collision resolved. Drop the
             # sentinel and rescan, which re-caches the id as a normal entry.
-            del _project_dir_cache[project_id]
+            _project_dir_cache.pop(project_id, None)
         elif _dir_claims_id(workspace, project_id, cached):
             return cached
         else:
-            del _project_dir_cache[project_id]
+            _project_dir_cache.pop(project_id, None)
 
     # Full scan: record id -> every topmost folder that claims it, so a collision
     # is seen in this one walk rather than missed by an early return at the first
@@ -221,7 +268,7 @@ def find_project_dir(workspace: Path, project_id: str) -> Path | None:
     by_id: dict[str, list[Path]] = {}
     for p in topmost_project_jsons(workspace):
         try:
-            pid = json.loads(p.read_text()).get("id")
+            pid = _project_id_at(p)
         except (OSError, ValueError, AttributeError):
             continue
         if pid:
