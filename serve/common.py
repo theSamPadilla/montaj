@@ -32,8 +32,8 @@ class _EachAlone(JSONResponse):
 
 async def json_answer(content, *, each: bool = False):
     """`content` as the JSON answer a route gives for it, written in a thread. A route that returns the data itself has
-    FastAPI walk every value of it and write it out on the event loop, and nobody else is answered meanwhile: a third
-    of a second for 200 projects. `each`: `content` is a list, and its entries are written one by one, because a single
+    FastAPI walk every value of it and write it out on the event loop, and nobody else is answered meanwhile: a
+    quarter of a second for 200 projects. `each`: `content` is a list, and its entries are written one by one, because a single
     json.dumps holds the interpreter to its end, thread or not. What plain JSON does not know (a path, a date) comes
     back as it is, for FastAPI's own converter."""
     try:
