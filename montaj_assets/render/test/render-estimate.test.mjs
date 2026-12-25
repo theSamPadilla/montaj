@@ -33,10 +33,9 @@ if (entries === 'stream=width,height,pix_fmt,color_transfer,r_frame_rate:format=
   out(JSON.stringify({ streams: [{ width: f.width, height: f.height, pix_fmt: f.pix,
     color_transfer: f.transfer, r_frame_rate: f.fps + '/1' }], format: { duration: String(f.duration) } }))
 }
-if (entries === 'packet=pts_time,duration_time,flags:format=duration') {
+if (entries === 'packet=pts_time,flags') {
   const lines = []
-  for (let t = 0; t <= 10; t += f.gop) lines.push(t.toFixed(6) + ',0.033333,K__')
-  lines.push(f.duration.toFixed(6))
+  for (let t = 0; t <= 10; t += f.gop) lines.push(t.toFixed(6) + ',K__')
   out(lines.join('\\n') + '\\n')
 }
 if (entries === 'stream=index') out(Array.from({ length: f.audio || 0 }, (_, i) => String(i + 1)).join('\\n') + '\\n')

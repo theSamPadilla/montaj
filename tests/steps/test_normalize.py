@@ -285,6 +285,8 @@ def test_normalize_pass_two_refuses_a_measurement_that_is_not_a_number(monkeypat
     ("two.mp4", ["-f", "lavfi", "-i", "aevalsrc='0.05*sin(880*PI*t)|0.1*sin(660*PI*t)':s=48000:d=5",
                  "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "aac"]),
     ("song.m4a", ["-map", "0:v", "-map", "1:a", "-c:v", "mjpeg", "-frames:v", "1", "-disposition:v:0", "attached_pic", "-f", "mp4"]),
+    # The sound starts 2 s after the picture. With -vn, 0.5 LU less was measured.
+    ("late.ts", ["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-af", "asetpts=PTS+2/TB"]),
     # No sound: the same error, word for word.
     ("silent film.mp4", ["-map", "0:v", "-c:v", "libx264"]),
 ])
@@ -298,7 +300,7 @@ def test_loudness_is_the_same_as_with_the_picture(tmp_path, monkeypatch, capsys,
 
     def measured(with_picture):
         def run(cmd, **kw):
-            r = real([a for a in cmd if a != "-vn"] if with_picture else cmd, **kw)
+            r = real([a for a in cmd if a not in ("-c:v", "copy", "-vn")] if with_picture else cmd, **kw)
             logs.append(r.stderr)
             return r
         monkeypatch.setattr(mod, "run", run)
@@ -313,6 +315,6 @@ def test_loudness_is_the_same_as_with_the_picture(tmp_path, monkeypatch, capsys,
         return code, out.out, out.err, mod._measure_output(str(src))
 
     now = measured(with_picture=False)
-    assert "Video:" not in "".join(log.split("Stream mapping")[1] for log in logs if "Stream mapping" in log)
+    assert "wrapped_avframe" not in "".join(logs)       # what a decoded picture becomes on its way to nowhere
     assert now == measured(with_picture=True)
     assert (now[0] == 0) == (name != "silent film.mp4")

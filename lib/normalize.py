@@ -18,6 +18,7 @@ Invocation modes:
 The sys.path.insert below adds lib/ itself so `from common import ...` works in both.
 """
 import sys, os, json, subprocess, argparse, glob, re, functools
+from fractions import Fraction
 
 sys.path.insert(0, os.path.dirname(__file__))  # add lib/ so `from common` works in all invocation modes
 from common import ffmpeg_error_tail, fail, require_file, progress, ffmpeg_bin, ffprobe_bin, ffmpeg_filter_path, ff_seconds, ff_path
@@ -86,7 +87,7 @@ keyframe"; it re-encoded a 4K60 screen recording (4.17 s GOP) for 83 s at import
 What a long GOP does cost is decode: each seek decodes up to one interval from
 its keyframe (4K60 H.264: about 850 frames/s in software on an M3 Pro, so under
 a second here at this bound). Past it, the source is still re-encoded to ~1 s
-GOPs. A clip shorter than this needs no second keyframe."""
+GOPs. A clip up to this length can do with one keyframe (_one_keyframe_length)."""
 
 SEEK_PREROLL_S = 2.0
 """Two-stage-seek preroll for windowed reads of a source that may be open-GOP
@@ -254,44 +255,66 @@ def _probe_rotation(path):
 
 def _probe_max_keyframe_interval(path):
     """Return the max gap (seconds) between keyframes in the first
-    KEYFRAME_PROBE_WINDOW_S of the file.
-
-    A clip whose only keyframe is its first packet and which ends inside that
-    window has no gap, but a seek in it never decodes more than the clip: its
-    length is the answer. Returns 999 (treat as non-conformant) for any other
-    file with fewer than two keyframes in the window, or when it or its
-    duration cannot be read. Twin of render.js probeMaxKeyframeInterval."""
+    KEYFRAME_PROBE_WINDOW_S of the file; for one keyframe see
+    _one_keyframe_length. Returns 999 if probing fails or no keyframe falls in
+    that window (treat as non-conformant)."""
     cmd = [
         ffprobe_bin(), "-v", "quiet", "-select_streams", "v:0",
-        "-show_entries", "packet=pts_time,duration_time,flags:format=duration",
+        "-show_entries", "packet=pts_time,flags",
         "-read_intervals", f"%+{KEYFRAME_PROBE_WINDOW_S}",
         "-of", "csv=p=0", ff_path(path),
     ]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     if r.returncode != 0:
         return 999
-    rows = [line.split(",") for line in r.stdout.split()]
-    packets = [(_seconds(row[0]), _seconds(row[1]), "K" in row[2]) for row in rows if len(row) >= 3]
-    kf_times = [at for at, _, key in packets if key and at is not None]
-    if len(kf_times) >= 2:
-        return max(kf_times[i+1] - kf_times[i] for i in range(len(kf_times) - 1))
-    # One packet alone is a cover picture. The container's duration is the one
-    # line without flags; a long gap between two frames shows only there.
-    duration = next((_seconds(row[0]) for row in rows if len(row) == 1), None)
-    if duration and len(packets) > 1 and packets[0][2] and [key for *_, key in packets].count(True) == len(kf_times):
-        end = max(at + (lasts or 0) for at, lasts, _ in packets if at is not None)
-        length = max(end, duration) - kf_times[0]
-        if length <= KEYFRAME_PROBE_WINDOW_S:
-            return length
-    return 999
+    kf_times = []
+    for line in r.stdout.strip().split("\n"):
+        parts = line.split(",")
+        if len(parts) >= 2 and "K" in parts[1]:
+            try:
+                kf_times.append(float(parts[0]))
+            except ValueError:
+                pass
+    if len(kf_times) == 1:
+        return _one_keyframe_length(path)
+    if not kf_times:
+        return 999
+    max_gap = max(kf_times[i+1] - kf_times[i] for i in range(len(kf_times) - 1))
+    return max_gap
 
 
-def _seconds(text):
-    """A time as ffprobe prints it, or None ("N/A")."""
+def _one_keyframe_length(path):
+    """The length in seconds of a short clip whose first picture is its only
+    keyframe, as AI video tools write them: a seek in it never decodes more.
+
+    999 (re-encode it) for any file an export might not cut as exactly as its
+    conversion: one that isn't MP4 or MOV (in a transport stream a seek finds no
+    keyframe to start from), one whose pictures aren't a whole number of steps
+    apart (an MP4 that was an MKV has its times in whole milliseconds, and at 30
+    a second every third picture would come too late to be shown), and one whose
+    pictures and header tell different lengths (cut off, or it goes on after the
+    window). Twin of render.js oneKeyframeLength."""
+    r = subprocess.run([
+        ffprobe_bin(), "-v", "quiet", "-select_streams", "v:0",
+        "-show_entries", "packet=pts,flags:stream=time_base,duration_ts:format=format_name",
+        "-read_intervals", f"%+{KEYFRAME_PROBE_WINDOW_S}",
+        "-of", "json", ff_path(path),
+    ], capture_output=True, text=True, timeout=10)
     try:
-        return float(text)
-    except ValueError:
-        return None
+        found = json.loads(r.stdout)
+        [stream], container = found["streams"], found["format"]["format_name"]
+        key_first = "K" in found["packets"][0]["flags"]
+        times = sorted(p["pts"] for p in found["packets"])
+        length, tick = stream["duration_ts"], Fraction(stream["time_base"])
+    except (ValueError, LookupError):
+        return 999
+    step = min((b - a for a, b in zip(times, times[1:])), default=0)
+    even = step > 0 and all((t - times[0]) % step == 0 for t in times)
+    if not (container.startswith("mov,") and key_first and even):
+        return 999
+    before = max(0, -times[0])      # a file trimmed without encoding keeps pictures from before its start
+    shown = times[-1] + step - max(0, times[0])
+    return float((max(shown, length) + before) * tick) if abs(shown - length) <= step else 999
 
 
 def is_normalized(path, info, project_color_space: ColorSpaceKey) -> bool:

@@ -1753,35 +1753,50 @@ function probeSourceForNormalize(path) {
   }
 }
 
-/**
- * Twin of lib/normalize.py _probe_max_keyframe_interval: the longest gap between
- * keyframes, a short clip's own length when its first packet is its only
- * keyframe, 999 for anything else and when unreadable.
- */
+/** Twin of lib/normalize.py _probe_max_keyframe_interval: 999 when unreadable or without a keyframe. */
 function probeMaxKeyframeInterval(path) {
   const r = spawnSync(FFPROBE, [
     '-v', 'quiet', '-select_streams', 'v:0',
-    '-show_entries', 'packet=pts_time,duration_time,flags:format=duration',
+    '-show_entries', 'packet=pts_time,flags',
     '-read_intervals', `%+${KEYFRAME_PROBE_WINDOW_S}`,
     '-of', 'csv=p=0', path,
   ], { encoding: 'utf8', timeout: 30_000 })
   if (r.status !== 0) return 999
-  const seconds = (text) => (text !== '' && Number.isFinite(Number(text)) ? Number(text) : null)
-  const rows = (r.stdout || '').split(/\s+/).filter(Boolean).map((line) => line.split(','))
-  const packets = rows.filter((row) => row.length >= 3)
-    .map(([at, lasts, flags]) => ({ at: seconds(at), lasts: seconds(lasts) ?? 0, key: flags.includes('K') }))
-  const times = packets.filter((p) => p.key && p.at !== null).map((p) => p.at)
-  if (times.length >= 2) {
-    let gap = 0
-    for (let i = 1; i < times.length; i++) gap = Math.max(gap, times[i] - times[i - 1])
-    return gap
+  const times = []
+  for (const line of (r.stdout || '').trim().split('\n')) {
+    const [pts, flags] = line.split(',')
+    if (flags?.includes('K') && Number.isFinite(Number(pts)) && pts !== '') times.push(Number(pts))
   }
-  // One packet alone is a cover picture. The container's duration is the one
-  // line without flags; a long gap between two frames shows only there.
-  const duration = seconds(rows.find((row) => row.length === 1)?.[0] ?? '')
-  if (!duration || packets.length < 2 || !packets[0].key || packets.filter((p) => p.key).length !== times.length) return 999
-  const end = packets.reduce((last, p) => (p.at === null ? last : Math.max(last, p.at + p.lasts)), duration)
-  return end - times[0] <= KEYFRAME_PROBE_WINDOW_S ? end - times[0] : 999
+  if (times.length === 1) return oneKeyframeLength(path)
+  if (!times.length) return 999
+  let gap = 0
+  for (let i = 1; i < times.length; i++) gap = Math.max(gap, times[i] - times[i - 1])
+  return gap
+}
+
+/**
+ * Twin of lib/normalize.py _one_keyframe_length, which says why: the length in
+ * seconds of a short MP4 or MOV whose first picture is its only keyframe, whose
+ * pictures are whole steps apart and whose header tells the same length. Else 999.
+ */
+function oneKeyframeLength(path) {
+  const r = spawnSync(FFPROBE, [
+    '-v', 'quiet', '-select_streams', 'v:0',
+    '-show_entries', 'packet=pts,flags:stream=time_base,duration_ts:format=format_name',
+    '-read_intervals', `%+${KEYFRAME_PROBE_WINDOW_S}`,
+    '-of', 'json', path,
+  ], { encoding: 'utf8', timeout: 30_000 })
+  let found
+  try { found = JSON.parse(r.stdout) } catch { return 999 }
+  const { packets = [], streams: [{ duration_ts: length, time_base: tick = '' } = {}] = [], format } = found
+  const times = packets.map((p) => p.pts).sort((a, b) => a - b)
+  const step = packets.length < 2 ? 0 : Math.min(...times.slice(1).map((t, i) => t - times[i]))
+  const even = step > 0 && times.every((t) => (t - times[0]) % step === 0)
+  if (!(format?.format_name?.startsWith('mov,') && even && packets[0].flags.includes('K'))) return 999
+  const before = Math.max(0, -times[0]) // a file trimmed without encoding keeps pictures from before its start
+  const shown = times.at(-1) + step - Math.max(0, times[0])
+  const [num, den] = tick.split('/').map(Number)
+  return Math.abs(shown - length) <= step ? (Math.max(shown, length) + before) * num / den : 999
 }
 
 /**

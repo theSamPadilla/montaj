@@ -194,55 +194,62 @@ def test_is_normalized_keyframe_interval_bound(interval, conformant):
     assert is_normalized("x.mp4", info, "sdr_bt709") is conformant
 
 
-def _probed(monkeypatch, stdout, returncode=0):
-    """What _probe_max_keyframe_interval makes of this ffprobe output."""
-    calls = []
-
-    def fake(cmd, **_kw):
-        calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, returncode, stdout, "")
-    monkeypatch.setattr(nm.subprocess, "run", fake)
-    answer = nm._probe_max_keyframe_interval("clip.mp4")
-    assert len(calls) == 1
-    return answer
+def _one_keyframe(ticks=range(0, 6 * 15360, 512), length=6 * 15360, *, tick="1/15360", container="mov,mp4,m4a,3gp,3g2,mj2", keys=(0,)):
+    """What ffprobe says of an MP4 of 6 s and 30 pictures a second whose first picture is its only keyframe, or of one that differs."""
+    packets = [{"pts": t, "flags": "K__" if i in keys else "___"} for i, t in enumerate(ticks)]
+    return {"packets": [{k: v for k, v in p.items() if v is not None} for p in packets],
+            "streams": [{"time_base": tick, **({} if length is None else {"duration_ts": length})}], "format": {"format_name": container}}
 
 
-@pytest.mark.parametrize("stdout, want", [
-    # Two keyframes or more: the longest gap, whatever the clip's length.
-    ("0.000000,0.033333,K__\n0.033333,0.033333,___\n4.170000,0.033333,K__\n60.000000\n", 4.17),
-    # One, on the first packet: the clip's own length. The last packet isn't the
-    # last frame (B-frames), and more fields may follow the flags.
-    ("0.000000,0.033333,K__,\n0.133333,0.033333,___,\n0.066667,0.033333,___,\n0.166667\n", 0.166667),
-    # The sound goes on, or the first frame lies before the start (a trimmed file).
-    ("0.000000,0.033333,K__\n2.000000,0.033333,___\n9.500000\n", 9.5),
-    ("-2.000000,0.033333,K_D\n3.966667,0.033333,___\n4.000000\n", 6.0),
-    # A transport stream starts at 1.4 s: that is no part of the length.
-    ("1.400000,0.033333,K__\n6.366667,0.033333,___\n5.000000\n", 5.0),
-    ("0.000000,N/A,K__\n0.033333,N/A,___\n5.000000\n", 5.0),
-    ("0.000000,0.100000,K__\n9.900000,0.100000,___\n10.000000\n", 10.0),
-    # Longer than the window, by the packets or by the container's word: a gap
-    # between two frames can hide in a file that doesn't time its frames.
-    ("0.000000,0.100000,K__\n9.900000,0.200000,___\n10.000000\n", 999),
-    ("0.000000,0.033333,K__\n3.000000,0.033333,___\n14.000000\n", 999),
-    ("-2.000000,0.033333,K_D\n7.966667,0.033333,___\n9.000000\n", 999),
-    # No word about the length, no keyframe, one that isn't first, one without a time.
-    ("0.000000,0.033333,K__\n0.033333,0.033333,___\nN/A\n", 999),
-    ("0.000000,0.033333,K__\n0.033333,0.033333,___\n", 999),
-    ("0.000000,0.033333,___\n0.033333,0.033333,___\n5.000000\n", 999),
-    ("0.000000,0.033333,___\n0.033333,0.033333,K__\n5.000000\n", 999),
-    ("N/A,0.033333,K__\n0.033333,0.033333,___\n5.000000\n", 999),
-    ("0.000000,0.033333,K__\nN/A,0.033333,K__\n5.000000\n", 999),
-    # One packet alone: a cover picture, or a single frame. Nothing at all.
-    ("0.000000,5.000000,K__\n5.000000\n", 999),
-    ("5.000000\n", 999),
-    ("", 999),
+def _probed(monkeypatch, found, returncode=0):
+    """What _probe_max_keyframe_interval makes of a file in which ffprobe finds one keyframe, and then `found`."""
+    answers = ["0.000000,K__\n0.033333,___\n", found if isinstance(found, str) else json.dumps(found)]
+    monkeypatch.setattr(nm.subprocess, "run", lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode, answers.pop(0), ""))
+    return nm._probe_max_keyframe_interval("clip.mp4")
+
+
+@pytest.mark.parametrize("found, want", [
+    (_one_keyframe(), 6.0),
+    # In the order of the file, with B-frames, and one picture left out.
+    (_one_keyframe([0, 2048, 1024, 512, 4096, 3072, 2560], 4608), 0.3),
+    # 23.976 and 29.97 a second, exactly; 25 a second in whole milliseconds, which is exact too.
+    (_one_keyframe(range(0, 1001 * 144, 1001), 1001 * 144, tick="1/24000"), 6.006),
+    (_one_keyframe(range(0, 3003 * 90, 3003), 3003 * 90, tick="1/90000"), 3.003),
+    (_one_keyframe(range(0, 5000, 40), 5000, tick="1/1000"), 5.0),
+    # Trimmed without encoding: a seek still decodes the 2 s from before its start.
+    (_one_keyframe(range(-2 * 15360, 4 * 15360, 512), 4 * 15360), 6.0),
+    # Its first picture comes late, or its header counts one picture more or less.
+    (_one_keyframe(range(1024, 1024 + 6 * 15360, 512)), 6.0),
+    (_one_keyframe(length=6 * 15360 + 512), 6 + 1 / 30),
+    (_one_keyframe(length=6 * 15360 - 512), 6.0),
+    (_one_keyframe(range(0, 10 * 15360, 512), 10 * 15360), 10.0),
 ])
-def test_keyframe_interval_from_what_ffprobe_prints(monkeypatch, stdout, want):
-    assert _probed(monkeypatch, stdout) == pytest.approx(want)
+def test_a_short_clip_with_one_keyframe_has_its_length_for_an_interval(monkeypatch, found, want):
+    assert _probed(monkeypatch, found) == pytest.approx(want)
 
 
-def test_keyframe_interval_of_an_unreadable_file(monkeypatch):
-    assert _probed(monkeypatch, "0.000000,0.033333,K__\n0.033333,0.033333,___\n5.000000\n", returncode=1) == 999
+@pytest.mark.parametrize("found", [
+    _one_keyframe(container="matroska,webm"), _one_keyframe(container="mpegts"), _one_keyframe(container="avi"),
+    # An MP4 that was an MKV: 30 a second in whole milliseconds. 23.976 in ticks of 1/90000, an uneven recording.
+    _one_keyframe([0, 33, 67, 100, 133, 167], 200, tick="1/1000"),
+    _one_keyframe([0, 3754, 7508, 11261, 15015], 18769, tick="1/90000"),
+    _one_keyframe([0, 512, 1030, 1536], 2048),
+    # The header says more than the pictures (cut off, a long gap, longer than the window) or less.
+    _one_keyframe(range(0, 2 * 15360, 512)), _one_keyframe([0, 512], 12 * 15360),
+    _one_keyframe(range(0, 10 * 15360, 512), 60 * 15360), _one_keyframe(range(0, 10 * 15360, 512), 5 * 15360),
+    _one_keyframe(range(100 * 15360, 110 * 15360, 512), 60 * 15360), _one_keyframe(length=None),
+    # No keyframe at the start, a second one without a time, two pictures at one time, one picture alone, none.
+    _one_keyframe(keys=(1,)), _one_keyframe([0, None, 1024], 1536, keys=(0, 1)), _one_keyframe([0, 0, 512], 1024),
+    _one_keyframe([0], 512), _one_keyframe([], 0), {}, "",
+])
+def test_any_other_file_with_one_keyframe_has_none(monkeypatch, found):
+    assert _probed(monkeypatch, found) == 999
+
+
+def test_keyframe_interval_of_a_file_without_keyframes_or_unreadable(monkeypatch):
+    assert _probed(monkeypatch, _one_keyframe(), returncode=1) == 999
+    monkeypatch.setattr(nm.subprocess, "run", lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "0.000000,___\n", ""))
+    assert nm._probe_max_keyframe_interval("clip.mp4") == 999
 
 
 @pytest.mark.parametrize("codec", [
