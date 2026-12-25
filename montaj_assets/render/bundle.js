@@ -16,6 +16,7 @@ import { tmpdir } from 'os'
 import { randomBytes } from 'crypto'
 import { propFilePath, toFileHref, fontsCssHref } from './file-url.js'
 import { overlayEsbuildOptions, overlayInputsFromMetafile, overlayReadBoundary, resolveFilePath } from './overlay-build.js'
+import { buildPage } from './overlay-page.js'
 import { overlayPageCspMeta, pageNeedsGoogleFonts } from './page-guard.js'
 import { parseGoogleFonts } from './google-fonts.js'
 
@@ -57,7 +58,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
  *   page links that one stylesheet over `file://` instead of reaching
  *   fonts.googleapis.com. Unset (the default, and every OSS caller) ⇒ the page is
  *   byte-identical to before. See `vendoredFontsHref` for the shape and the why.
- * @param {boolean} [opts.stubIcons]  Leave the icon packages out of the bundle (for an overlay known to use none).
+ * @param {boolean} [opts.stubIcons]  Leave the icon packages out of the bundle whatever its files say (for an overlay known to use none).
  * @param {boolean} [opts.awaitMount]  The first frame waits for the overlay's mount: for a page opened without an idle wait.
  * @param {string} [opts.projectDir]
  *   The project's directory, a root of the read boundary (overlay-build.js).
@@ -117,23 +118,15 @@ export async function bundleComponent({ componentPath, props, fps, durationFrame
   // engine, no generated shim); the sample cache records them so it can notice
   // an edited import.
   const options = overlayEsbuildOptions({ boundary })
-  // Opt-in: an exported page whose overlay uses no icon, and a sample of the host's own ready 3D stage (scene3d.js isReadyStage), leave the
-  // icon packages out. Off for every render and every other sample.
-  if (stubIcons) {
-    // `overlay-runtime/icons.js` re-exports whole packages (5 MB of Phosphor, 1.5 MB of Font Awesome); a stub in the
-    // bundle's own work dir (inside the read boundary) stands in for them.
-    const stub = join(workDir, 'icon-stub.js')
-    writeFileSync(stub, 'export const FontAwesomeIcon = () => null\nexport default {}\n')
-    options.alias = { ...options.alias, '@phosphor-icons/react': stub, '@fortawesome/free-solid-svg-icons': stub, '@fortawesome/free-brands-svg-icons': stub, '@fortawesome/react-fontawesome': stub }
-  }
   let result
   try {
-    result = await esbuild.build({
+    // The icons, three.js and Recharts only when one of the overlay's files uses them (overlay-page.js).
+    result = await buildPage(options, workDir, (options) => esbuild.build({
       ...options,
       entryPoints: [shimPath],
       outfile:     bundlePath,
       metafile:    true,
-    })
+    }), { stubIcons })
   } catch (err) {
     cleanupBundle(workDir)
     throw err

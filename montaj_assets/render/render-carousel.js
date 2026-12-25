@@ -28,6 +28,7 @@ import { tmpdir }                                         from 'os'
 import { randomBytes }                                    from 'crypto'
 import { toFileHref, fontsCssHref, assetResolverSource, isAbsPath } from './file-url.js'
 import { overlayEsbuildOptions, overlayReadBoundary }     from './overlay-build.js'
+import { buildPage }                                      from './overlay-page.js'
 import { resolveTemplatePath }                            from './shipped-template.js'
 import { overlayPageLaunchOptions, installPageGuard, prefetchPropsUrls, overlayPageCspMeta, pageNeedsGoogleFonts } from './page-guard.js'
 import { parseGoogleFonts } from './google-fonts.js'
@@ -492,12 +493,15 @@ createRoot(document.getElementById('root')).render(<Root />)
 
   // Same resolution as every other overlay bundle (overlay-build.js), so a
   // slide's overlays resolve imports exactly as render and the preview do.
+  const options = overlayEsbuildOptions({ boundary })
   try {
-    await esbuild.build({
-      ...overlayEsbuildOptions({ boundary }),
+    // The icons, three.js and Recharts only when one of the slide's overlays uses them (overlay-page.js).
+    await buildPage(options, workDir, (options) => esbuild.build({
+      ...options,
       entryPoints: [shimPath],
       outfile:     bundlePath,
-    })
+      metafile:    true,
+    }))
   } catch (err) {
     rmSync(workDir, { recursive: true, force: true })
     throw err

@@ -95,6 +95,6 @@ test('a ready stage draws the frame the idle wait drew, and its page is built wi
   const lime = draw(write('lime.jsx', HEAD('') + FLAT('lime')), 'lime'), red = draw(write('red.jsx', HEAD('') + FLAT('red')), 'red')
   assert.ok(draw(write('count-ready.jsx', HEAD('SCENE_READY v1: x.') + COUNT), 'count-ready').equals(lime), 'the icon packages are back in the ready stage\'s page')
   assert.ok(draw(write('count-plain.jsx', HEAD('') + COUNT), 'count-plain').equals(red), 'any other stage keeps its icons')
-  const size = async (stubIcons) => { const b = await bundleComponent({ componentPath: ready, props: {}, fps: 30, durationFrames: 30, width: 64, height: 64, projectDir: dir, stubIcons }); try { return statSync(join(b.workDir, 'bundle.js')).size } finally { cleanupBundle(b.workDir) } }
+  const size = async (stubIcons) => { const b = await bundleComponent({ componentPath: join(dir, 'count-plain.jsx'), props: {}, fps: 30, durationFrames: 30, width: 64, height: 64, projectDir: dir, stubIcons }); try { return statSync(join(b.workDir, 'bundle.js')).size } finally { cleanupBundle(b.workDir) } }
   assert.ok(await size(true) < 0.5 * await size(false))
 })

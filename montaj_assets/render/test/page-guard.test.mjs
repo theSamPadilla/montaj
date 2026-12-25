@@ -70,10 +70,11 @@ describe('(a) every overlay page is launched, guarded and bundled through the sh
   test('every esbuild.build( takes overlayEsbuildOptions, and keeps its plugins', () => {
     // One build per module, in exactly these shapes. A new build site anywhere
     // in render/ fails the first assertion until it is added here.
+    const PAGE = /const options = overlayEsbuildOptions\(\{ boundary \}\)[^]*?buildPage\(options, workDir, \(options\) => esbuild\.build\(\{\n\s*\.\.\.options,/
     const FORMS = {
-      'bundle.js':          /const options = overlayEsbuildOptions\(\{ boundary \}\)[^]*?esbuild\.build\(\{\n\s*\.\.\.options,/,
+      'bundle.js':          PAGE,
       'preview-bundle.js':  /esbuild\.build\(previewEsbuildOptions\(/,
-      'render-carousel.js': /esbuild\.build\(\{\n\s*\.\.\.overlayEsbuildOptions\(\{ boundary \}\),/,
+      'render-carousel.js': PAGE,
     }
     assert.deepEqual(MODULES.filter(m => /esbuild\.build\(/.test(src(m))), Object.keys(FORMS))
     for (const [m, form] of Object.entries(FORMS)) {
@@ -85,6 +86,8 @@ describe('(a) every overlay page is launched, guarded and bundled through the sh
         assert.match(line, /\[\.\.\.\w+\.plugins,/, `${m}: ${line.trim()}`)
       }
     }
+    // buildPage (overlay-page.js) hands the options on with nothing changed but the alias.
+    assert.deepEqual(src('overlay-page.js').match(/\bbuild\(.*$/gm), ['build({ ...options, alias: { ...options.alias, ...Object.fromEntries(leftOut.map((name) => [name, standIn])) } })'])
     // preview-bundle's options start from overlayEsbuildOptions and keep its plugins.
     assert.match(src('preview-bundle.js'),
       /const base = overlayEsbuildOptions\(\{ boundary:[^]*?\.\.\.base,[^]*?plugins:\s*\[\.\.\.base\.plugins,/)
