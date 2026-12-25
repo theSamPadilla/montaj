@@ -147,8 +147,8 @@ def fixture(tmp_path_factory):
     _swatch(proj / "green.mp4", GREEN, audio_streams=2)
     far = proj / "far"
     far.mkdir()
-    # Untagged with a single keyframe: normalize would re-encode it.
-    _ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=2,format=yuv420p",
+    # No second keyframe in its first 10 s: normalize would re-encode it.
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=11,format=yuv420p",
             "-c:v", "libx264", "-g", "240", str(far / "norm.mp4"))
     # Conforming, with two audio streams: the audio strip would copy it.
     _swatch(far / "two_audio.mp4", GREEN, audio_streams=2)

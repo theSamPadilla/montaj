@@ -14,6 +14,7 @@ from lib import speech_lines, speech_pauses
 from lib.common import fail
 from lib.converted import original_of, source_stem
 from lib.project_tracks import normalize_tracks
+from lib.near import middles
 from lib.speech_lines import (SHOW_PAUSE_S, Line, Word, load_words, refine, sidecar_for, split_lines,
                               uncertain_gaps)
 from lib.speech_pauses import silences
@@ -269,6 +270,7 @@ def derive(project: dict, project_dir: str, track: str | None = None, sils: dict
                         for ln in split_lines(letter, before, stats.get("line_breaks") or frozenset())]
             untrimmed.update(((letter, w.idx), (w.start, w.end)) for w in before)
     line_of = {k: {w.idx: ln for ln in lines[k] for w in ln.words} for k in keys}
+    within = {k: middles(words[k]) for k in keys}
 
     cut, played, wordless = [], {k: set() for k in keys}, {}
     end_so_far, warnings = 0.0, []
@@ -296,7 +298,7 @@ def derive(project: dict, project_dir: str, track: str | None = None, sils: dict
             if warn not in warnings:
                 warnings.append(warn)
             continue
-        ws = [w for w in words[key] if a <= (w.start + w.end) / 2 < b]
+        ws = [words[key][n] for n in within[key](a, b)]
         if not ws:
             wordless[len(cut)] = key
             cut.append(Row("nospeech", item_ids=[it["id"]], label=letters[key], t0=a, t1=b))

@@ -107,7 +107,8 @@ def transcribe(input_path, out=None, model=DEFAULT_WHISPER_MODEL, language=None,
     try:
         if not whole_file and trim_spec_data is None:
             from lib import speech_runs
-            got = speech_runs.transcribe_runs(audio_input, output_prefix, model_path, whisper_language(language), detect=detect)
+            got = speech_runs.transcribe_runs(audio_input, output_prefix, model_path, whisper_language(language), detect=detect,
+                                              cached=audio_input == input_path)
             by_runs_done = not got.get("fell_back")
             detected = got.get("detected")
         if detect and not by_runs_done and (whole_file or trim_spec_data is not None):

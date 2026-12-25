@@ -523,11 +523,6 @@ def test_init_normalize_preserves_clip_order(tmp_path):
     clips = []
     for i in range(4):
         c = tmp_path / f"clip_{i}.mp4"
-        # 3s duration ensures ≥2 keyframes so _probe_max_keyframe_interval
-        # returns a real value (1 s) and the audio fast path is taken.
-        # Shorter clips probe as 999 (single keyframe) and fall through to
-        # full re-encode, which still passes this test but doesn't exercise
-        # what the test name claims.
         _make_clip(c, sample_rate=44100, duration=3)  # 44k → audio fast path
         clips.append(str(c))
     ws = tmp_path / "ws"
@@ -1734,9 +1729,10 @@ def test_init_eager_proxy_command_is_plain_scale_no_tonemap(tmp_path):
     # takes its profile from the input pix_fmt, so a 10-bit or 4:2:2 source
     # would otherwise yield High 10 / High 4:2:2 — profiles no browser decodes,
     # handed to a capability gate that declares them playable.
-    assert vf == "scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)',format=yuv420p"
+    # The clip has no color tags, so the proxy also says that it reads it as BT.709.
+    assert vf == ("setparams=colorspace=bt709:color_trc=bt709:color_primaries=bt709,"
+                  "scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)',format=yuv420p")
     assert "zscale" not in vf and "tonemap" not in vf
-    assert "zscale" not in vf
 
 
 @pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not available")

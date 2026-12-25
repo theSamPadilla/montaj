@@ -31,7 +31,7 @@ from serve.common import (
     resolve_workspace, find_project_dir, get_project_dir, prime_project_dir_cache, is_nested_project_json, topmost_project_jsons,
     DuplicateProjectId, DELETING_DIR, kill_project_procs,
     run_subprocess, stop_gently_uncancellable,
-    not_found, bad_request, forbidden, server_error,
+    not_found, bad_request, forbidden, server_error, json_answer,
     validate_project_subpath, _is_under, lands_on_project_file,
 )
 from serve import context as context_store
@@ -2074,6 +2074,10 @@ def _scan_projects(workspace: Path) -> "tuple[list[dict], dict[str, list[str]], 
 
 
 @router.get("/projects")
+async def answer_projects(status: str | None = None):
+    return await json_answer(await list_projects(status), each=True)
+
+
 async def list_projects(status: str | None = None):
     workspace = resolve_workspace()
     # A project.json nested in a project's folder (a Compare versions snapshot)

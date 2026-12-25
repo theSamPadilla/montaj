@@ -21,6 +21,7 @@ itself stayed in the transcript: "that that" on one sound, in the cut and in the
 words beside the phrase, the run-on try (which goes past them on purpose) is judged only up to the phrase's own end,
 the held try's hearing must open on the held word, and the words put in must each take their own sound (_fits).
 """
+import bisect
 import json
 import os
 import re
@@ -102,12 +103,13 @@ def slow_phrases(entries):
         spans.append((i, j))
         i = j + 1
     rates = {(i, j): _rate(words[i:j + 1]) for i, j in spans if j - i + 1 >= RATE_MIN_WORDS}
+    every = sorted(rates.values())
+    mid = (len(every) - 1) // 2                    # of the others: every rate less the phrase's own
     out = []
     for i, j in spans:
         held = [k for k in range(i, j + 1) if _held(words[k])]
-        others = sorted(r for k, r in rates.items() if k != (i, j))
-        slow = ((i, j) in rates and others and j - i + 1 <= PHRASE_MAX_WORDS
-                and rates[(i, j)] < SLOW_RATE * others[len(others) // 2])
+        slow = ((i, j) in rates and len(every) > 1 and j - i + 1 <= PHRASE_MAX_WORDS
+                and rates[(i, j)] < SLOW_RATE * every[mid + (bisect.bisect_left(every, rates[(i, j)]) <= mid)])
         if slow and not held:
             out.append((i, j))
         elif held:

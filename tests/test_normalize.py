@@ -185,7 +185,7 @@ def test_is_normalized_long_gop_sdr_source_is_conformant(tmp_path):
 @pytest.mark.parametrize("interval, conformant", [
     (1.0, True), (4.17, True), (nm.MAX_KEYFRAME_INTERVAL_S, True),
     (nm.MAX_KEYFRAME_INTERVAL_S + 0.01, False),
-    # The probe's "fewer than two keyframes in its window", e.g. a file with one.
+    # The probe's "no interval found", e.g. a longer file with one keyframe.
     (999, False),
 ])
 def test_is_normalized_keyframe_interval_bound(interval, conformant):
@@ -193,6 +193,81 @@ def test_is_normalized_keyframe_interval_bound(interval, conformant):
     so such a source is still re-encoded; up to it, it is used as is."""
     info = {"color_transfer": "bt709", "pix_fmt": "yuv420p", "max_keyframe_interval": interval}
     assert is_normalized("x.mp4", info, "sdr_bt709") is conformant
+
+
+def _one_keyframe(ticks=range(0, 6 * 15360, 512), length=6 * 15360, *, tick="1/15360", container="mov,mp4,m4a,3gp,3g2,mj2", keys=(0,)):
+    """What ffprobe says of an MP4 of 6 s and 30 pictures a second whose first picture is its only keyframe, or of one that differs."""
+    packets = [{"pts": t, "flags": "K__" if i in keys else "___"} for i, t in enumerate(ticks)]
+    return {"packets": [{k: v for k, v in p.items() if v is not None} for p in packets],
+            "streams": [{"time_base": tick, **({} if length is None else {"duration_ts": length})}], "format": {"format_name": container}}
+
+
+def _probed(monkeypatch, found, returncode=0):
+    """What _probe_max_keyframe_interval makes of a file in which ffprobe finds one keyframe, and then `found`."""
+    answers = ["0.000000,K__\n0.033333,___\n", found if isinstance(found, str) else json.dumps(found)]
+    monkeypatch.setattr(nm.subprocess, "run", lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode, answers.pop(0), ""))
+    return nm._probe_max_keyframe_interval("clip.mp4")
+
+
+@pytest.mark.parametrize("found, want", [
+    (_one_keyframe(), 6.0),
+    # In the order of the file, with B-frames, and one picture left out.
+    (_one_keyframe([0, 2048, 1024, 512, 4096, 3072, 2560], 4608), 0.3),
+    # 23.976 and 29.97 a second, exactly; 25 a second in whole milliseconds, which is exact too.
+    (_one_keyframe(range(0, 1001 * 144, 1001), 1001 * 144, tick="1/24000"), 6.006),
+    (_one_keyframe(range(0, 3003 * 90, 3003), 3003 * 90, tick="1/90000"), 3.003),
+    (_one_keyframe(range(0, 5000, 40), 5000, tick="1/1000"), 5.0),
+    # Trimmed without encoding: a seek still decodes the 2 s from before its start.
+    (_one_keyframe(range(-2 * 15360, 4 * 15360, 512), 4 * 15360), 6.0),
+    # Its first picture comes late, or its header counts one picture more or less.
+    (_one_keyframe(range(1024, 1024 + 6 * 15360, 512)), 6.0),
+    (_one_keyframe(length=6 * 15360 + 512), 6 + 1 / 30),
+    (_one_keyframe(length=6 * 15360 - 512), 6.0),
+    (_one_keyframe(range(0, 10 * 15360, 512), 10 * 15360), 10.0),
+])
+def test_a_short_clip_with_one_keyframe_has_its_length_for_an_interval(monkeypatch, found, want):
+    assert _probed(monkeypatch, found) == pytest.approx(want)
+
+
+@pytest.mark.parametrize("found", [
+    _one_keyframe(container="matroska,webm"), _one_keyframe(container="mpegts"), _one_keyframe(container="avi"),
+    # An MP4 that was an MKV: 30 a second in whole milliseconds. 23.976 in ticks of 1/90000, an uneven recording.
+    _one_keyframe([0, 33, 67, 100, 133, 167], 200, tick="1/1000"),
+    _one_keyframe([0, 3754, 7508, 11261, 15015], 18769, tick="1/90000"),
+    _one_keyframe([0, 512, 1030, 1536], 2048),
+    # The header says more than the pictures (cut off, a long gap, longer than the window) or less.
+    _one_keyframe(range(0, 2 * 15360, 512)), _one_keyframe([0, 512], 12 * 15360),
+    _one_keyframe(range(0, 10 * 15360, 512), 60 * 15360), _one_keyframe(range(0, 10 * 15360, 512), 5 * 15360),
+    _one_keyframe(range(100 * 15360, 110 * 15360, 512), 60 * 15360), _one_keyframe(length=None),
+    # No keyframe at the start, a second one without a time, two pictures at one time, one picture alone, none.
+    _one_keyframe(keys=(1,)), _one_keyframe([0, None, 1024], 1536, keys=(0, 1)), _one_keyframe([0, 0, 512], 1024),
+    _one_keyframe([0], 512), _one_keyframe([], 0), {}, "",
+])
+def test_any_other_file_with_one_keyframe_has_none(monkeypatch, found):
+    assert _probed(monkeypatch, found) == 999
+
+
+def test_keyframe_interval_of_a_file_without_keyframes_or_unreadable(monkeypatch):
+    assert _probed(monkeypatch, _one_keyframe(), returncode=1) == 999
+    monkeypatch.setattr(nm.subprocess, "run", lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "0.000000,___\n", ""))
+    assert nm._probe_max_keyframe_interval("clip.mp4") == 999
+
+
+@pytest.mark.parametrize("codec", [
+    ["-c:v", "libx264", "-bf", "3", "-g", "9999", "-sc_threshold", "0"],
+    ["-c:v", "libx264", "-bf", "0", "-g", "9999", "-sc_threshold", "0"],
+    ["-c:v", "libx265", "-x265-params", "log-level=error:keyint=-1:scenecut=0"],
+])
+def test_a_short_clip_with_one_keyframe_is_used_as_is(tmp_path, codec):
+    """A seek in it decodes no more than the clip. It used to be re-encoded in
+    full: a second file, one more loss, seconds of work for a 5 s clip."""
+    src, out = tmp_path / "short.mp4", tmp_path / "out.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=5",
+                    *codec, "-pix_fmt", "yuv420p", str(src)], check=True, capture_output=True, timeout=60)
+    info = probe_video(str(src))
+    assert info["max_keyframe_interval"] == pytest.approx(5.0, abs=0.01)
+    assert normalize(str(src), str(out), "sdr_bt709", info=info) == str(src)
+    assert [p.name for p in tmp_path.iterdir()] == ["short.mp4"]
 
 
 def test_keyframe_bound_fits_the_probe_window():
@@ -1166,12 +1241,12 @@ def test_hdr_source_carries_no_origin_marker(monkeypatch):
     assert "-metadata" not in cmd and "npl=" not in _vf_from_cmd(cmd)
 
 
-def _make_white_clip(path: Path, *, tagged=True):
-    """1 s of white, limited-range 709 (Y 235). Untagged: no colour tags at all."""
+def _make_white_clip(path: Path, *, tagged=True, seconds=1):
+    """`seconds` of white with one keyframe, limited-range 709 (Y 235). Untagged: no colour tags at all."""
     vf = "format=rgb24,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
     cmd = [nm.ffmpeg_bin(), "-y", "-v", "error", "-f", "lavfi", "-i",
-           "color=c=white:size=64x64:rate=30:duration=1", "-vf", vf,
-           "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p"]
+           f"color=c=white:size=64x64:rate=30:duration={seconds}", "-vf", vf,
+           "-c:v", "libx264", "-g", str(30 * seconds), "-pix_fmt", "yuv420p"]
     if tagged:
         cmd += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
                 "-bsf:v", "h264_metadata=transfer_characteristics=1:colour_primaries=1:matrix_coefficients=1"]
@@ -1238,7 +1313,7 @@ def test_pq_white_lands_at_203_nits(tmp_path):
 
 def test_untagged_into_sdr_keeps_the_untagged_marker_only(tmp_path):
     src = tmp_path / "white.mp4"
-    _make_white_clip(src, tagged=False)
+    _make_white_clip(src, tagged=False, seconds=11)  # long enough to be re-encoded for its one keyframe
     out = tmp_path / "white_sdr.mp4"
     normalize(str(src), str(out), "sdr_bt709")
     assert _format_comment(out) == nm.UNTAGGED_MASTER_MARKER
@@ -1267,11 +1342,11 @@ def _swatch_means_709(path: Path):
 
 
 def test_untagged_bt709_source_keeps_its_colours(tmp_path):
-    """Real encode: an untagged, 709-encoded swatch clip with a 3 s GOP (so it
-    is re-encoded) comes out of normalize with the same colours, tagged bt709
+    """Real encode: an untagged, 709-encoded swatch clip whose second keyframe
+    comes after 10 s (so it is re-encoded) comes out of normalize with the same colours, tagged bt709
     and carrying the marker. The old normalize moved the red swatch ~(-16, -22)."""
     src = tmp_path / "download.mp4"
-    bands = ";".join(f"color=c=0x{c}:size=64x64:rate=30:duration=3[s{i}]" for i, c in enumerate(_SWATCHES))
+    bands = ";".join(f"color=c=0x{c}:size=64x64:rate=30:duration=11[s{i}]" for i, c in enumerate(_SWATCHES))
     stack = "".join(f"[s{i}]" for i in range(len(_SWATCHES)))
     subprocess.run([
         nm.ffmpeg_bin(), "-y", "-v", "error", "-filter_complex",

@@ -200,6 +200,7 @@ export async function exportPages({ projectPath, outDir, items = null, log = () 
       fontsBaseDir: '',
       projectDir,
       stubIcons: !usesIcons(spec.componentPath),
+      everyLibrary: true,
     })
     try {
       const html = readFileSync(htmlPath, 'utf8')

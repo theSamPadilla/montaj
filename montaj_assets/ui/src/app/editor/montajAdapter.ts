@@ -381,7 +381,7 @@ export function createMontajAdapter(): EditorAdapter<Project> {
     // for per-clip waveforms on visual tracks, `track.src` for audio lanes
     // (SP5 plan decision 5, proxy-only as resolved in T6). The
     // step returns its `{samplesPerSecond, start, duration, peaks}` JSON
-    // inline — no `--out-dir`, nothing is written to the workspace.
+    // inline — no `--out-dir`; what it keeps in the workspace's `.cache` is its own.
     getWaveformPeaks: (args: GetWaveformPeaksArgs): Promise<PeaksData> => {
       const { projectId, src, samplesPerSecond, start, duration } = args
       const key = `${projectId}:${src}:${start ?? ''}:${duration ?? ''}:${samplesPerSecond}`

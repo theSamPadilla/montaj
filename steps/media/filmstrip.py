@@ -3,8 +3,13 @@
 
 Unlike shot_sheet (which samples frames per detected shot), filmstrip samples
 frames on a fixed time grid across the whole video — the thumbnail strip a
-timeline scrubber reads. Consumes no shot detection; the input is expected to
-be an all-intra proxy so per-tile -ss stays cheap regardless of position.
+timeline scrubber reads. Consumes no shot detection.
+
+The input is expected to be an all-intra proxy: every picture of one decodes
+alone, so ffmpeg is handed just the wanted ones and a whole sheet is one run.
+From any other video each picture is taken with a seek of its own, one ffmpeg
+run each. Either way the strip is kept under --out-dir, and asking again for
+the same file and grid starts no program (build_video).
 
 Grid density is controlled by --max-tiles / --min-interval:
     interval = max(duration / max_tiles, min_interval)
@@ -17,12 +22,14 @@ full cols*rows grid of input frames and stalls waiting for frames that will
 never arrive if the last chunk is partial (fewer tiles than cols*rows), so
 nb_frames is always set explicitly to the actual chunk size.
 """
-import json, math, os, re, sys, argparse, shutil, tempfile, hashlib, subprocess, time
+import bisect, json, math, os, re, sys, argparse, shutil, tempfile, hashlib, subprocess, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "lib"))
-from common import ffmpeg_error_tail, fail, require_file, run, check_output, get_duration, ffmpeg_bin
+from common import ffmpeg_error_tail, fail, require_file, run, check_output, get_duration, ffmpeg_bin, ffprobe_bin, ff_path
 
 MONTAJ_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+# Bump when a video strip's pixels or index change, so kept strips retire.
+VIDEO_STRIP_VERSION = 1
 # Bump when the overlay strip's pixels or index shape change, so cached strips retire.
 # 2: sheets are PNG with alpha (no navy ground), and the index carries coverage and visual.
 OVERLAY_STRIP_VERSION = 2
@@ -97,35 +104,226 @@ def tile_timestamps(duration: float, interval: float) -> list:
     return [min(i * interval, last) for i in range(n)]
 
 
-def build(src, duration, out_dir, max_tiles, min_interval, cols, tile_width, tiles_per_sheet, timeout):
-    os.makedirs(out_dir, exist_ok=True)
+# ---------------------------------------------------------------------------
+# An all-intra video: a whole sheet in one ffmpeg run
+# ---------------------------------------------------------------------------
 
+NAL_START = b"\0\0\0\1"
+# What a track may carry beside its pictures without changing how they look. Anything else (a rotation, a crop)
+# leaves the track to extract_tile, whose ffmpeg reads the file itself and applies it.
+PLAIN_SIDE_DATA = {"CPB properties"}
+
+
+def intra_track(src: str):
+    """What sheet_in_one_run needs to know about src, or None unless it is what an editing proxy is (lib/proxy.py): an
+    MP4 with one upright, progressive H.264 track whose first pictures are all keyframes."""
+    try:
+        r = run([ffprobe_bin(), "-v", "quiet", "-select_streams", "v", "-read_intervals", "%+#3", "-show_data", "-show_entries",
+                 "format=format_name,start_time:stream=codec_name,time_base,start_pts,field_order,color_range,extradata"
+                 ":stream_side_data=side_data_type:packet=flags", "-of", "json", ff_path(src)], check=False)
+        info = json.loads(r.stdout)
+        track, = info["streams"]
+        if (track["codec_name"] != "h264" or "mp4" not in info["format"]["format_name"].split(",")
+                or track.get("field_order", "progressive") not in ("progressive", "unknown")
+                or track.get("color_range", "tv") != "tv"  # the file may say so and its pictures not
+                or any(d.get("side_data_type") not in PLAIN_SIDE_DATA for d in track.get("side_data_list", []))
+                or any("K" not in p["flags"] for p in info["packets"])):
+            return None
+        length_bytes, sets = parameter_sets(track["extradata"])
+        num, den = map(int, track["time_base"].split("/"))
+        return {"length_bytes": length_bytes, "sets": sets, "ticks": den / num,
+                "first": int(track["start_pts"]), "start": float(info["format"]["start_time"])}
+    except (ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def parameter_sets(dump: str):
+    """From ffprobe's hex dump of an MP4 track's avcC: how many bytes hold a NAL unit's length, and the decoder's
+    parameter sets as a raw H.264 stream starts with them."""
+    raw = bytes.fromhex("".join(line.partition(": ")[2][:40] for line in dump.strip().splitlines()))
+    if raw[0] != 1:
+        raise ValueError("not an avcC")
+    sets, at = b"", 5
+    for mask in (31, 255):  # the sequence sets, then the picture sets; the first count shares its byte
+        count, at = raw[at] & mask, at + 1
+        for _ in range(count):
+            end = at + 2 + int.from_bytes(raw[at:at + 2], "big")
+            sets, at = sets + NAL_START + raw[at + 2:end], end
+    if at > len(raw):
+        raise ValueError("a cut-off avcC")
+    return (raw[4] & 3) + 1, sets
+
+
+def raw_picture(packet: bytes, length_bytes: int) -> bytes:
+    """One picture as MP4 holds it (each NAL unit behind its length) as a raw stream holds it (each behind a start code)."""
+    out, at = [], 0
+    while at < len(packet):
+        end = at + length_bytes + int.from_bytes(packet[at:at + length_bytes], "big")
+        if end > len(packet) or end == at + length_bytes:
+            raise ValueError("not a whole picture")
+        out += [NAL_START, packet[at + length_bytes:end]]
+        at = end
+    return b"".join(out)
+
+
+def pictures_at(src: str, track: dict, times: list, timeout: int) -> list:
+    """For each time the packet of the picture `ffmpeg -ss time` takes: the first one that starts then or later; None
+    past the last. One ffprobe, which opens the file once and seeks in it for each time."""
+    at = [round(t, 4) + track["start"] for t in times]
+    r = run([ffprobe_bin(), "-v", "quiet", "-select_streams", "v:0", "-read_intervals",
+             ",".join(f"{max(0.0, t):.6f}%+#2" for t in at),
+             "-show_entries", "packet=pts,duration,size,pos,flags:packet_side_data=side_data_type", "-of", "json",
+             ff_path(src)], timeout=timeout, check=False)
+    packets = json.loads(r.stdout)["packets"]
+    if r.returncode != 0 or any("side_data_list" in p for p in packets):  # such as other parameter sets from there on
+        raise ValueError("not a plain list of pictures")
+    packets = sorted({p["pts"]: p for p in packets if "pts" in p}.values(), key=lambda p: p["pts"])
+    starts = [p["pts"] for p in packets]
+    found = []
+    for t in at:
+        want = math.floor(t * track["ticks"] + 0.5)  # rounded as ffmpeg rounds a seek
+        i = bisect.bisect_left(starts, want)
+        if i == len(packets):
+            found.append(None)
+            continue
+        # It is the next one only if the picture before it ends where it starts.
+        follows = packets[i - 1]["pts"] + packets[i - 1]["duration"] if i else track["first"]
+        if starts[i] not in (want, follows):
+            raise ValueError(f"no picture found next to {t}")
+        found.append(packets[i])
+    return found
+
+
+def sheet_in_one_run(src: str, track: dict, times: list, cols: int, width: int, dest: str, work: str, timeout: int) -> bool:
+    """The sheet extract_tile and tile_sheet make, from one ffprobe and one ffmpeg run: the pictures' own bytes are
+    copied out of src and decoded, nothing else is. False, for the caller to go the long way, when src turns out not
+    to be all-intra or anything at all is not as expected."""
+    try:
+        found = pictures_at(src, track, times, timeout)
+        for back in _TAIL_RETRY_BACK:
+            late = [i for i, p in enumerate(found) if p is None and times[i] >= back]
+            if late:
+                for i, p in zip(late, pictures_at(src, track, [times[i] - back for i in late], timeout)):
+                    found[i] = p
+        if any(p is None or "K" not in p["flags"] or "D" in p["flags"] for p in found):
+            return False
+        stream = os.path.join(work, "pictures.h264")
+        with open(src, "rb") as f, open(stream, "wb") as out:
+            out.write(track["sets"])
+            for p in found:
+                f.seek(int(p["pos"]))
+                out.write(raw_picture(f.read(int(p["size"])), track["length_bytes"]))
+        rows = (len(times) + cols - 1) // cols
+        r = run([ffmpeg_bin(), "-nostdin", "-y", "-loglevel", "error", "-threads", "1", "-f", "h264", "-i", stream,
+                 "-filter_complex", f"[0:v]scale={width}:-2,split[each][tiles];"
+                                    f"[tiles]tile={cols}x{rows}:padding=4:color=white:nb_frames={len(times)}[sheet]",
+                 "-map", "[sheet]", "-frames:v", "1", dest,
+                 "-map", "[each]", "-fps_mode", "passthrough", "-f", "framecrc", "-"], timeout=timeout, check=False)
+        # A picture the decoder dropped would move every later one by a cell.
+        decoded = sum(1 for line in r.stdout.splitlines() if line and not line.startswith("#"))
+        return r.returncode == 0 and not r.stderr.strip() and decoded == len(times) and os.path.getsize(dest) > 0
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Video input
+# ---------------------------------------------------------------------------
+
+def make_sheet(src: str, track, times: list, cols: int, width: int, dest: str, timeout: int):
+    """One sheet with a picture at each of times. track is intra_track's answer."""
+    work = tempfile.mkdtemp(prefix="filmstrip_")
+    try:
+        if track and sheet_in_one_run(src, track, times, cols, width, dest, work, timeout):
+            return
+        for i, t in enumerate(times):
+            extract_tile(src, t, os.path.join(work, f"f_{i + 1:04d}.jpg"), width, timeout)
+        tile_sheet(work, len(times), cols, dest, timeout)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def file_stamp(path: str) -> list:
+    """What tells one version of a file from another without reading it: where it really is, its size and its times."""
+    st = os.stat(path)
+    return [os.path.realpath(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def _still(path: str, stamp: list) -> bool:
+    try:
+        return file_stamp(path) == stamp
+    except OSError:
+        return False
+
+
+def kept_video_strip(key_dir: str):
+    """The strip kept in key_dir as build_video answers it, or None. It needs its index and every sheet the index names,
+    each as many bytes long as it was written."""
+    index = _read_json(os.path.join(key_dir, "index.json"))
+    try:
+        if not index["sheets"] or any(os.path.getsize(os.path.join(key_dir, s["file"])) != s["bytes"] for s in index["sheets"]):
+            return None
+        return video_answer(key_dir, index)
+    except (OSError, KeyError, TypeError):
+        return None
+
+
+def video_answer(folder: str, index: dict) -> dict:
+    return {"sheets": [{"path": os.path.join(folder, s["file"]), "cols": s["cols"], "rows": s["rows"], "tiles": s["tiles"]}
+                       for s in index["sheets"]],
+            "interval": index["interval"], "tileWidth": index["tileWidth"]}
+
+
+def build_video(src, out_dir, max_tiles, min_interval, cols, tile_width, tiles_per_sheet, timeout):
+    """A video's strip. It is kept in a folder under out_dir that is named after this version of the file and the grid,
+    so a later call for both answers from there; a file that changed gets a new one."""
+    out_dir = os.path.abspath(out_dir)
+    stamp = file_stamp(src)
+    key = json.dumps([VIDEO_STRIP_VERSION, stamp, max_tiles, min_interval, cols, tile_width, tiles_per_sheet])
+    key_dir = os.path.join(out_dir, hashlib.sha256(key.encode()).hexdigest())
+    kept = kept_video_strip(key_dir)
+    if kept:
+        _touch(key_dir)  # in use: pruning keeps the newest
+        return kept
+
+    duration = get_duration(src)
     interval = max(duration / max_tiles, min_interval)
     timestamps = tile_timestamps(duration, interval)
-
-    sheets = []
-    for sheet_no, offset in enumerate(range(0, len(timestamps), tiles_per_sheet)):
-        chunk = timestamps[offset:offset + tiles_per_sheet]
-        work = tempfile.mkdtemp(prefix="filmstrip_")
-        try:
-            for i, t in enumerate(chunk):
-                extract_tile(src, t, os.path.join(work, f"f_{i + 1:04d}.jpg"), tile_width, timeout)
-            sheet_path = os.path.join(out_dir, f"sheet_{sheet_no + 1:02d}.jpg")
-            tile_sheet(work, len(chunk), cols, sheet_path, timeout)
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-
-        sheets.append({
-            "path": sheet_path,
-            "cols": cols,
-            "rows": (len(chunk) + cols - 1) // cols,
-            "tiles": [
-                {"t": round(t, 3), "row": i // cols, "col": i % cols}
-                for i, t in enumerate(chunk)
-            ],
-        })
-
-    return {"sheets": sheets, "interval": round(interval, 3), "tileWidth": tile_width}
+    track = intra_track(src)
+    os.makedirs(out_dir, exist_ok=True)
+    work = tempfile.mkdtemp(prefix=WORK_PREFIX, dir=out_dir)
+    try:
+        sheets = []
+        for sheet_no, offset in enumerate(range(0, len(timestamps), tiles_per_sheet)):
+            chunk = timestamps[offset:offset + tiles_per_sheet]
+            sheet = os.path.join(work, f"sheet_{sheet_no + 1:02d}.jpg")
+            make_sheet(src, track, chunk, cols, tile_width, sheet, timeout)
+            sheets.append({
+                "file": os.path.basename(sheet),
+                "bytes": os.path.getsize(sheet),
+                "cols": cols,
+                "rows": (len(chunk) + cols - 1) // cols,
+                "tiles": [
+                    {"t": round(t, 3), "row": i // cols, "col": i % cols}
+                    for i, t in enumerate(chunk)
+                ],
+            })
+        index = {"sheets": sheets, "interval": round(interval, 3), "tileWidth": tile_width}
+        # Pictures of a file that was replaced meanwhile are an answer, but not one to keep for either version.
+        changed = not _still(src, stamp)
+        folder = tempfile.mkdtemp(prefix="stale_", dir=out_dir) if changed else key_dir
+        os.makedirs(folder, exist_ok=True)
+        for s in sheets:
+            _move_into(os.path.join(work, s["file"]), os.path.join(folder, s["file"]))
+        if not changed:
+            try:  # last, so a hit never sees half a strip; without it this one is an answer all the same
+                _write_json_atomic(os.path.join(folder, "index.json"), index)
+            except OSError:
+                pass
+        prune_strips(out_dir)
+        return video_answer(folder, index)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -229,6 +427,9 @@ def _touch(path: str):
         pass
 
 
+# A strip is made in a work folder under its out-dir. One left by a run that was killed is pruned after a day.
+WORK_PREFIX = ".strip_"
+WORK_AGE_S = 24 * 3600
 # Strip folders kept per out-dir; older ones are pruned after each new strip.
 # Overlays that share a jsx share its out-dir (one strip per item's props), so a count cap must sit far above any
 # real track (the promo project has 15 cards on one jsx); age is what really retires old strips.
@@ -241,13 +442,15 @@ def prune_strips(out_dir: str, keep: int = KEEP_STRIPS, max_age_s: float = KEEP_
     """Best effort, never raises: remove finished strip folders (they hold an index.json; a cache hit touches its
     folder) and stale_* folders unused for `max_age_s`, and any past the `keep` newest, then the import lists whose
     strip is gone.
-    A folder with no index.json yet may be a render in progress, and dot folders are work folders: both are left."""
+    A folder with no index.json yet may be a render in progress and is left, a work folder is until it is a day old."""
     try:
         done = []
         for name in os.listdir(out_dir):
             path = os.path.join(out_dir, name)
             if not os.path.isdir(path):
                 continue
+            if name.startswith(WORK_PREFIX) and time.time() - os.path.getmtime(path) > WORK_AGE_S:
+                shutil.rmtree(path, ignore_errors=True)
             if name.startswith("stale_") or (_KEY_DIR.match(name) and os.path.isfile(os.path.join(path, "index.json"))):
                 done.append((os.path.getmtime(path), path))
         done.sort(reverse=True)
@@ -374,7 +577,7 @@ def build_overlay(jsx, duration, out_dir, max_tiles, min_interval, cols, tile_wi
         return hit
 
     tile_height = max(2, round(height * tile_width / width / 2) * 2)
-    work = tempfile.mkdtemp(prefix=".strip_", dir=out_dir)
+    work = tempfile.mkdtemp(prefix=WORK_PREFIX, dir=out_dir)
     try:
         cmd = ["node", os.path.join(_render_dir(), "sample-frame.js"), "--mode", "overlay-strip",
                "--component", component or jsx, "--times", json.dumps([round(t, 4) for t in timestamps]),
@@ -516,9 +719,8 @@ def main():
         print(json.dumps(result))
         return
 
-    duration = get_duration(src)
-    result = build(src, duration, os.path.abspath(args.out_dir), args.max_tiles, args.min_interval,
-                    args.cols, args.tile_width, args.tiles_per_sheet, args.timeout)
+    result = build_video(src, args.out_dir, args.max_tiles, args.min_interval,
+                         args.cols, args.tile_width, args.tiles_per_sheet, args.timeout)
     print(json.dumps(result))
 
 

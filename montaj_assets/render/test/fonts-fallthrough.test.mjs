@@ -201,8 +201,9 @@ describe('fonts: with no base, the page is byte-identical to the pre-fall-throug
       symlinkSync(join(__dirname, '..', 'file-url.js'), join(HARNESS, 'file-url.js'))
     }
     // Likewise './overlay-build.js', which bundle.js has imported since PV49
-    // (the shared esbuild options), and './page-guard.js' since PV54 (the CSP).
-    for (const sibling of ['overlay-build.js', 'page-guard.js', 'google-fonts.js']) {
+    // (the shared esbuild options), './page-guard.js' since PV54 (the CSP), and
+    // './overlay-page.js' (which libraries a page holds).
+    for (const sibling of ['overlay-build.js', 'overlay-page.js', 'page-guard.js', 'google-fonts.js']) {
       if (!existsSync(join(HARNESS, sibling))) {
         symlinkSync(join(__dirname, '..', sibling), join(HARNESS, sibling))
       }

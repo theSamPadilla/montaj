@@ -89,7 +89,7 @@ def process_one(input_path: str, threshold: float, min_silence: float, silences=
         # Detect silences. Both values are floats, never caller text: text here is spliced into the
         # filter graph, where a `,` adds a filter that can write any file ffmpeg reaches (§563).
         r = run(
-            [ffmpeg_bin(), "-i", ff_input(input_path),
+            [ffmpeg_bin(), "-i", ff_input(input_path), "-c:v", "copy",  # or it decodes every picture; -vn moves time 0 to the sound's start
              "-af", f"silencedetect=noise={float(threshold)}dB:d={ff_seconds(float(min_silence))}",
              "-f", "null", "-"],
             check=False,

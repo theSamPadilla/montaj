@@ -78,6 +78,7 @@ from dataclasses import dataclass, field
 from lib.common import fail
 from lib.item_ids import id_suffix
 from lib.keyframe_curves import rebase
+from lib.near import near
 from lib.speech_align import align_row
 from lib.speech_lines import norm
 
@@ -424,14 +425,16 @@ class _Build:
             order = sorted(keep)
             infos[ri] = _RowInfo(ri, row.line, self.src_of[row.letter], [line.words[i] for i in order],
                                  _marks_by_word(row, matched, line, order) if order else {})
-        used = set()
+        used, of_line = set(), {}
+        for m in self.metas:
+            of_line.setdefault(m.row.line, []).append(m)
         for info in infos.values():
             if not info.words:
                 continue
             kept = {w.idx for w in info.words}
             best = None
-            for m in self.metas:
-                if m.row.line != info.line or m.j in used:
+            for m in of_line.get(info.line, ()):
+                if m.j in used:
                     continue
                 ov = len(kept & {w.idx for w in m.row.words})
                 if ov and (best is None or ov > best[0]):
@@ -854,6 +857,8 @@ class _Build:
             kept.setdefault(info.line, set()).update(w.idx for w in info.words)
         for line, words in old_by_line.items():
             gone = [words[i] for i in sorted(words) if i not in kept.get(line, set())]
+            if not gone:
+                continue
             src = self.src_of[_LINE_RE.match(line).group(1)]
             spans = [(r.s_in, r.s_out) for r in runs if r.kind == "speech" and r.src == src]
             uncut = [w for w in gone if any(a <= (w.start + w.end) / 2 < b for a, b in spans)]
@@ -881,6 +886,9 @@ def _span(pieces):
 def _lcs_members(a, b):
     """Indexes of b in one longest common subsequence of a and b."""
     n, m = len(a), len(b)
+    rest = iter(a)
+    if all(x in rest for x in b):          # b is a with some left out: all of b, without a table of n times m
+        return set(range(m))
     t = [[0] * (m + 1) for _ in range(n + 1)]
     for i in range(n - 1, -1, -1):
         for j in range(m - 1, -1, -1):
@@ -983,6 +991,20 @@ def items_from_runs(runs, old_items, fps, *, report: Report | None = None, sourc
     items, prov = [], {}
     cursor, prev = 0.0, None
     sfx = id_suffix()
+    of_src: dict = {}
+    for it in order:
+        if it.get("type") not in _NON_SPEECH_TYPES:
+            of_src.setdefault(_key(it, project_dir), []).append(it)
+    beside: dict = {}
+
+    def same_src(run, a=None, b=None):
+        """The old items of the run's source, in timeline order; with a and b, those whose window comes near [a, b]."""
+        same = of_src.get(run.src, [])
+        if a is None:
+            return same
+        if run.src not in beside:
+            beside[run.src] = near([(float(it.get("inPoint", 0)), float(it.get("outPoint", 0))) for it in same])
+        return [same[n] for n in beside[run.src](a, b)]
 
     def new_id(base_id, line):
         if base_id is None:
@@ -1013,7 +1035,7 @@ def items_from_runs(runs, old_items, fps, *, report: Report | None = None, sourc
                 item["keyframes"] = rebase(anchor["keyframes"], 0.0, dur)
             speed = _speed(anchor)
         else:
-            anchor = _anchor(run, old_items, project_dir)
+            anchor = _anchor(run, same_src)
             speed = _speed(anchor)
             whole = anchor is not None and run.s_in == float(anchor.get("inPoint", 0)) \
                 and run.s_out == float(anchor.get("outPoint", 0))
@@ -1021,7 +1043,7 @@ def items_from_runs(runs, old_items, fps, *, report: Report | None = None, sourc
                 item = copy.deepcopy(anchor)
                 dur = float(anchor["end"]) - float(anchor["start"])
             else:
-                item = _piece(run, anchor, old_items, sources, project_dir, speed)
+                item = _piece(run, anchor, same_src, sources, project_dir, speed)
                 dur = (run.s_out - run.s_in) / speed
         start = cursor
         if prev is not None and prev[0] and run.old_in and next_of.get(prev[0]) == run.old_in:
@@ -1039,17 +1061,19 @@ def items_from_runs(runs, old_items, fps, *, report: Report | None = None, sourc
             if not whole:    # a whole item keeps its own numbers (an integer 0 stays 0)
                 item["inPoint"], item["outPoint"] = run.s_in, run.s_out
             if not whole:
-                _flag_merged(report, nid, run, anchor, old_items, project_dir)
+                _flag_merged(report, nid, run, anchor, same_src)
             if anchor is not None and not whole:
                 dropped = sorted(k for k in anchor if k not in CARRIED and k not in _SET_BY_BUILD and k not in _DEAD_FIELDS)
                 if dropped:
                     report.flagged.append({"kind": "fields_dropped", "id": nid, "fields": dropped})
         if frame and end - start < frame - 1e-9:
             report.flagged.append({"kind": "short_piece", "id": nid})
-        spans = played.setdefault(run.src, [])
-        repeat = run.kind == "speech" and any(min(b, run.s_out) - max(a, run.s_in) > _TOUCH_S for a, b in spans)
+        spans, last = played.get(run.src, ([], -math.inf))         # last: how far into the source the pieces came
+        repeat = run.kind == "speech" and last - run.s_in > _TOUCH_S \
+            and any(min(b, run.s_out) - max(a, run.s_in) > _TOUCH_S for a, b in spans)
         if run.kind == "speech":
             spans.append((run.s_in, run.s_out))
+            played[run.src] = spans, max(last, run.s_out)
         prov[nid] = {"kind": run.kind, "old_id": anchor["id"] if anchor is not None else None,
                      "piece": pieces.get(anchor["id"]) if anchor is not None else None, "src": run.src,
                      "s_in": run.s_in, "s_out": run.s_out, "speed": speed, "line": run.line,
@@ -1066,29 +1090,23 @@ def items_from_runs(runs, old_items, fps, *, report: Report | None = None, sourc
     return items, prov
 
 
-def _same_src(old_items, src, project_dir):
-    return [it for it in sorted(old_items, key=lambda it: it.get("start", 0))
-            if it.get("type") not in _NON_SPEECH_TYPES and _key(it, project_dir) == src]
-
-
-def _anchor(run, old_items, project_dir):
-    same = _same_src(old_items, run.src, project_dir)
-    hold = [it for it in same if float(it.get("inPoint", 0)) <= run.s_in < float(it.get("outPoint", 0))]
+def _anchor(run, same_src):
+    hold = [it for it in same_src(run, run.s_in, run.s_in)
+            if float(it.get("inPoint", 0)) <= run.s_in < float(it.get("outPoint", 0))]
     pick = next((it for it in hold if it["id"] == run.item_id), None) or (hold[0] if hold else None)
     if pick is None:
-        over = [it for it in same if _overlap(it, run.s_in, run.s_out) > 0]
+        over = [it for it in same_src(run, run.s_in, run.s_out) if _overlap(it, run.s_in, run.s_out) > 0]
         pick = next((it for it in over if it["id"] == run.item_id), None) \
             or max(over, key=lambda it: _overlap(it, run.s_in, run.s_out), default=None)
     return pick
 
 
-def _piece(run, anchor, old_items, sources, project_dir, speed):
+def _piece(run, anchor, same_src, sources, project_dir, speed):
     """A rebuilt piece: CARRIED fields from its anchor (or a stand-in), in the anchor's key order."""
     base, with_kf = anchor, True
     if base is None:
-        same = _same_src(old_items, run.src, project_dir)
-        base = min(same, key=lambda it: max(float(it.get("inPoint", 0)) - run.s_out,
-                                            run.s_in - float(it.get("outPoint", 0)), 0.0), default=None)
+        base = min(same_src(run), key=lambda it: max(float(it.get("inPoint", 0)) - run.s_out,
+                                                     run.s_in - float(it.get("outPoint", 0)), 0.0), default=None)
         with_kf = False
     if base is None:
         entry = next((s for s in sources or [] if _resolve(s.get("src"), project_dir) == run.src), None) or {}
@@ -1115,10 +1133,10 @@ def _piece(run, anchor, old_items, sources, project_dir, speed):
     return item
 
 
-def _flag_merged(report, nid, run, anchor, old_items, project_dir):
+def _flag_merged(report, nid, run, anchor, same_src):
     if anchor is None:
         return
-    others = [it for it in _same_src(old_items, run.src, project_dir)
+    others = [it for it in same_src(run, run.s_in, run.s_out)
               if it is not anchor and _overlap(it, run.s_in, run.s_out) > _TOUCH_S]
     if not others:
         return

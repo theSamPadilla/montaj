@@ -4,9 +4,11 @@ Whisper words are gapless: a pause is absorbed into a neighbouring word's span. 
 moves a word's edge out of a measured silence so the word covers speech only.
 Times are read from `offsets` (ms) only, never the `timestamps` strings.
 """
+import contextlib
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, replace
 
 from lib.converted import clips_named, source_stem
@@ -38,12 +40,67 @@ def norm(token: str) -> str:
     return t
 
 
+# `cut` asks for every piece on the timeline whether its transcript is there, and reads the words again for each plan
+# it tries: 2,500 parses of one file for half an hour of talk. Inside `read_once` a transcript is parsed once by each of
+# the two readers below, and again as soon as the file is another one. Nothing is kept outside it: a process that runs
+# for days reads the file each time.
+_SETTLED_NS = 2_000_000_000      # a file written less than this long ago may be written again with the same time on it
+_kept: dict | None = None        # inside read_once: {(reader, path): (the file's _stamp, what the reader gave)}
+
+
+@contextlib.contextmanager
+def read_once():
+    """While this is open a transcript is parsed once, however often it is asked for, and again when it changed."""
+    global _kept
+    before = _kept
+    _kept = {} if before is None else before
+    try:
+        yield
+    finally:
+        _kept = before
+
+
+def _stamp(path: str):
+    """Which file it is, its size and its times: another one when the file is replaced or written to. (On Windows the
+    last is when the file was made, not when it last changed.) None when there is none."""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return None
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+def _once(read, path: str):
+    """`read(path)`, or what it gave before in this `read_once` while the file has the same stamp. Not kept: a read that
+    fails, a file written just now. One that changes during the read has another stamp at the next look."""
+    if _kept is None:
+        return read(path)
+    now, stamp = time.time_ns(), _stamp(path)
+    had = _kept.get((read, path))
+    if had and had[0] == stamp:
+        return had[1]
+    out = read(path)
+    if stamp and now - max(stamp[3:]) > _SETTLED_NS:
+        _kept[read, path] = stamp, out
+    return out
+
+
+def _head(path: str):
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    return {**d, "transcription": None} if isinstance(d, dict) and "transcription" in d else d
+
+
+def transcript_head(path: str):
+    """A transcript without its words: what the file says about itself. Read it, never change it: it may be shared."""
+    return _once(_head, path)
+
+
 def _sidecar_has_transcription(path: str) -> bool:
     if not os.path.isfile(path):
         return False
     try:
-        with open(path, encoding="utf-8") as f:
-            d = json.load(f)
+        d = transcript_head(path)
     except (OSError, ValueError):
         return False
     return isinstance(d, dict) and "transcription" in d
@@ -93,6 +150,10 @@ def sidecar_has_words(path: str) -> bool:
 
 
 def load_words(sidecar: str) -> list[Word]:
+    return list(_once(_words, sidecar))
+
+
+def _words(sidecar: str) -> tuple[Word, ...]:
     with open(sidecar, encoding="utf-8") as f:
         d = json.load(f)
     words: list[Word] = []
@@ -102,7 +163,7 @@ def load_words(sidecar: str) -> list[Word]:
             continue
         off = seg["offsets"]
         words.append(Word(len(words), text, norm(text), off["from"] / 1000.0, off["to"] / 1000.0))
-    return words
+    return tuple(words)
 
 
 def _sound_segments(a: float, b: float, sils: list[tuple[float, float]]):
@@ -136,12 +197,14 @@ def refine(words: list[Word], sils: list[tuple[float, float]]) -> tuple[list[Wor
     A word entirely inside a pause keeps its raw span and is listed in stats["inside_words"].
     Returns (words, stats) with stats keys inside, inside_words, attached, orphan.
     """
+    from lib.near import near
+    beside = near(sils)
     stats: dict = {"inside": 0, "inside_words": [], "attached": 0, "orphan": 0}
     spans: list[list[float]] = []
     leftovers: list[list[tuple[float, float]]] = []
     mains: list[tuple[float, float]] = []
     for i, w in enumerate(words):
-        segs = _sound_segments(w.start, w.end, sils)
+        segs = _sound_segments(w.start, w.end, [sils[n] for n in beside(w.start, w.end)])
         if segs is None:
             main, rest = (w.start, w.end), []
         elif not segs:
