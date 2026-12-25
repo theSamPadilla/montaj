@@ -467,5 +467,6 @@ def test_a_save_keeps_an_original_that_was_there_and_a_file_that_only_shares_the
 
 
 def test_the_name_rule_is_the_conversions():
-    assert _swapped(Path("/a/phone.MOV"), SDR) == normalized_output_path("/a/phone.MOV", SDR, tonemapped=True)
-    assert projects_mod.source_stem(_swapped(Path("/a/phone.MOV"), SDR)) == os.path.splitext("/a/phone.MOV")[0]
+    clip = Path("/a/phone.MOV")
+    assert _swapped(clip, SDR) == normalized_output_path(str(clip), SDR, tonemapped=True)
+    assert projects_mod.source_stem(_swapped(clip, SDR)) == os.path.splitext(str(clip))[0]
