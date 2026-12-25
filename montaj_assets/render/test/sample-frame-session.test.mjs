@@ -118,6 +118,23 @@ test('an overlay sampled at several times in one call matches each time sampled 
   })
 })
 
+test('what an overlay says it drew less of is on stderr once, one time or several; stdout stays the paths', { skip: !canSample && 'no browser' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'session-warn-')), file = join(dir, 'project.json')
+  writeFileSync(join(dir, 'w.jsx'), 'export default function W() { console.warn("overlay: part \\"gear\\" was not drawn"); return <div style={{ position: "absolute", left: frame, top: 40, width: 60, height: 60, background: "#00b4d8" }} /> }\n')
+  writeFileSync(file, JSON.stringify({ settings: { resolution: [320, 240], fps: 10 }, tracks: [[{ id: 'o1', type: 'overlay', src: join(dir, 'w.jsx'), start: 0, end: 5, props: {} }]] }))
+  const go = (args) => spawnSync('node', [SCRIPT, '--mode', 'frame', '--project', file, ...args], { encoding: 'utf8', env: { ...process.env, TMPDIR: mkdtempSync(join(tmpdir(), 'session-tmp-')) } })
+  for (const [args, paths] of [
+    [['--at', '1', '--out', join(dir, 'one.png')], [join(dir, 'one.png')]],
+    [['--at', '1', '--at', '2', '--frames-dir', join(dir, 'f')], [join(dir, 'f', 'f_0000.png'), join(dir, 'f', 'f_0001.png')]],
+  ]) {
+    const r = go(args)
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(r.stdout.trim().split('\n'), paths)
+    assert.deepEqual(r.stderr.split('\n').filter((l) => l.startsWith('page warning: ')), ['page warning: overlay: part "gear" was not drawn'])
+  }
+  assert.ok(!run(['--at', '1', '--out', join(pj.dir, 'quiet.png')]).stderr.includes('page warning: '))
+})
+
 test('at most maxPages pages stay open: one more closes the least recently used', async () => {
   const f = fakes()
   const s = createSampleSession({ maxPages: 2 })
