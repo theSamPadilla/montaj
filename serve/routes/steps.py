@@ -77,18 +77,21 @@ def _step_timeout(schema: dict, body: dict) -> int:
     step's ceiling outlasts its own whisper runaway guard on the input's duration
     (lib/common.whisper_runaway_timeout) plus WHISPER_STEP_OVERHEAD_S. A stuck
     whisper then fails as the step's structured transcription_timeout, not as
-    this 504. A trim-spec input is sized by its source (an upper bound). Never
-    below STEP_TIMEOUT_S, so MONTAJ_STEP_TIMEOUT still raises every step."""
+    this 504. A trim-spec input is sized by its source (an upper bound). A step
+    may declare a longer ceiling of its own: export_editor renders one movie per
+    overlay, transcribe goes phrase by phrase, each a whole whisper window
+    whatever its length, and proxy and normalize_window encode a clip, which
+    stops by itself when it stands still (lib/normalize._run_atomic_encode).
+    Never below STEP_TIMEOUT_S, so MONTAJ_STEP_TIMEOUT still raises every step."""
     if schema.get("name") == "kling_generate":
         return max(STEP_TIMEOUT_S, _kling_timeout(body))
+    declared = schema.get("timeout_s")
+    floor = STEP_TIMEOUT_S
+    if isinstance(declared, (int, float)) and not isinstance(declared, bool) \
+            and math.isfinite(declared) and declared > 0:
+        floor = max(STEP_TIMEOUT_S, int(declared))
     if not _runs_whisper(schema):
-        # A step may declare a longer ceiling of its own (export_editor renders
-        # one movie per overlay); never below the flat one.
-        declared = schema.get("timeout_s")
-        if isinstance(declared, (int, float)) and not isinstance(declared, bool) \
-                and math.isfinite(declared) and declared > 0:
-            return max(STEP_TIMEOUT_S, int(declared))
-        return STEP_TIMEOUT_S
+        return floor
     from lib.common import get_duration, whisper_runaway_timeout
     from lib.trim_spec import is_trim_spec, load as load_spec
     path = body.get("input") or (body.get("inputs") or [None])[0]
@@ -106,8 +109,8 @@ def _step_timeout(schema: dict, body: dict) -> int:
     except (Exception, SystemExit):  # get_duration exits through fail()
         duration = None
     if duration is None:
-        return max(STEP_TIMEOUT_S, WHISPER_STEP_NO_DURATION_S)
-    return max(STEP_TIMEOUT_S, whisper_runaway_timeout(duration) + WHISPER_STEP_OVERHEAD_S)
+        return max(floor, WHISPER_STEP_NO_DURATION_S)
+    return max(floor, whisper_runaway_timeout(duration) + WHISPER_STEP_OVERHEAD_S)
 
 
 # The built-in steps. A step found here is native; one from ~/.montaj/steps is
@@ -1066,7 +1069,7 @@ async def proxy_video(body: dict = Body(...), request: Request = None):
 
 async def run_proxy_job(job_id: str, input_path: str, *, out: str, tonemap: bool | None = None) -> None:
     """Drive one proxy encode to completion on `job_id`: resolve the step, decide
-    the tonemap arm, size the timeout, then hand off to `_run_proxy_to_job`.
+    the tonemap arm, then hand off to `_run_proxy_to_job`.
 
     Split out of `proxy_video` so a caller that needs to OWN the scheduling can
     reuse the exact same encode. The project-open look migration
@@ -1098,20 +1101,6 @@ async def run_proxy_job(job_id: str, input_path: str, *, out: str, tonemap: bool
             step_body["input"], graded = await asyncio.to_thread(proxy_source_for, input_path)
             if graded:
                 step_body["tonemap"] = True
-
-        # lib/proxy.py's own timeout (max(900, duration * 2)) is duration-scaled so
-        # a long-form source doesn't get killed mid-encode — but that math only
-        # applies once ffmpeg is already running. The subprocess wrapper here needs
-        # its OWN timeout sized the same way, or run_subprocess kills the encode at
-        # the flat STEP_TIMEOUT_S (900s) regardless. get_duration() can raise
-        # SystemExit (this repo's fail() convention), which a bare `except
-        # Exception` would NOT catch — probe failures degrade to the flat default
-        # instead of taking down the request.
-        from lib.common import get_duration
-        try:
-            proxy_timeout = max(STEP_TIMEOUT_S, int(get_duration(step_body["input"]) * 3))
-        except (Exception, SystemExit):
-            proxy_timeout = STEP_TIMEOUT_S
     except ProbeError as e:
         # The grade is unknown (PV57): no encode, and the job fails with the
         # same named error as the route, naming the file and the reason. A
@@ -1126,4 +1115,4 @@ async def run_proxy_job(job_id: str, input_path: str, *, out: str, tonemap: bool
         set_error(job_id, {"error": "step_failed", "message": str(e)})
         return
 
-    await _run_proxy_to_job(job_id, schema, py_path, step_body, timeout=proxy_timeout)
+    await _run_proxy_to_job(job_id, schema, py_path, step_body, timeout=_step_timeout(schema, step_body))

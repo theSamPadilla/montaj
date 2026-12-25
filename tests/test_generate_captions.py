@@ -442,10 +442,12 @@ def test_step_transcribes_the_mix_without_fit_pauses(tmp_path, monkeypatch, caps
     project_dir = tmp_path / "proj"
     project_dir.mkdir()
     (project_dir / "project.json").write_text(json.dumps(_audible_project()))
-    calls = []
+    calls, limits = [], []
 
     def fake_run(cmd, **kwargs):
         calls.append([str(a) for a in cmd])
+        if any(str(a).endswith("transcribe.py") for a in cmd):
+            limits.append(kwargs.get("timeout"))
         if any(a.endswith("caption.py") for a in cmd):
             Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps({"style": "pop", "segments": []}))
 
@@ -459,6 +461,8 @@ def test_step_transcribes_the_mix_without_fit_pauses(tmp_path, monkeypatch, caps
 
     transcribe = [c for c in calls if any(a.endswith("transcribe.py") for a in c)]
     assert len(transcribe) == 1 and all("--fit-pauses" not in c for c in calls)
+    # transcribe goes phrase by phrase and guards each whisper call itself: this wrapper is only the backstop
+    assert limits == [mod.WHISPER_PHRASES_BACKSTOP_S]
 
 
 # ── §467: the step writes only `captions`, under the project lock ────────────

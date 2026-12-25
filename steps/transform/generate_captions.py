@@ -29,7 +29,7 @@ THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 MONTAJ_ROOT = os.path.abspath(os.path.join(THIS_DIR, "..", ".."))
 
 sys.path.insert(0, os.path.join(MONTAJ_ROOT, "lib"))
-from common import fail, run, require_whisper_model, DEFAULT_WHISPER_MODEL, WHISPER_MODEL_CHOICES, whisper_runaway_timeout_for  # noqa: E402
+from common import fail, run, require_whisper_model, DEFAULT_WHISPER_MODEL, WHISPER_MODEL_CHOICES, WHISPER_PHRASES_BACKSTOP_S, whisper_runaway_timeout_for  # noqa: E402
 from caption_translation import finish_regenerated_track, merge_caption_theme as _merge_theme, record_source_language  # noqa: E402
 
 sys.path.insert(0, MONTAJ_ROOT)
@@ -160,14 +160,14 @@ def main():
             # 3. Transcribe the mix as plain audio so word timings are
             #    output/project-time (NOT a trim spec). By voiced runs, so the words sit on the voice; never
             #    --fit-pauses, whose pauses found on a mix squeezed run 5's words early.
-            #    Outlasts transcribe's own whisper runaway guard, so a stuck
-            #    whisper surfaces as its structured transcription_timeout rather
-            #    than this wrapper's bare TimeoutExpired.
+            #    Outlasts transcribe's own whisper runaway guards, one for every
+            #    40 phrases, so a stuck whisper surfaces as its structured
+            #    transcription_timeout rather than this wrapper's bare TimeoutExpired.
             run([sys.executable, transcribe_py,
                  "--input", mix_wav_path,
                  "--model", args.model, "--language", args.language,
                  "--out", words_prefix],
-                timeout=whisper_runaway_timeout_for(mix_wav_path) + 300)
+                timeout=max(WHISPER_PHRASES_BACKSTOP_S, whisper_runaway_timeout_for(mix_wav_path) + 300))
 
         # 3b. Spell the words from the script, when one is given (lib/caption_script.py): timings stay the transcript's.
         script = args.script if args.script is not None else script_of(project)

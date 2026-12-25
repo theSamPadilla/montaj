@@ -351,6 +351,23 @@ def test_explicit_eager_is_not_turned_into_background(tmp_path, init_spy):
     assert cmd[cmd.index("--normalize") + 1] == "eager"
 
 
+@pytest.mark.parametrize("settings, limit", [({"normalize": "eager"}, 12 * 3600), ({"normalize": "lazy"}, 1800), ({}, 1800)])
+def test_an_init_that_converts_first_has_time_for_it(tmp_path, init_spy, monkeypatch, settings, limit):
+    """Only "eager" converts inside the request. Each conversion stops itself when it stands still."""
+    limits, really = [], projects_mod.run_subprocess
+
+    def run_subprocess(cmd, *, timeout, **more):
+        limits.append(timeout)
+        return really(cmd, timeout=timeout, **more)
+
+    monkeypatch.setattr(projects_mod, "run_subprocess", run_subprocess)
+    resp = client.post("/api/run", json={
+        "prompt": "p", "workflow": "overlays", "clips": [_clip(tmp_path)], "initSettings": settings,
+    })
+    assert resp.status_code == 201, resp.text
+    assert limits == [limit]
+
+
 @pytest.mark.parametrize("wf_data, canvas", [
     ({"name": "toy", "project_type": "3d"}, True),  # a 3D template needs no footage unless it says so
     ({"name": "toy", "project_type": "3d", "requires_clips": True}, False),

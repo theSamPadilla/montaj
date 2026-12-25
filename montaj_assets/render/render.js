@@ -2891,8 +2891,10 @@ function normalizedMasterCache(out, src, projectColorSpace, tonemapped, { untagg
 // each of them spawned the same encode, to the same file.
 const normalizeInflight = new Map()
 
-/** How long the conform's temporary output may stay the same size before it is called stalled. */
-const normalizeStallMs = () => Number(process.env.MONTAJ_NORMALIZE_STALL_MS) || 120_000
+/** How long the conform's temporary output may stay the same size before it is called stalled: the conform's own limit
+ * (lib/normalize.py). Not less, because a finished file is written once more to put its index first (+faststart), and
+ * for a long clip on a slow disk that takes minutes in which it does not grow. */
+const normalizeStallMs = () => Number(process.env.MONTAJ_NORMALIZE_STALL_MS) || 600_000
 /** The longest a conform may run at all, however steadily it grows. */
 const normalizeCapMs = () => Number(process.env.MONTAJ_NORMALIZE_CAP_MS) || 4 * 3600_000
 

@@ -161,7 +161,7 @@ def test_normalize_window_ss_and_t_before_input(tmp_path):
         return original_run(cmd, **kwargs)
 
     import unittest.mock as mock
-    with mock.patch("subprocess.run", side_effect=fake_run):
+    with mock.patch("lib.normalize.run", side_effect=fake_run):
         normalize_window(str(src), str(out), "sdr_bt709", in_point, out_point, info=info)
 
     assert "cmd" in captured, "ffmpeg was never called"
@@ -246,7 +246,7 @@ def test_normalize_window_at_zero_matches_today_exactly(tmp_path):
         return original_run(cmd, **kwargs)
 
     import unittest.mock as mock
-    with mock.patch("subprocess.run", side_effect=fake_run):
+    with mock.patch("lib.normalize.run", side_effect=fake_run):
         normalize_window(str(src), str(out), "sdr_bt709", in_point, out_point, info=info)
 
     cmd = captured["cmd"]
@@ -338,7 +338,7 @@ def test_normalize_window_zero_duration_clamp(tmp_path):
         return original_run(cmd, **kwargs)
 
     import unittest.mock as mock
-    with mock.patch("subprocess.run", side_effect=fake_run):
+    with mock.patch("lib.normalize.run", side_effect=fake_run):
         normalize_window(str(src), str(out), "sdr_bt709", 3.0, 1.0, info=info)
 
     cmd = captured["cmd"]
