@@ -21,7 +21,7 @@ after(() => rmSync(WORK, { recursive: true, force: true }))
 const STUB = join(WORK, 'python-stub.cjs')
 
 // argv: -m lib.normalize --input SRC --color-space CS --out OUT
-// STUB_MODE: 'stall' (writes tmp once, sleeps), 'grow' (grows tmp, then finishes), 'ok', 'fail'.
+// STUB_MODE: 'stall' (writes tmp once, sleeps), 'grow' (grows tmp, then finishes), 'ok'.
 writeFileSync(STUB, `#!/usr/bin/env node
 const fs = require('fs'), cp = require('child_process')
 const a = process.argv.slice(2)
@@ -30,7 +30,6 @@ fs.appendFileSync(process.env.STUB_LOG, process.pid + '\\n')
 const tmp = out + '.tmp.' + process.pid + '.mp4'
 const mode = process.env.STUB_MODE
 if (mode === 'ok') { fs.writeFileSync(out, 'done'); console.log(out); process.exit(0) }
-if (mode === 'fail') process.exit(1)
 const child = cp.spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 60000)'], { stdio: 'ignore' })
 fs.appendFileSync(process.env.STUB_LOG, 'child ' + child.pid + '\\n')
 fs.writeFileSync(tmp, 'x')
@@ -86,7 +85,7 @@ test('a stalled conform is killed with its child, its tmp file removed, and fall
 })
 
 test('an export whose conforms fail is made, and names the clips it shows as they are', () => {
-  const { dir } = setup('fail')
+  const { dir } = setup('ok')
   const clips = ['Café 1.mp4', 'b.mp4'].map((name) => join(dir, name))
   for (const clip of clips) {
     const r = spawnSync(FFMPEG, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30:duration=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip], { encoding: 'utf8' })
@@ -98,7 +97,8 @@ test('an export whose conforms fail is made, and names the clips it shows as the
     tracks: [{ id: 'main', items: [item(clips[0], 0), item(clips[1], 1), item(clips[0], 2)] }],
   }))
   const out = join(dir, 'out.mp4')
-  const r = spawnSync(process.execPath, [fileURLToPath(new URL('../render.js', import.meta.url)), join(dir, 'project.json'), '--out', out], { encoding: 'utf8', timeout: 120_000 })
+  const env = { ...process.env, MONTAJ_PYTHON: process.execPath }     // node knows no `-m`: a conform that fails, on Windows too
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('../render.js', import.meta.url)), join(dir, 'project.json'), '--out', out], { env, encoding: 'utf8', timeout: 120_000 })
   assert.equal(r.status, 0, r.stderr)
   assert.equal(existsSync(out), true)
   // The line serve reads (projects.py _note_unconverted).
