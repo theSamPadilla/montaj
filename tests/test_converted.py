@@ -1,5 +1,6 @@
 """lib/converted.py: a converted clip, the file it was made from, and that file's transcript."""
 import json
+import os
 import re
 import sys
 import unicodedata
@@ -155,6 +156,22 @@ def test_every_way_into_a_project_finds_a_free_name(tmp_path, way, name, free):
     (away / name).write_bytes(b"other footage")
     into = Path(WAYS_IN[way](str(away / name), str(folder)))
     assert into.name == (free or name).format("asset" if way == "save" else "x") and into.read_bytes() == b"other footage"
+
+
+@pytest.mark.parametrize("way", WAYS_IN)
+def test_no_way_into_a_project_gives_a_name_that_is_there(tmp_path, way):
+    folder, away, tag = tmp_path / "project", tmp_path / "card", "asset" if way == "save" else "x"
+    folder.mkdir(), away.mkdir()
+    (folder / "cover.png").write_bytes(b"the first one")
+    second = folder / f"cover_{tag}2.png"
+    if os.name == "nt":
+        second.write_bytes(b"another one")
+    else:
+        second.symlink_to(tmp_path / "gone.png")        # a link to nothing: a copy to its name would be written there
+    (away / "cover.png").write_bytes(b"the second one")
+    into = Path(WAYS_IN[way](str(away / "cover.png"), str(folder)))
+    assert into.name == f"cover_{tag}3.png" and into.read_bytes() == b"the second one"
+    assert (folder / "cover.png").read_bytes() == b"the first one" and not (tmp_path / "gone.png").exists()
 
 
 @pytest.mark.parametrize("way", WAYS_IN)

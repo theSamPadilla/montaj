@@ -236,6 +236,8 @@ def test_a_short_clip_with_one_keyframe_has_its_length_for_an_interval(monkeypat
     _one_keyframe([0, 33, 67, 100, 133, 167], 200, tick="1/1000"),
     _one_keyframe([0, 3754, 7508, 11261, 15015], 18769, tick="1/90000"),
     _one_keyframe([0, 512, 1030, 1536], 2048),
+    # A stray picture 1 ms after another: every step is a multiple of that. All pictures at one time.
+    _one_keyframe([0, 40, 41, 80], 81, tick="1/1000"), _one_keyframe([0, 0], 0),
     # The header says more than the pictures (cut off, a long gap, longer than the window) or less.
     _one_keyframe(range(0, 2 * 15360, 512)), _one_keyframe([0, 512], 12 * 15360),
     _one_keyframe(range(0, 10 * 15360, 512), 60 * 15360), _one_keyframe(range(0, 10 * 15360, 512), 5 * 15360),
