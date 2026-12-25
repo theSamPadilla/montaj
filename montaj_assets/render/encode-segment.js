@@ -421,7 +421,7 @@ export function culledClips(segment) {
 }
 
 // Cache the `ffmpeg -filters` listing across calls — a build's filter set can't
-// change mid-process, and both probes below read the same listing so this costs
+// change mid-process, and the probes below read the same listing so this costs
 // one spawn total, not one per filter. Mirrors the functools.lru_cache on
 // lib/normalize.py's _has_zscale/_has_lut3d.
 let _filtersCache = null
@@ -442,6 +442,11 @@ export function hasZscale() {
 /** True when this ffmpeg build has lut3d — the filter that applies the look's .cube. */
 export function hasLut3d() {
   return /^[A-Z. ]+ lut3d\b/m.test(filterList())
+}
+
+/** True when this ffmpeg build has untile (4.4 and later) — it cuts a picture of many caption frames apart (caption-sheet.js). */
+export function hasUntile() {
+  return /^[A-Z. ]+ untile\b/m.test(filterList())
 }
 
 /**
