@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
+import lib.clone as clone_mod
 import lib.disk_space as disk_space
 import project.init as init_mod
 import serve.routes.projects as projects_mod
@@ -38,6 +39,12 @@ def _enospc(*_a, **_k):
 def _free(monkeypatch, free, total=500 * GIB):
     monkeypatch.setattr(disk_space.shutil, "disk_usage",
                         lambda _p: types.SimpleNamespace(total=total, used=total - free, free=free))
+
+
+@pytest.fixture(autouse=True)
+def _copied_not_cloned(monkeypatch):
+    """A clone takes no space (tests/test_clone.py): these are about copies."""
+    monkeypatch.setattr(clone_mod, "_clonefile_fn", lambda: None)
 
 
 @pytest.fixture()
@@ -648,7 +655,9 @@ def test_montaj_init_on_a_full_disk_prints_one_line_not_a_traceback(ws):
         "import errno, shutil\n"
         "def _full(*a, **k):\n"
         "    raise OSError(errno.ENOSPC, 'No space left on device')\n"
-        "shutil.copy2 = _full\n")
+        "shutil.copy2 = _full\n"
+        "import lib.clone\n"
+        "lib.clone._clonefile_fn = lambda: None\n")
     env = {**os.environ, "MONTAJ_WORKSPACE_DIR": str(ws), "PYTHONPATH": f"{site}{os.pathsep}{REPO_ROOT}"}
     r = subprocess.run([sys.executable, "-m", "cli.main", "init", "--prompt", "p", "--clip", str(clip)],
                        capture_output=True, text=True, env=env, cwd=str(REPO_ROOT))

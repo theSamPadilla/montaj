@@ -34,6 +34,7 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
+import lib.clone as clone_mod
 import project.init as init_mod
 import serve.routes.projects as projects_mod
 import serve.save_media as save_media
@@ -498,9 +499,8 @@ def test_copy_failure_leaves_path_and_warns(this, other):
 
 def test_over_cap_file_is_left_with_a_warning(this, other, monkeypatch):
     """The cap is on a plain copy: where there is no clone, a file over it stays."""
-    import project.init as init_mod
     import serve.save_media as save_media
-    monkeypatch.setattr(init_mod, "_clonefile_fn", lambda: None)
+    monkeypatch.setattr(clone_mod, "_clonefile_fn", lambda: None)
     monkeypatch.setattr(save_media, "MAX_COPY_BYTES", 16)
     _plenty_of_disk(monkeypatch)
     pid, folder = this
@@ -544,7 +544,7 @@ def test_workspace_through_a_symlink(tmp_path, ws, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_try_clone_without_a_clone_makes_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr(init_mod, "_clonefile_fn", lambda: None)
+    monkeypatch.setattr(clone_mod, "_clonefile_fn", lambda: None)
     src = _file(tmp_path / "a.wav")
     dest = tmp_path / "b.wav"
 
@@ -592,13 +592,13 @@ def _plenty_of_disk(monkeypatch):
 
 @pytest.fixture
 def no_clone(monkeypatch):
-    monkeypatch.setattr(init_mod, "_clonefile_fn", lambda: None)
+    monkeypatch.setattr(clone_mod, "_clonefile_fn", lambda: None)
     _plenty_of_disk(monkeypatch)
 
 
 @pytest.fixture
 def fake_clone(monkeypatch):
-    monkeypatch.setattr(init_mod, "_clonefile_fn", lambda: _fake_clonefile)
+    monkeypatch.setattr(clone_mod, "_clonefile_fn", lambda: _fake_clonefile)
 
 
 class _SlowCopy:
@@ -1141,7 +1141,7 @@ def test_a_failed_write_leaves_the_old_project_json(this, other, monkeypatch, co
 
 @pytest.mark.parametrize("clone", [False, True], ids=["plain-copy", "clone"])
 def test_dangling_symlink_in_assets_gets_a_numbered_copy(this, other, tmp_path, monkeypatch, clone):
-    monkeypatch.setattr(init_mod, "_clonefile_fn", lambda: _fake_clonefile if clone else None)
+    monkeypatch.setattr(clone_mod, "_clonefile_fn", lambda: _fake_clonefile if clone else None)
     pid, folder = this
     (tmp_path / "elsewhere").mkdir()
     target = tmp_path / "elsewhere" / "target.wav"
