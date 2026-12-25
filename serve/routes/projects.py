@@ -82,7 +82,7 @@ from lib.look import curve_ids
 from lib.profile_assets import FILENAME_RE, NAME_RE
 from lib.types.kling import ASPECT_RATIOS, is_valid_aspect_ratio
 from lib.types.carousel import CAROUSEL_ASPECTS
-from lib.types.colorspace import ALL_COLOR_SPACES
+from lib.converted import original_of
 from lib.workflow import read_workflow
 from lib.normalize import SEEK_PREROLL_S
 from cli.deps import render_runtime_dir
@@ -3746,16 +3746,6 @@ def reserve_path(project_id: str, body: dict = Body(...)):
     return {"path": str(path)}
 
 
-# lib/normalize.py normalized_output_path: `<stem>_normalized_<colorSpace>`, then
-# an optional look tag and `_w203`, then `.mp4`. `<stem>` is the staged original's
-# path minus its extension.
-_NORMALIZED_MASTER_RE = re.compile(
-    r"^(?P<stem>.+)_normalized_(?:%s)(?:_[A-Za-z0-9]+)*\.mp4$"
-    % "|".join(re.escape(cs) for cs in ALL_COLOR_SPACES)
-)
-_CLIP_EXTENSIONS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi")
-
-
 def _move_into_uploads(src: Path, uploads_dir: Path) -> Path:
     """Move `src` into `uploads_dir` under a name no file there has yet
     (`<stem>_<n><suffix>`, the save_upload() convention, so two back-to-setup
@@ -3779,17 +3769,7 @@ def _clip_original(path: Path) -> Path:
     with exactly one `<stem>.<video ext>` sibling, that sibling is the
     original. Anything else returns `path` itself: a master whose original is
     gone is still the only copy of that footage."""
-    m = _NORMALIZED_MASTER_RE.match(path.name)
-    if not m:
-        return path
-    stem = m.group("stem")
-    candidates = [
-        p for p in path.parent.iterdir()
-        if p.name.startswith(stem + ".")
-        and p.name[len(stem):].lower() in _CLIP_EXTENSIONS
-        and p.is_file()
-    ]
-    return candidates[0] if len(candidates) == 1 else path
+    return Path(original_of(str(path)))
 
 
 def _preserve_path(raw, project_dir_resolved: Path, uploads_dir: Path,

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from lib import speech_lines, speech_pauses
 from lib.common import fail
+from lib.converted import original_of, source_stem
 from lib.project_tracks import normalize_tracks
 from lib.speech_lines import (SHOW_PAUSE_S, Line, Word, load_words, refine, sidecar_for, split_lines,
                               uncertain_gaps)
@@ -125,10 +126,10 @@ def _words_hash(path: str) -> str:
 
 def stamp(project: dict, track_index: int, sidecars: list, extra: str | None = None) -> str:
     """sha256 hex[:12] over the track's items, each sidecar's words hash and the format constants (and `extra`,
-    what a refiner says of its own constants, when one placed the words)."""
+    what a refiner says of its own constants, when one placed the words). A clip converted since is the same clip."""
     tracks = normalize_tracks(project).get("tracks", [])
     items = sorted(tracks[track_index]["items"], key=lambda it: it.get("start", 0))
-    rows = [[os.path.basename(it.get("src") or ""), it.get("inPoint"), it.get("outPoint"), it.get("start"), it.get("end"),
+    rows = [[os.path.basename(original_of(it.get("src") or "")), it.get("inPoint"), it.get("outPoint"), it.get("start"), it.get("end"),
              it.get("speed", 1)] for it in items]
     sums = [_words_hash(p) for p in sidecars]
     # only what changes the text: constants of speech_lines / speech_pauses (apply-only ones are left out)
@@ -148,9 +149,13 @@ def _letter(n: int) -> str:
 
 
 def _media_for(item: dict, sidecar: str) -> str:
+    """The file whose sound the words of `sidecar` are placed on. A converted clip with its source's transcript is heard
+    in that source: a plan made before the conversion was measured there, and its apply has to measure the same."""
     src = item.get("src")
     if src and os.path.splitext(src)[0] + ".json" == sidecar:
         return src
+    if src and sidecar == f"{source_stem(src)}.json":
+        return original_of(src)
     return item.get("normalizedSrc") or src
 
 
@@ -229,7 +234,8 @@ def derive(project: dict, project_dir: str, track: str | None = None, sils: dict
     for s in project.get("sources") or []:
         s = _resolve(s, project_dir)
         sc = sidecar_for(s) if s.get("src") else None
-        if sc:
+        # a recording is listed once, also when only its clip or only its source is on the converted file by now
+        if sc and not any(v == sc and original_of(k) == original_of(s["src"]) for k, v in sidecars.items()):
             add(s["src"], sc, _media_for(s, sc))
     letters = {k: _letter(n) for n, k in enumerate(keys)}
 
