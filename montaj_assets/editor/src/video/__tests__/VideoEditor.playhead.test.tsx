@@ -76,9 +76,16 @@ const tick = (t: number) => act(() => seen.clock!.set(t))
 beforeEach(() => {
   window.localStorage.clear()
   Element.prototype.scrollIntoView = vi.fn()
+  // jsdom has no Web Audio; the editor builds its drag-scrub source on mount.
+  vi.stubGlobal('AudioContext', class {
+    state = 'running'
+    destination = {}
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+    close() {}
+  })
   Object.assign(seen, { clock: null, surface: 0, list: 0, crop: null })
 })
-afterEach(() => cleanup())
+afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 describe('a tick of the playhead', () => {
   it('with 400 captions, 60 frames redraw the list only at a caption edge and the surface never', () => {
