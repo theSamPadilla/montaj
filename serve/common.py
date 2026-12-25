@@ -96,8 +96,8 @@ _id_by_file: "dict[str, tuple[tuple, object]]" = {}
 # of a file written less than this long ago is not remembered: the file is read at every look, as it always was.
 _SETTLED_NS = 2_000_000_000
 
-# os.stat has no change time on Windows (st_ctime is the creation time), so a rewrite of the same length that puts the
-# old modification time back would not show in the signature. There no id is remembered.
+# On Windows st_ctime is documented as the creation time, not the time of the last change, so a rewrite of the same
+# length that puts the old modification time back need not show in the signature. There no id is remembered.
 _HAS_CHANGE_TIME = os.name != "nt"
 
 

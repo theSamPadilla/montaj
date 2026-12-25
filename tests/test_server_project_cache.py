@@ -91,7 +91,7 @@ def _reads(monkeypatch) -> list:
     return seen
 
 
-@pytest.mark.skipif(os.name == "nt", reason="os.stat has no change time there: the file is read at every look")
+@pytest.mark.skipif(os.name == "nt", reason="st_ctime is no change time there: the file is read at every look")
 def test_an_unchanged_project_json_is_read_once(tmp_path, monkeypatch, settled):
     d = _mk_project(tmp_path, "p1", "abc")
     _mk_project(tmp_path, "p2", "def")
