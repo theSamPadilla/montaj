@@ -36,7 +36,7 @@ jobs:
           pip install -q -e "now[test,rvm]" "numpy>=1.24"
           pip uninstall -q -y montaj
           python _m/measure/tools.py now
-          (cd now && python -c "import sys; sys.path.insert(0,'lib'); import models, rvm_model; models.ensure_model('rvm', rvm_model.FILENAME, rvm_model.URL, rvm_model.SHA256)")
+          (cd now && python -c "import sys; sys.path.append('lib'); import models, rvm_model; models.ensure_model('rvm', rvm_model.FILENAME, rvm_model.URL, rvm_model.SHA256)")
           for t in released now; do for d in overlay-runtime render; do (cd $t/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done; done
           sudo ln -s /bin/true /usr/local/bin/whisper-cli
       - name: Cut-outs
