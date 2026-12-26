@@ -628,6 +628,7 @@ describe('a page that is opened', () => {
       `<svg><defs><linearGradient id="g"></linearGradient></defs><rect style="fill: url(#g)" width="9" height="9"></rect></svg>`,
       `<style>@font-face { font-family: X; src: url(data:font/woff2;base64,AAAA) }</style><p style="font-family: X">x</p>`,
     ]) assert.equal(await withPage({ 'o.jsx': FROM_PROPS }, ticks, { html }), true, html)
+    assert.equal(await withPage({ 'o.jsx': draws('<svg><path d="M0 0h9" /></svg>') }, ticks), true)
     assert.equal(await withPage({ 'o.jsx': `export default () => { React.useEffect(() => { document.fonts.ready.then(() => {}) }, []); return null }\n` }, ticks), true)
   })
 

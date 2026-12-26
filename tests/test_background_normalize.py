@@ -604,6 +604,21 @@ def test_a_new_clip_does_not_wait_for_the_room_another_of_its_name_wanted(worksp
     assert track_items(_open(project_dir))[0][0]["normalizedSrc"] == _converted(src)
 
 
+def test_two_clips_of_one_name_each_wait_for_their_own_room(workspace, encodes, probes, room):
+    """clip.mov and clip.mp4 in one folder get the same converted file."""
+    room["free"], encodes.fail_normalize = 800, _ran_out(800)
+    project_dir, src = _make_project(workspace)
+    other = src.with_suffix(".mov")
+    other.write_bytes(b"another clip")
+    project = _read(project_dir)
+    project["sources"].append({**project["sources"][0], "id": "clip-1", "src": str(other)})
+    _write(project_dir, project)
+    _create_and_settle(project_dir)
+    for _ in range(3):
+        _open(project_dir)
+    assert [clip for clip, _out in encodes.normalize] == [str(src), str(other)]
+
+
 def test_a_preview_without_room_is_said_in_the_log_too_and_owes_nothing(workspace, encodes, probes, room, caplog):
     room["free"], encodes.fail_proxy = 800, _ran_out(800)
     project_dir, src = _make_project(workspace, lazy=False)
@@ -656,6 +671,13 @@ def test_a_clip_that_could_not_be_read_is_asked_again(workspace, probes, monkeyp
     assert owed == [None, None, (_converted(src), True), (_converted(src), True)] and answers == []
     assert projects_mod._conversion_owed(str(src) + ".gone", "hdr_hlg", {"color_transfer": "bt709", "pix_fmt": "yuv420p"}) is not None
     assert (str(src) + ".gone", "hdr_hlg") not in projects_mod._owed_answers
+
+
+def test_what_a_clip_owes_depends_on_the_projects_colour_space(workspace, probes):
+    _project_dir, src = _make_project(workspace)
+    probes["transfer"] = "arib-std-b67"
+    owed = {space: projects_mod._conversion_owed(str(src), space) for space in ("sdr_bt709", "hdr_pq", "sdr_bt709", "hdr_pq")}
+    assert owed == {space: (normalized_output_path(str(src), space, tonemapped=space == "sdr_bt709"), False) for space in owed}
 
 
 def test_room_for_a_conversion_is_guessed_by_its_size_or_its_pictures(tmp_path, monkeypatch, room):

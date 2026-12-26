@@ -2402,17 +2402,17 @@ def _file_stamp(path: str) -> tuple[int, int, int] | None:
         return None
 
 
-# What the disk had no room for, by the file that was to be made: the stamp of its source, and the free space from which
-# another try is worth it. That is what the check asked for, or a quarter more than there was when one ran out of room on
-# the way. An open project is looked at every ten seconds, and each of those looks would fill the disk again.
-_room_wanted: dict[str, tuple[tuple[int, int, int] | None, float]] = {}
+# What the disk had no room for, by the file that was to be made and its source: that one's stamp, and the free space from
+# which another try is worth it. That is what the check asked for, or a quarter more than there was when one ran out of
+# room on the way. An open project is looked at every ten seconds, and each of those looks would fill the disk again.
+_room_wanted: dict[tuple[str, str], tuple[tuple[int, int, int] | None, float]] = {}
 
 
 def _no_room_yet(out: str, src: str) -> bool:
     """Whether the disk had no room for `out`, made from this `src`, and has not got enough more since."""
-    if out not in _room_wanted:
+    if (out, src) not in _room_wanted:
         return False
-    stamp, wanted = _room_wanted[out]
+    stamp, wanted = _room_wanted[out, src]
     free = free_bytes(os.path.dirname(out))
     return stamp == _file_stamp(src) and (free is None or free < wanted)
 
@@ -2444,7 +2444,7 @@ async def _run_look_migration_unit(unit: _LookMigrationUnit) -> str | None:
         error = job.get("error")
         unit.no_room = isinstance(error, dict) and error.get("error") == DISK_FULL
         if unit.no_room:
-            _room_wanted[unit.out] = _file_stamp(unit.src), error.get("needed") or 1.25 * (error.get("free") or 0)
+            _room_wanted[unit.out, unit.src] = _file_stamp(unit.src), error.get("needed") or 1.25 * (error.get("free") or 0)
             logger.warning("%s stays as it is until its project is opened with more room: %s",
                            os.path.basename(unit.src), error.get("message"))
         return None
