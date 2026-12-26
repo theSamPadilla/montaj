@@ -141,7 +141,7 @@ function scan(mkv, width, height) {
 
 for (const motionBlur of [1, 2]) {
   test(`a capture is drawn on where its file is, in any chunk and any frame${motionBlur > 1 ? ', after the motion blur' : ''}`, { timeout: 180_000 }, async () => {
-    const got = await renderAllSegments([await overlay('walks', WALKS), await overlay('flashes', FLASHES)], { workers: 2, chunkSize: 4, motionBlur })
+    const got = await renderAllSegments([await overlay(`walks-${motionBlur}`, WALKS), await overlay(`flashes-${motionBlur}`, FLASHES)], { workers: 2, chunkSize: 4, motionBlur })
     for (const { id, webmPath, drawn } of got) assert.deepEqual(drawn, scan(webmPath, W, H), id)
     assert.deepEqual([got[1].drawn.x0, got[1].drawn.x1, got[1].drawn.y0, got[1].drawn.y1], [0, 40, 150, 170])
   })
@@ -170,7 +170,7 @@ test('an ffmpeg that cannot say where a chunk is drawn on: the chunk is captured
   assert.equal('drawn' in got, false)
   assert.equal(log.match(/captured again, without finding out where it is drawn on \(.+\)/g)?.length, 1, log)
   assert.equal(sums(ff(['-v', 'error', '-i', got.webmPath, '-f', 'framemd5', '-']).stdout).length, 10)
-  assert.deepEqual(scan(got.webmPath, W, H), scan(join(base, 'walks.mkv'), W, H))
+  assert.deepEqual(scan(got.webmPath, W, H), scan(join(base, 'walks-1.mkv'), W, H))
 
   // One that fails either way says why, as it did.
   broken = (arg) => arg.replace(/^ffv1$/, 'no_such_encoder')
