@@ -1561,7 +1561,7 @@ function takeLock(lockPath) {
  * --draft: a stretch of the timeline as a small Cinematic film (draft.js says what it is and is not). main()'s steps for that
  * stretch: the same specs, sources, plan, capture and compose, each cut to it as a sliced render cuts them (slice-run.js). Its
  * files are under render/drafts, with a lock and a segment cache of their own, and project.json is only read. Answers the
- * film's path. Its progress is the render's own lines (`baked n/total frames`, `bake left <s> s`).
+ * film's path. Its progress is draft.js's own line (`draft: n/total pictures, about <s> s left`).
  */
 async function draftMain(projectPath, { out = null, workers = null, draft, speechSetPath = null, estimateRates = null }) {
   const startedAt = Date.now()
