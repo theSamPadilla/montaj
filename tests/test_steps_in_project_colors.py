@@ -164,7 +164,7 @@ def test_nothing_is_converted_when_nothing_is_owed(project, encodes, tmp_path, c
         folder = tmp_path / "Videos"
         folder.mkdir()
     src, _ = _clip(folder, name)
-    job, notes = _run("remove_bg", {"input": src})
+    job, notes = _run("remove_bg", {"input": src, "out": str(project / "cut.mov")})     # never beside a clip in Windows' AppData
     assert job["result"]["read"] == [src] and "note" not in job["result"]
     assert notes == [] and encodes.ran == []
 
@@ -172,7 +172,7 @@ def test_nothing_is_converted_when_nothing_is_owed(project, encodes, tmp_path, c
 def test_a_clip_outside_the_folder_goes_by_the_project_the_step_names(project, encodes, tmp_path):  # noqa: F811
     (tmp_path / "Videos").mkdir()
     src, out = _clip(tmp_path / "Videos")
-    job, _ = _run("remove_bg", {"input": src, "_project": PID})
+    job, _ = _run("remove_bg", {"input": src, "out": str(project / "cut.mov"), "_project": PID})
     assert job["result"]["read"] == [out]
 
 
