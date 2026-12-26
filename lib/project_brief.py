@@ -99,7 +99,7 @@ def _stamp(project, project_dir, montaj_root):
     for s in _sources(project, project_dir):
         sc = sidecar_for(s)
         parts[s["id"] if s.get("id") else s["src"]] = [s["src"], _stat(s["src"]), sc and _stat(sc),
-                                                       _stat(shots_lib.sidecar_path(s["src"]))]
+                                                       *map(_stat, shots_lib.sidecar_paths(s["src"]))]
     from lib.workflow import resolve_workflow_path
     wf = resolve_workflow_path(project.get("workflow"), montaj_root) if project.get("workflow") else None
     parts["wf"] = [wf, wf and _stat(wf)]

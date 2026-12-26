@@ -113,6 +113,14 @@ test('measureMixLoudness reads the export\'s own mix: within 0.1 LU of the expor
   assert.ok(Number.isFinite(got.inputTP) && Number.isFinite(got.inputLRA))
 })
 
+test('measureMixLoudness: a folder with an apostrophe in its name (a person called O\'Neil) measures the same', async () => {
+  const dir = mkdtempSync(join(tmp, "Pat O'Neil's films-"))
+  const projectPath = fixture(dir, { unity: true })
+  const plain = await measureMixLoudness(projectPath, { workDir: join(tmp, 'plain') })
+  assert.equal(plain.status, 'measured')
+  assert.deepEqual(await measureMixLoudness(projectPath, { workDir: join(dir, 'work') }), plain)
+})
+
 test('measureMixLoudness: a silent mix answers silent', async () => {
   const dir = mkdtempSync(join(tmp, 'silent-'))
   const got = await measureMixLoudness(fixture(dir, { silentClip: true, lanes: false }), { workDir: join(dir, 'work') })

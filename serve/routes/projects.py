@@ -5002,7 +5002,8 @@ def _follow_converted_srcs(merged: dict, existing: dict) -> None:
     """Point each new or changed video item that plays a clip's original at the converted file the project has that clip
     on by now, in place. A save made from an answer older than the conversion (a clip dropped the moment its import was
     done, a path an agent remembers, an undo) would else put the original back beside it, and one clip would be two
-    files to everything that matches an item to its source."""
+    files to everything that matches an item to its source. A file newer than the conversion is not what it was made
+    from: a teammate has put another recording in its place."""
     def clips(project):
         return [(item, (item.get("id"), item["src"])) for item in _look_migration_items(project) if isinstance(item["src"], str)]
 
@@ -5010,7 +5011,7 @@ def _follow_converted_srcs(merged: dict, existing: dict) -> None:
     converted = {stem: src for _id, src in before if (stem := source_stem(src))}
     for item, key in clips(merged):
         path = converted.get(os.path.splitext(item["src"])[0]) if key not in before else None
-        if path and os.path.isfile(path) and original_of(path) == item["src"]:
+        if path and original_of(path) == item["src"] and _is_fresh(path, item["src"]):
             item["src"] = path
             item.pop(BACKGROUND_NORMALIZE_KEY, None)
 
@@ -7428,7 +7429,7 @@ async def put_project_overlay(
         raise bad_request("empty_body", "Overlay JSX body is required")
 
     try:
-        jsx_text = body_bytes.decode("utf-8")
+        body_bytes.decode("utf-8")
     except UnicodeDecodeError:
         raise bad_request("invalid_encoding", "Overlay body must be UTF-8 text")
 
@@ -7440,7 +7441,7 @@ async def put_project_overlay(
     def write() -> bool:
         target.parent.mkdir(parents=True, exist_ok=True)
         created = not target.exists()
-        target.write_text(jsx_text, encoding="utf-8")
+        target.write_bytes(body_bytes)      # as sent: text mode writes Windows line ends, which an edit of this text then misses
         return created
 
     created = write()
