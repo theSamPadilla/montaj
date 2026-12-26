@@ -312,3 +312,65 @@ test('--export sdr: an HLG item whose normalizedSrc is an already graded SDR mas
     t.diagnostic(`box vs the graded master as it is: mean abs ${got.toFixed(3)}`)
     assert.ok(got <= 1.0, `the graded master must composite as it is, mean abs ${got.toFixed(3)} > 1.0`)
   })
+
+// An HDR project is exported in SDR when its colour space was only picked for it and no HDR video is on screen (§378).
+// The SDR clip's conversion into the project's space, made in the background after an import, was then graded back, and
+// that is darker than the clip. An export pressed before that conversion was right all along.
+test('HDR project, no HDR on screen: an SDR clip comes out as in an SDR project, converted or not',
+  { skip: SKIP, timeout: 300_000 }, async () => {
+    const { dir, a, b, g } = fixture()
+    const hlg = path.join(dir, 'a_converted.mp4')
+    const py = spawnSync(PYTHON, ['-m', 'lib.normalize', '--input', a, '--color-space', 'hdr_hlg', '--out', hlg],
+      { cwd: MONTAJ_ROOT, encoding: 'utf8', timeout: 120_000 })
+    assert.equal(py.status, 0, py.stderr)
+    assert.equal(probeColorTransfer(hlg), 'arib-std-b67')
+    const broken = path.join(dir, 'broken.mp4')
+    writeFileSync(broken, 'not a video')
+
+    const project = (name, items, settings = {}) => {
+      const file = path.join(dir, `${name}.json`)
+      writeFileSync(file, JSON.stringify({
+        version: '0.2', status: 'final', name, tracks: items.map((item) => [item]), audio: { tracks: [] },
+        settings: { resolution: [S, S], fps: FPS, colorSpace: 'hdr_hlg', ...settings },
+      }))
+      return file
+    }
+    const film = async (name, ...rest) => {
+      const out = path.join(dir, `out-${name}`, 'film.mp4')
+      const { stderr } = await render(project(name, ...rest), out)
+      return { out, stderr, pictures: decodedMd5(out) }
+    }
+    const converted = { normalizedSrc: hlg, normalizedInPoint: 0 }
+    const truth = await film('own-sdr', [clip('a', a)], { colorSpace: 'sdr_bt709' })
+    const before = readdirSync(dir)
+    for (const [name, ...items] of [
+      ['own-never-converted', clip('a', a)],
+      ['own-converted', clip('a', a, converted)],
+      ['own-replaced', clip('a', hlg)],                                  // an older project: the conversion took the clip's place
+      ['own-over-hdr', clip('b', b), clip('a', a, converted)],           // an HDR clip that is not seen
+    ]) {
+      const { out, stderr, pictures } = await film(name, items)
+      assert.match(stderr, /rendering in SDR: hdr_hlg is only the project default/, name)
+      assert.equal(probeColorTransfer(out), 'bt709', name)
+      assert.equal(pictures, truth.pictures, name)
+    }
+    assert.deepEqual(readdirSync(dir).filter((f) => /^a_.*normalized/.test(f) && !before.includes(f)), [], 'the SDR clip needed no other file')
+
+    // A conversion that is SDR already is used as ever: this clip counts as SDR by its tags, and `g` stands for its cache.
+    const cached = await film('own-sdr-cache', [clip('a', a, { normalizedSrc: g, normalizedInPoint: 0 })])
+    assert.ok(meanAbs(box(cached.out), box(g)) <= 1)
+
+    // Who chose HDR gets HDR.
+    const chosen = await film('own-chosen', [clip('a', a, converted)], { colorSpaceSource: 'explicit' })
+    assert.equal(probeColorTransfer(chosen.out), 'arib-std-b67')
+
+    const planned = (name) => {
+      const r = spawnSync(process.execPath, [RENDER_JS, path.join(dir, `${name}.json`), '--estimate'], { encoding: 'utf8', timeout: 60_000 })
+      assert.equal(r.status, 0, r.stderr)
+      return JSON.parse(r.stdout).estimate
+    }
+    assert.deepEqual(planned('own-converted'), planned('own-never-converted'))
+    // A clip that nothing can read ends the export, but not its estimate.
+    project('own-broken', [clip('x', broken), clip('a', a, converted)])
+    assert.ok(planned('own-broken'))
+  })
