@@ -6,7 +6,7 @@
  * Frame chunking: segments longer than CHUNK_SIZE frames are split, rendered in parallel,
  * then reassembled via ffmpeg concat.
  */
-import puppeteer from 'puppeteer'
+import puppeteer from './puppeteer.js'
 import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs'
 import { join, dirname, basename } from 'path'
 import { spawnSync, spawn } from 'child_process'
@@ -34,7 +34,7 @@ import { check3dGraphics, no3dGraphicsError, softwareAllowed } from './gpu-3d.js
 import { createReadRecorder } from './read-set.js'
 import { externalizeFilterGraph } from './filter-script.js'
 import { createBakeTally, addJob } from './bake-tally.js'
-import { scene3dHost, CinematicUnavailableError, reportCinematicFrame, segmentFilterOf } from './scene3d-host.js'
+import { scene3dHost, CinematicUnavailableError, reportCinematicFrame, segmentFilterOf, usableExposure } from './scene3d-host.js'
 import { keepingWrite } from './cinematic-stills.js'
 import { whyNotSheets, captureSheets, sheetFilter } from './caption-sheet.js'
 
@@ -400,6 +400,7 @@ export async function renderAllSegments(segments, config = {}) {
     if (!segmentCuts.has(job.id)) segmentCuts.set(job.id, new Set())
     for (const c of cuts) if (Number.isFinite(c)) segmentCuts.get(job.id).add(c)
   }
+  const unmeasuredIds = new Set() // the segments with such a chunk (exposureOf), named in the result
   let jobsDone = 0
 
   // §737: a 3D chunk the export's segment cache (segment-cache.js, render.js opens
@@ -609,11 +610,11 @@ export async function renderAllSegments(segments, config = {}) {
         const label = chunkLabel(job)
         log(`rendering ${label} (${job.frameEnd - job.frameStart} frames)...`)
         // `reads` (§737): what a 3D chunk's page read (read-set.js); a renderJob that gives none read nothing.
-        let webmPath, reads, cuts, chunkNotes
+        let webmPath, reads, cuts, chunkNotes, unmeasured
         let lanesNow = 1
         if (is3d) lanes3dActive.add(workerIdx)
         try {
-          ({ webmPath, reads, cuts, notes: chunkNotes } = await renderJob(current, job, { onFrame: noteFrame, threads: encoderThreads }))
+          ({ webmPath, reads, cuts, notes: chunkNotes, unmeasured } = await renderJob(current, job, { onFrame: noteFrame, threads: encoderThreads }))
           lanesNow = Math.max(1, running3d)
           const took = now() - jobStart
           const frames = job.frameEnd - job.frameStart
@@ -632,7 +633,9 @@ export async function renderAllSegments(segments, config = {}) {
         jobsOnThisBrowser++
         log(`encoded ${label} (${jobsDone}/${jobs.length} done)`)
         // §737: kept for the next export. Never fails the render (segment-cache.js store).
-        if (cache && is3d) cache.store(job, webmPath, reads, { cuts, notes: chunkNotes })
+        // Never one drawn at its own exposure because the shot it names could not be measured: the next export asks again.
+        if (unmeasured) unmeasuredIds.add(job.id)
+        else if (cache && is3d) cache.store(job, webmPath, reads, { cuts, notes: chunkNotes })
         noteScene(job, chunkNotes)
         keepChunk(job, webmPath)
         noteCuts(job, cuts)
@@ -707,7 +710,7 @@ export async function renderAllSegments(segments, config = {}) {
       const { from, to } = windowOf(seg)
       const startSeconds = windowed ? seg.startSeconds + from / seg.fps : seg.startSeconds
       const endSeconds   = windowed ? seg.startSeconds + to / seg.fps : seg.endSeconds
-      results.push({ id: seg.id, webmPath, startSeconds, endSeconds, opaque: seg.opaque ?? false })
+      results.push({ id: seg.id, webmPath, startSeconds, endSeconds, opaque: seg.opaque ?? false, ...(unmeasuredIds.has(seg.id) ? { unmeasured: true } : {}) })
     }
     return results
   }
@@ -861,7 +864,7 @@ export function stopSignal() { return stopSignalSeen }
  * launched or still launching, outlived the process (MEASURED 2026-10-14: a
  * second worker's 6 processes, reparented to launchd, after render.js exited).
  * Waits for every launch to settle, so a sibling still starting is closed too
- * (puppeteer itself kills a launch that times out).
+ * (a launch that times out ends its own: puppeteer.js).
  *
  * @template W
  * @param {number} count
@@ -1172,7 +1175,7 @@ async function renderChunkOnce(worker, job, { onFrame, threads, sheets = false, 
     // naming it, rather than exporting without it (page-guard.js).
     guard.assertPropsServed()
     await sinkFor(sinkBlursInPage ?? (job.cinematic === true || blursInPage(job))).end()
-    return { webmPath: chunkMkv, ...(recorder ? { reads: recorder.reads(guard.blocked) } : {}), ...(at.cuts ? { cuts: at.cuts } : {}), ...(at.notes ? { notes: at.notes } : {}) }
+    return { webmPath: chunkMkv, ...(recorder ? { reads: recorder.reads(guard.blocked) } : {}), ...(at.cuts ? { cuts: at.cuts } : {}), ...(at.notes ? { notes: at.notes } : {}), ...(at.unmeasured ? { unmeasured: true } : {}) }
   } catch (err) {
     await sink?.abort()
     rmSync(chunkMkv, { force: true })
@@ -1406,6 +1409,55 @@ export function chunkEncodeArgs(job, chunkMkv, { blurInPage = blursInPage(job), 
   ]
 }
 
+/** An export's measurements for exposureOf: the named shot's spec -> how it is captured -> its exposure, or null (it failed). */
+const shotExposures = new WeakMap()
+
+/**
+ * The exposure of the shot that `job` names (`props.exposureFrom`: linkExposures, scene3d-host.js), or null when it could
+ * not be measured, which is said once and never fails the render: `job` keeps its own. Asked once per named shot, so every
+ * chunk of every shot that names it is drawn alike, whether that went well or not.
+ */
+function exposureOf(worker, job) {
+  const { exposureSpec: from, captureScale, subframes, shutter } = job
+  const how = JSON.stringify([captureScale, subframes, shutter, from.sdrMaster])
+  if (!shotExposures.has(from)) shotExposures.set(from, new Map())
+  const asked = shotExposures.get(from)
+  if (!asked.has(how)) {
+    const run = measureExposure(worker, { ...from, captureScale, subframes, shutter, frameStart: 0, frameEnd: from.frameCount, exposureSpec: undefined, exposureOnly: true })
+    asked.set(how, run)
+    run.catch(() => asked.delete(how))
+  }
+  return asked.get(how)
+}
+
+/** exposureOf's measurement, by the host on the named shot's own page, loaded as its chunk's is. */
+async function measureExposure(worker, of) {
+  try {
+    const host = await scene3dHost()
+    const kept = await host.shotExposure({ page: null, job: of, log })
+    if (usableExposure(kept)) return kept
+    const at = {}
+    const measure = (htmlPath) => {
+      // A crash of this page is a failed measurement, not the worker's death (captureChunkFrames).
+      const crashed = new Promise((_, reject) => { at.crashed = reject })
+      const work = captureChunkFrames(worker, { ...of, htmlPath }, () => { throw new Error('an exposure writes no frame') }, at, null)
+      work.catch(() => {})
+      return Promise.race([work, crashed])
+    }
+    try { await measure(await pageToOpen(of.htmlPath)) } catch (err) {
+      if (!(err instanceof LacksLibraryError)) throw err
+      await measure(await wholePage(of.htmlPath)) // as renderChunk does
+    }
+    if (!usableExposure(at.exposure)) throw new Error(`it gave no usable exposure (k ${at.exposure?.k}, knee ${at.exposure?.knee})`)
+    return at.exposure
+  } catch (err) {
+    if (worker.browser?.connected === false) throw err // Chrome is gone: the chunk fails as any other does
+    log(`${STAGE_WARNING_PREFIX}model3d: "${String(of.id).replace(/^overlay-\d+--/, '')}" could not be measured, so the shots that take their exposure from it keep their own in this export (exposureFrom).`)
+    log(`exposure of ${of.id}: ${err?.message ?? err}`)
+    return null
+  }
+}
+
 /**
  * Loads the chunk's page and streams its frames into the chunk's ffmpeg
  * (`sinkFor(blurInPage)`, frameSink: renderChunk); returns its page guard.
@@ -1413,9 +1465,16 @@ export function chunkEncodeArgs(job, chunkMkv, { blurInPage = blursInPage(job), 
  * lets through and every props URL it serves. `sheets`: many frames to a picture (caption-sheet.js).
  */
 async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = null, sheets = false) {
+  if (job.cinematic === true && job.exposureSpec && !job.exposureOnly) {
+    job = { ...job, exposure: await exposureOf(worker, job) }
+    if (!job.exposure) at.unmeasured = true
+  }
   const { id, htmlPath, width, height, frameStart, frameEnd, captureScale, subframes = 1 } = job
 
-  const page = worker.watchPage(await worker.browser.newPage())
+  const opened = await worker.browser.newPage()
+  const page = job.exposureOnly ? opened : worker.watchPage(opened)
+  // Closing a crashed page settles whatever the host still waits for on it.
+  if (job.exposureOnly) page.on('error', (err) => { at.crashed(err); page.close().catch(() => {}) })
   // A failed page is closed too, so a restarted 3D chunk does not hold two scenes' GPU memory in one browser.
   try {
     // deviceScaleFactor supersamples the capture: the viewport reported to CSS
@@ -1545,6 +1604,10 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
       const host = await scene3dHost()
       if (!host) throw new CinematicUnavailableError('The path-traced renderer is not available on this machine.')
       at.phase = 'cinematic'
+      if (job.exposureOnly) {
+        at.exposure = await host.shotExposure({ page, job, frameTimes: (frame) => frameTimes(job, frame, cuts), log })
+        return guard
+      }
       const hosted = await host.captureChunk({
         page, job, cuts, log,
         frameTimes: (frame) => frameTimes(job, frame, cuts),

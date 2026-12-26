@@ -219,7 +219,7 @@ jobs:
         run: npm ci
         working-directory: montaj_assets/render
       - name: Render engine portability unit tests (node --test)
-        run: node --test test/file-url.test.mjs test/is-main.test.mjs test/ffmpeg-filter-path.test.mjs
+        run: node --test test/file-url.test.mjs test/is-main.test.mjs test/ffmpeg-filter-path.test.mjs test/scene3d-host.test.mjs
         working-directory: montaj_assets/render
       - name: ffmpeg smoke — real download, filters/encoders, lut3d path escaping
         run: python tests/ci/windows_ffmpeg_smoke.py
