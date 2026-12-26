@@ -1,0 +1,69 @@
+# Throwaway: exports asked for right after a clip was added, before and after. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  PUPPETEER_SKIP_DOWNLOAD: '1'
+  MONTAJ_HEADLESS: '1'
+  FIRST: acc8140a
+  TODAY: 65b434a4565bcbb1e547c70ae12c3b556ab1575b
+  NOW: 52a13d7f268e6e3264d8cc6004d040811540dafd
+jobs:
+  soon:
+    name: ${{ matrix.part }} ${{ matrix.turns }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 130
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        part: [kinds]
+        include:
+          - { os: macos-15-intel, part: kinds }
+          - { os: macos-15-intel, part: odd, turns: old new new old }
+          - { os: macos-15-intel, part: odd, turns: new old old new }
+          - { os: windows-latest, part: init }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: now, fetch-depth: 0, ref: '${{ env.NOW }}' }
+      - name: The versions before
+        run: |
+          for t in today first; do cp -R now $t; done
+          git -C today checkout -q "$TODAY" && git -C first checkout -q "$FIRST"
+          for t in first today now; do git -C $t log --oneline -1; done
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '24' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - name: Dependencies
+        run: |
+          if [ "${{ matrix.part }}" = kinds ]; then unset PUPPETEER_SKIP_DOWNLOAD; fi
+          for t in first today now; do for d in overlay-runtime render; do (cd $t/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done; done & npm=$!
+          pip install -q -e "now[test]" "numpy>=1.24" psutil && pip uninstall -q -y montaj
+          python _m/measure/tools.py now
+          wait $npm
+      - name: Exports
+        run: |
+          export PATH="$(dirname "$MONTAJ_FFMPEG"):$PATH" MONTAJ_PYTHON=python
+          case ${{ matrix.part }} in
+            kinds) python _m/measure/kinds.py today now;;
+            cuts)
+              cp _m/measure/cuts.mjs cuts.mjs
+              for r in 24000/1001 24 25 30000/1001 30 50 60000/1001 60; do echo "== a phone's clip, $r"; node cuts.mjs now cuts 7 $r even,jitter,shift,late,ms1,ms4,ms12,dim,gaps,bursts 2>/dev/null; done
+              for c in h264 h264:30; do for r in 30 60; do echo "== $c, $r"; node cuts.mjs now cuts 7 $r even,ms4,ms12,dim,gaps,bursts $c 2>/dev/null; done; done;;
+            init) pip install -q pytest-timeout; AT_ONCE=1 python _m/measure/each.py today now tests/test_init.py;;
+            *) TURNS="${{ matrix.turns }}" python _m/measure/final.py first today now ${{ matrix.part }};;
+          esac
