@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# The tests only read the code. Without this line they get what the repository gives, which may be the right to write.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
