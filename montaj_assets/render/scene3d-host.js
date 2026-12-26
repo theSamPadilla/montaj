@@ -44,6 +44,9 @@
  * the render with `cinematic_unavailable` before any chunk is drawn: a
  * cinematic render never falls back silently.
  */
+import { isAbsolute } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
 export const SCENE3D_NATIVE_ENV = 'MONTAJ_SCENE3D_NATIVE'
 export const LOOK3D_CINEMATIC = 'cinematic'
 
@@ -115,7 +118,9 @@ export async function scene3dHost(env = process.env) {
   if (!path) return null
   if (hostPromise && hostPath === path) return hostPromise
   hostPath = path
-  hostPromise = import(path).then((host) => {
+  // A path or a file URL. import() reads a path as a URL, where a Windows drive letter is a protocol and a # or a % in a
+  // folder's name means something else.
+  hostPromise = import(isAbsolute(path) ? pathToFileURL(path).href : path).then((host) => {
     if (typeof host.version !== 'string' || !host.version || typeof host.cacheKey !== 'function' || typeof host.captureChunk !== 'function') {
       throw new Error('it does not export version, cacheKey and captureChunk')
     }

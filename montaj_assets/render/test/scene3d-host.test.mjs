@@ -8,8 +8,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { tmpdir } from 'node:os'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   look3dOf, look3dQualityOf, scene3dHost, stampCinematic, CinematicUnavailableError, SCENE3D_NATIVE_ENV,
 } from '../scene3d-host.js'
@@ -55,6 +56,27 @@ test('a host that cannot load, or lacks the contract, fails as cinematic_unavail
     const p = join(dir, 'partial.mjs')
     writeFileSync(p, 'export const version = "1"\nexport async function captureChunk() {}\n')
     await assert.rejects(scene3dHost({ [SCENE3D_NATIVE_ENV]: p }), (e) => e.code === 'cinematic_unavailable' && /cacheKey/.test(e.message))
+  })
+})
+
+// The names a person's own folders have on any system; %41 is an A in a URL, and one in a name is not.
+for (const name of ['plain', 'My Films', '#1', '100%', '%41', 'Zoë Müller', '日本 [a^b] {c}']) {
+  test(`a host is loaded from a folder named ${name}, by its path or its file URL`, async () => {
+    await withDir(async (dir) => {
+      const p = join(dir, name, 'host.mjs')
+      mkdirSync(dirname(p))
+      writeFileSync(p, HOST(`in ${name}`))
+      for (const path of [p, pathToFileURL(p).href]) assert.equal((await scene3dHost({ [SCENE3D_NATIVE_ENV]: path })).version, `in ${name}`)
+    })
+  })
+}
+
+test('a host named by a path from the render folder is loaded as before', async () => {
+  await withDir(async (dir) => {
+    const p = join(dir, 'host.mjs')
+    writeFileSync(p, HOST('beside'))
+    const path = relative(fileURLToPath(new URL('..', import.meta.url)), p).replaceAll('\\', '/')
+    assert.equal((await scene3dHost({ [SCENE3D_NATIVE_ENV]: path })).version, 'beside')
   })
 })
 
