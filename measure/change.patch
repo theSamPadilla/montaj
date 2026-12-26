@@ -13,10 +13,10 @@ index d65e7c4a..dbc87463 100644
  
 diff --git a/montaj_assets/render/caption-sheet.js b/montaj_assets/render/caption-sheet.js
 new file mode 100644
-index 00000000..27e92ec9
+index 00000000..0564726c
 --- /dev/null
 +++ b/montaj_assets/render/caption-sheet.js
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,413 @@
 +/**
 + * Captions, many frames to a picture.
 + *
@@ -153,7 +153,7 @@ index 00000000..27e92ec9
 +
 +/**
 + * What is drawn on a transparent screenshot: the `first` pixel row with anything on it and the `end`, the one after the last (`first` again
-+ * when nothing is), and `ink(y0, y1, x0, x1)`, whether anything is on these rows, between these columns.
++ * when nothing is), and `ink(least, y0, y1, x0, x1)`, whether a pixel on these rows, between these columns, is at least so opaque (of 255).
 + * Chrome writes these PNGs without row filters (optimizeForSpeed), so what is empty is zeros. A PNG written some other way counts as drawn
 + * all over, which captures the chunk one by one.
 + */
@@ -167,19 +167,18 @@ index 00000000..27e92ec9
 +    if (png.toString('latin1', at + 4, at + 8) === 'IDAT') data.push(png.subarray(at + 8, at + 8 + size))
 +    at += size + 12
 +  }
-+  const stride = w * 4 + 1, none = Buffer.alloc(stride)
++  const stride = w * 4 + 1, none = Buffer.alloc(stride) // a row starts with the byte that names its filter
 +  const rows = inflateSync(Buffer.concat(data), { chunkSize: stride * h + 1 }) // in one piece, not in thousands of 16 KB
-+  // A row starts with the byte that names its filter: whole rows are read from there.
-+  const ink = (y0, y1, x0 = -1, x1 = w) => {
-+    const from = x0 < 0 ? 0 : 1 + 4 * Math.floor(x0), to = 1 + 4 * Math.min(w, Math.ceil(x1))
-+    for (let y = Math.max(0, Math.floor(y0)); from < to && y < Math.min(h, Math.ceil(y1)); y++) {
-+      if (rows.compare(none, 0, to - from, y * stride + from, y * stride + to)) return true
++  const empty = (y) => rows.compare(none, 0, stride, y * stride, (y + 1) * stride) === 0
++  let first = 0, end = h
++  while (first < h && empty(first)) first++
++  while (end > first && empty(end - 1)) end--
++  const ink = (least, y0, y1, x0 = 0, x1 = w) => {
++    for (let y = Math.max(0, Math.floor(y0)); y < Math.min(h, Math.ceil(y1)); y++) {
++      for (let x = Math.max(0, Math.floor(x0)); x < Math.min(w, Math.ceil(x1)); x++) if (rows[y * stride + 4 * x + 4] >= least) return true
 +    }
 +    return false
 +  }
-+  let first = 0, end = h
-+  while (first < h && !ink(first, first + 1)) first++
-+  while (end > first && !ink(end - 1, end)) end--
 +  return { first, end, ink }
 +}
 +
@@ -235,10 +234,12 @@ index 00000000..27e92ec9
 +
 +/**
 + * In the page: shows `copies` number `from` to `to` in place of the captions. With a `strip`, one under the other, each cut to the
-+ * strip of the canvas that starts at `top`; without, over each other where they are. Returns, for each line of each text one can see and
-+ * for what else is drawn by itself (phrase's rule), where something must be drawn: the lower half of its box, but for a quarter at each
-+ * side, where the shadow of its neighbour may lie. What draws nothing is left out: blank text, a word that is not there yet (hidden, or
-+ * no larger than 2 pixels), and whatever has faded to less than a twentieth. Null when it shows no caption.
++ * strip of the canvas that starts at `top`; without, over each other where they are. Returns where something must be drawn, or null when
++ * it shows no caption. Each line of a text is looked for in pieces, one to two times as wide as the line is high, and whatever else is drawn by
++ * itself (phrase's rule) in its middle: how much of it has faded in (`seen`), and the rows and columns. The rows are those from the middle of
++ * a line to three quarters of its height, where every letter has a part, and its rim is left out: the shadow of what is beside it can lie there.
++ * What draws nothing is left out: blank text, a word that is not there yet (hidden, or no larger than 2 pixels), and whatever has
++ * faded to less than a twentieth.
 + *
 + * A copy must come out as the page draws its frame, pixel for pixel. Chrome draws a page in layers and a layer in tiles, and how
 + * the edge of a box or a shadow comes out depends on where it lies in its layer. So a copy gets the layers the page has:
@@ -309,7 +310,10 @@ index 00000000..27e92ec9
 +    // A line written in two directions has a box for each part, and one can be a space.
 +    for (const line of Object.values(Object.groupBy(range.getClientRects(), ({ top }) => top))) {
 +      const left = Math.min(...line.map((part) => part.left)), width = Math.max(...line.map((part) => part.right)) - left, { top, height } = line[0]
-+      if (width > 2 && height > 2) places.push([top + height / 2, top + height, left + width / 4, left + width * 3 / 4])
++      if (width <= 2 || height <= 2) continue
++      const size = node.data ? height : width, rim = Math.min(width, size) / 4, pieces = Math.max(1, Math.floor((width - 2 * rim) / size))
++      const at = (i) => left + rim + (width - 2 * rim) * i / pieces
++      for (let i = 0; i < pieces; i++) places.push([seen, top + height / 2, top + height * 3 / 4, at(i), at(i + 1)])
 +    }
 +  }
 +  return sheet.childElementCount ? places : null
@@ -381,10 +385,11 @@ index 00000000..27e92ec9
 +    }
 +    if (fonts !== null && await page.evaluate(fontsLoaded) !== fonts) throw new Error('a font arrived late')
 +    const { first, end, ink } = readPicture(png, { width: px(width), height: px(height) })
-+    if (places ? places.some((place) => !ink(...place.map(px))) : first < end) throw new Error('a picture does not show what the page does')
++    // Drawn is what is a quarter as opaque as it should be: the shadow of the next line is less.
++    if (places ? places.some(([seen, ...place]) => !ink(seen * 64, ...place.map(px))) : first < end) throw new Error('a picture does not show what the page does')
 +    // What reaches this near to a cut is more than was measured, and would be cut or leave its colour on the next strip.
 +    for (let y = 0; strip && y + px(strip) <= px(height); y += px(strip)) {
-+      if (ink(y, y + MARGIN_PX / 2) || ink(y + px(strip) - MARGIN_PX / 2, y + px(strip))) throw new Error('the captions reach past their strip')
++      if (ink(1, y, y + MARGIN_PX / 2) || ink(1, y + px(strip) - MARGIN_PX / 2, y + px(strip))) throw new Error('the captions reach past their strip')
 +    }
 +    const picture = { png, first, end }
 +    if (!places) nothing = picture
@@ -628,10 +633,10 @@ index c6c6d513..cee82e8b 100644
  
 diff --git a/montaj_assets/render/test/caption-sheet.integration.test.mjs b/montaj_assets/render/test/caption-sheet.integration.test.mjs
 new file mode 100644
-index 00000000..a75a8405
+index 00000000..c740b5f0
 --- /dev/null
 +++ b/montaj_assets/render/test/caption-sheet.integration.test.mjs
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,526 @@
 +// Captions, many frames to a picture (caption-sheet.js), through the real path: a worker Chrome, the real bundle of each built-in
 +// style, renderChunk and its ffmpeg. The same chunk captured one frame to a picture is what it is held to, by framemd5 over the
 +// packets: each frame's bytes, size, timestamp and duration, so the frame count and the order too.
@@ -989,29 +994,35 @@ index 00000000..a75a8405
 +
 +/**
 + * Takes away, before a picture is taken, what is then not on it, as if Chrome had not drawn it: the `parts` of the sheet, or all that lies
-+ * `above` a line through its highest text, or `below` one through its lowest, at that share of the text's height. With `more`, puts
-+ * something where there is no caption.
++ * `above` a line through its highest text, or `below` one through its lowest, at that share of the text's height, or `beside` one through its
++ * highest, at that share of its width. With `more`, puts something where there is no caption.
 + */
-+const lose = (page, what) => page.evaluate(async ({ parts, faded = 0, above, below, more }) => {
++const lose = (page, what) => page.evaluate(async ({ parts, faded = 0, above, below, beside, more }) => {
 +  const sheet = document.getElementById('caption-sheet'), place = (el) => el.getBoundingClientRect()
 +  if (!sheet) return // a page that takes one frame to a picture
 +  if (parts) for (const { style } of sheet.querySelectorAll(parts)) style.opacity = faded
-+  if (above || below) {
++  if (above || below || beside) {
 +    const texts = [...sheet.querySelectorAll('*')].filter((el) => el.firstChild?.data?.trim()).map(place).sort((a, b) => a.top - b.top)
 +    const from = above ? texts[0].top + above * texts[0].height : 0, to = below ? texts.at(-1).top + below * texts.at(-1).height : Infinity
-+    for (const box of sheet.children) box.style.clipPath = `inset(${Math.max(0, from - place(box).top)}px 0 ${Math.max(0, place(box).bottom - to)}px 0)`
++    const end = beside ? texts[0].left + beside * texts[0].width : Infinity
++    for (const box of sheet.children) {
++      const { top, right, bottom } = place(box)
++      box.style.clipPath = `inset(${Math.max(0, from - top)}px ${Math.max(0, right - end)}px ${Math.max(0, bottom - to)}px 0)`
++    }
 +  }
 +  if (more && !sheet.childElementCount) document.body.append(Object.assign(document.createElement('div'), { textContent: 'what is that', style: 'position:fixed;left:0;top:0' }))
 +  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
 +}, what)
 +
 +// The first pictures find the strip that every frame of the chunk is cut to, until two are the same; then come the sheets. The first caption
-+// has a rule over it. The second, a translation by itself, has none and lies higher. After each there is nothing for a while.
++// of `phrase` has a rule over it. The second, a translation by itself, has none and lies higher. After each there is nothing for a while. A line
++// of `clean` is one text, and its shadow reaches far into the line above it.
 +test('a picture that lacks something: the chunk is captured one by one, unless the next picture of the strip has it', { timeout: 300_000 }, async (t) => {
 +  const first = caption('a', 0, 'the garden opens'), second = { id: 'b', start: 1, end: 1.3, lang: 'es', translationOf: ['z'], text: 'arriba', offsetY: -12.3 }
++  const translated = { id: 'b', start: 0, end: 1, lang: 'es', translationOf: ['a'], text: 'el jardin abre' }
 +  const all = { parts: '*' }, wrong = /: one frame to a picture \(a picture does not show what the page does\)\n/, past = /: one frame to a picture \(the captions reach past their strip\)\n/
-+  for (const [segments, frames, cases] of [
-+    [[first, second], 40, [
++  for (const [style, segments, frames, cases] of [
++    ['phrase', [first, second], 40, [
 +      ['the first picture of the strip is empty', ({ n }) => n === 1 && all],
 +      ['all pictures of the strip are', ({ strip }) => strip && all, wrong],
 +      ['they lack the second caption', ({ strip }) => strip && { parts: '[data-caption-id="b"]' }, wrong],
@@ -1021,12 +1032,16 @@ index 00000000..a75a8405
 +      ['a sheet ends just above the middle of its last line', ({ sheet }) => sheet === 2 && { below: 0.4 }, wrong],
 +      ['a sheet of frames without a caption has something on it', () => ({ more: true }), wrong],
 +    ]],
-+    [[first], 16, [
++    ['phrase', [first], 16, [
 +      ['the pictures of the strip lack the rule', ({ strip }) => strip && { parts: 'div:empty' }, wrong],
 +      ['a sheet lacks one word of a line', ({ sheet }) => sheet === 2 && { parts: 'span:nth-of-type(2)' }, wrong],
 +    ]],
++    ['clean', [first, translated], 16, [
++      ['a sheet lacks the end of a line', ({ sheet }) => sheet === 2 && { beside: 0.7 }, wrong],
++      ['a sheet lacks a line, but the shadow of the next one lies there', ({ sheet }) => sheet === 2 && { parts: 'div:has(+ [data-caption-id="b"])' }, wrong],
++    ]],
 +  ]) {
-+    const job = await captionJob(t, 'phrase', { segments, frames }), today = await oneByOne(job), anew = await oneByOne(job, wholeTiles)
++    const job = await captionJob(t, style, { segments, frames }), today = await oneByOne(job), anew = await oneByOne(job, wholeTiles)
 +    for (const [what, lost, way] of cases) await t.test(what, async () => {
 +      let sheet = 0
 +      const sheets = await chunk(worker, job, async (n, page) => {
@@ -1150,10 +1165,10 @@ index 00000000..a75a8405
 +})
 diff --git a/montaj_assets/render/test/caption-sheet.test.mjs b/montaj_assets/render/test/caption-sheet.test.mjs
 new file mode 100644
-index 00000000..3d00fd6f
+index 00000000..874721c7
 --- /dev/null
 +++ b/montaj_assets/render/test/caption-sheet.test.mjs
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,231 @@
 +// Captions, many frames to a picture (caption-sheet.js): the parts that need no browser. Which chunks may be captured that way,
 +// where the strip lies, what is read from a screenshot, and what the chunk's ffmpeg is told.
 +// Run: node --test montaj_assets/render/test/caption-sheet.test.mjs
@@ -1366,8 +1381,9 @@ index 00000000..3d00fd6f
 +  assert.deepEqual(rows([[0, 0], [19, 39]]), [0, 40])
 +  assert.deepEqual(rows([]), [40, 40])
 +  const { ink } = readPicture(png(20, 40, [[3, 7], [19, 12]]), size)
-+  for (const place of [[7, 8], [0, 40], [7, 8, 3, 4], [-5, 7.1, 3.9, 4], [12.9, 99, 18.5, 99], [12, 13, -9, 20]]) assert.equal(ink(...place), true, String(place))
-+  for (const place of [[0, 7], [8, 12], [13, 40], [7, 8, 0, 3], [7, 8, 4, 20], [12, 13, -9, 19], [0, 40, 20, 30], [40, 50], [-9, 0]]) assert.equal(ink(...place), false, String(place))
++  for (const place of [[7, 8], [0, 40], [7, 8, 3, 4], [-5, 7.1, 3.9, 4], [12.9, 99, 18.5, 99], [12, 13, -9, 20]]) assert.equal(ink(1, ...place), true, String(place))
++  for (const place of [[0, 7], [8, 12], [13, 40], [7, 8, 0, 3], [7, 8, 4, 20], [12, 13, -9, 19], [0, 40, 20, 30], [40, 50], [-9, 0]]) assert.equal(ink(1, ...place), false, String(place))
++  assert.equal(ink(2, 0, 40), false, 'a trace is less than was asked for')
 +  // A picture that cannot be read this way counts as drawn all over, which captures the chunk one by one.
 +  assert.deepEqual(rows([], { filter: 1 }), [0, 40])
 +  assert.deepEqual(rows([], { colour: 2 }), [0, 40])

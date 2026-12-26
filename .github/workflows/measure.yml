@@ -1,5 +1,5 @@
 # Throwaway: the branch's tests with its newest files, faults planted in them, the ten caption styles, and what the checks of each picture cost. Never merged.
-name: the branch caption-sheets, words of one sign
+name: the branch caption-sheets, each piece of a line
 on:
   push:
     branches: ['measure/**']
@@ -15,10 +15,13 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 5
       matrix:
         include:
-          - { os: ubuntu-latest, name: 'words of one sign', parts: 'marks' }
+          - { os: ubuntu-latest, name: 'tests', parts: 'tests' }
+          - { os: windows-latest, name: 'tests', parts: 'tests' }
+          - { os: ubuntu-latest, name: 'planted faults', parts: 'faults 0:200 only' }
+          - { os: ubuntu-latest, name: 'random captions, and words of one sign', parts: 'alarms 15 1; marks' }
     defaults:
       run:
         shell: bash
@@ -110,6 +113,8 @@ jobs:
           measured200() { more_flags; MORE_ARGS=--force-device-scale-factor=2 node "$M/measured.mjs" after "$@"; }
           # Words of one sign: which of them send their chunk the old way.
           marks() { node "$M/marks.mjs" after; }
+          # Random captions: how often a check turns away what is right. alarms <minutes> <seed>
+          alarms() { node "$M/alarms.mjs" after "$@"; }
           # The switch, through what starts a render: what serve gives the render process, and an export with `montaj render`.
           switch() { pip install -q "numpy>=1.24" -e after && python "$M/switch.py" after; }
           # The same on a display of 200 percent.
