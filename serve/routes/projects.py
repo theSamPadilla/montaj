@@ -2750,10 +2750,10 @@ def _look_migration_target_srcs(unit: _LookMigrationUnit, path: str) -> list[str
 # mark goes when the converted file is written into the clip, or when it could
 # not be made for any reason but a disk without room for it.
 #
-# Export does not wait on any of this: render.js's normalize pre-pass conforms
-# any clip that is still on its original inline, to the same output path this
-# pass writes (lib.normalize's writes are atomic), and reuses the file when a
-# conversion already finished.
+# An export reads a marked clip as it came and converts the parts it shows
+# itself (render.js, clipsReadDirectly). A clip that cannot be read that way it
+# converts to the same output path this pass writes, and whoever of the two
+# comes second waits for the other's file (lib.normalize's lock).
 # ---------------------------------------------------------------------------
 
 BACKGROUND_NORMALIZE_KEY = "normalizeInBackground"

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import platform
+import subprocess
 import sys
 from pathlib import Path
 
@@ -950,10 +951,13 @@ def _normalize_sync(input_path: str, color_space: str, explicit_out: str | None,
 def _behind_the_steps(cmd: list[str]) -> tuple[list[str], dict]:
     """The priority of a background conversion: below the steps, which run at 10 (playback_gate.NICE_LEVEL). Nobody waits
     for it, and at the same priority it makes a Whisper that has only the processor, as on any PC, up to 5 times as slow.
+    Below an export too, which Windows runs in the class under the steps' (montaj_assets/render/load.js).
     macOS gives niceness little weight: there an Intel Mac, whose Whisper has only the processor too, needs the system's
     background class. On an Apple chip that class would leave the conversion the slow cores only."""
     if sys.platform == "darwin" and platform.machine() == "x86_64":
         return ["/usr/sbin/taskpolicy", "-b", *cmd], {}
+    if sys.platform == "win32":
+        return cmd, {"creationflags": subprocess.IDLE_PRIORITY_CLASS}
     return _low_priority(cmd, 19)
 
 
@@ -967,8 +971,17 @@ async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, o
     migration (serve/routes/projects.py) can't block a GET on a multi-minute
     ffmpeg run, so it schedules this wrapper instead — same registry, same
     GET /api/steps/jobs/{job_id} polling surface as every other async step.
+
+    An export may be making the same file (lib/normalize.py `_only_conversion`):
+    then this waits for it, here and not in the thread, so that serve can stop.
     """
+    from lib.normalize import as_new_as, being_converted
     try:
+        while out and being_converted(out):
+            await asyncio.sleep(1)
+        if out and as_new_as(out, input_path):
+            set_done(job_id, {"path": out, "skipped": False})
+            return
         async with heavy_slot("normalize"):  # §683: a background re-encode waits out playback
             result = await asyncio.to_thread(_normalize_sync, input_path, color_space, out, _behind_the_steps)
         set_done(job_id, result)
