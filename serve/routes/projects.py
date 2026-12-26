@@ -45,7 +45,7 @@ from lib import caption_ink, project_revisions
 from serve.jobs import create_job, set_done, set_error, get_job
 from serve.routes.files import drawable_upload, save_upload
 from serve.disk_full import STATUS as disk_full_status, child_disk_full, detail_for as disk_full_detail, workspace_root as disk_full_root
-from lib.disk_space import DiskFull, is_disk_full
+from lib.disk_space import DISK_FULL, DiskFull, file_sizes, is_disk_full, preflight
 from lib.canvas import SOURCE_DEFAULT, SOURCE_EXPLICIT, SOURCE_FOOTAGE, canvas_for_footage, fps_from_rate, modal_dims
 from lib.ingest import ingest_source
 from lib.project_versions import GIT_SAFE_FLAGS, commit_version
@@ -148,7 +148,7 @@ class _RenderJob:
         # §737: the bake counter's latest readings (_note_bake_reading), for render_status.
         self.baked: dict | None = None      # {"done", "total", "at"}: the last `baked n/total frames` line
         self.bake_left: dict | None = None  # {"sec", "at"}: the last `bake left <s> s` line
-        self.unconverted: list[str] = []    # the clips whose conversion failed, shown as they are (_note_unconverted)
+        self.unconverted: list[str] = []    # the clips whose conversion failed, encoded as they came (_note_unconverted)
 
 
 _BAKED_RE = re.compile(r"\bbaked (\d+)/(\d+) frames\b")
@@ -2150,7 +2150,7 @@ class _LookMigrationUnit:
     workflow fans N child projects out over one shared lazy source, so opening
     all N asks for the same proxy path.
     """
-    __slots__ = ("kind", "src", "out", "color_space", "sdr_stretch", "targets", "job_id")
+    __slots__ = ("kind", "src", "out", "color_space", "sdr_stretch", "targets", "job_id", "no_room")
 
     def __init__(self, kind: str, src: str, out: str, color_space: str,
                  *, sdr_stretch: bool = False) -> None:
@@ -2163,6 +2163,7 @@ class _LookMigrationUnit:
         self.sdr_stretch = sdr_stretch
         self.targets: list[tuple] = []
         self.job_id: str | None = None
+        self.no_room = False              # not made because the disk had no room for it
 
 
 # Pending units (FIFO) and the ones currently encoding. Together these are the
@@ -2365,6 +2366,33 @@ def _carry_provenance(unit: _LookMigrationUnit, path: str) -> None:
             logger.warning("Provenance not recorded for %s: %s", os.path.basename(path), e)
 
 
+# How big a conversion may get. The thirty of a workspace that was measured are 0.31 to 1.19 times as big as their
+# originals; one that gets bigger still and runs out of room is made later as well. A camera's master (ProRes) is many
+# times as big as its conversion, so that one is guessed by its pictures: the largest measured has 0.36 bits a pixel.
+_CONVERTED_SIZE = 1.25
+_CONVERTED_BITS_PER_PIXEL = 0.5
+
+
+def _check_room_to_convert(src: str, out: str) -> None:
+    """Raise DiskFull when the conversion of `src` to `out` may not fit on the disk. One that runs into a full disk has
+    taken the room from everything that is saved meanwhile, for nothing: the clip plays and exports without it. Free
+    space that can't be read passes."""
+    from lib.common import get_duration
+    from lib.normalize import probe_video
+
+    size = _CONVERTED_SIZE * file_sizes([src])
+    try:
+        preflight(os.path.dirname(out), size)
+    except DiskFull as full:
+        try:
+            info = probe_video(src)
+            frames, seconds = info["frame_rate"].split("/")
+            pixels = info["width"] * info["height"] * int(frames) / int(seconds) * get_duration(src)
+        except (Exception, SystemExit):
+            raise full
+        preflight(os.path.dirname(out), min(size, pixels * _CONVERTED_BITS_PER_PIXEL / 8))
+
+
 async def _run_look_migration_unit(unit: _LookMigrationUnit) -> str | None:
     """Drive one unit's encode through the shared step-job machinery. Returns the
     produced path, or None if the encode failed or produced something other than
@@ -2381,10 +2409,19 @@ async def _run_look_migration_unit(unit: _LookMigrationUnit) -> str | None:
         # second-guess it. unit.src is already the file _proxy_input_for chose.
         await run_proxy_job(unit.job_id, unit.src, out=unit.out, tonemap=None)
     else:
-        await run_normalize_job(unit.job_id, unit.src, unit.color_space, out=unit.out)
+        try:
+            await asyncio.to_thread(_check_room_to_convert, unit.src, unit.out)
+            await run_normalize_job(unit.job_id, unit.src, unit.color_space, out=unit.out)
+        except DiskFull as full:
+            set_error(unit.job_id, full.detail())
 
     job = get_job(unit.job_id) or {}
     if job.get("status") != "done":
+        error = job.get("error")
+        unit.no_room = unit.kind == "normalize" and isinstance(error, dict) and error.get("error") == DISK_FULL
+        if unit.no_room:
+            logger.warning("%s stays as it is until its project is opened with more room: %s",
+                           os.path.basename(unit.src), error.get("message"))
         return None
     path = (job.get("result") or {}).get("path")
     return path if path == unit.out else None
@@ -2752,7 +2789,8 @@ def _set_background_normalize(project_path: Path, pending: bool,
     no-await read-modify-write as `_apply_project_edits`. None when unchanged.
 
     With `ended`, a conversion that ran for this project, the clips on its file
-    lose their own mark, and the settings are touched only to clear a marker
+    lose their own mark (get one, when the disk had no room for it: they still
+    owe it), and the settings are touched only to clear a marker
     that is there: a project that never had one keeps the mode it names. Nothing
     changes when the project has another colour space by now: it still owes the
     conversions, to that one, and the next open queues them."""
@@ -2775,9 +2813,14 @@ def _set_background_normalize_locked(project_path: Path, pending: bool,
         if _color_space_of(project) != ended.color_space:
             return None
         real = os.path.realpath(ended.src)
-        for item in _owed_clips(project):
-            if os.path.realpath(item["src"]) == real:
+        for item in _look_migration_items(project) if ended.no_room else _owed_clips(project):
+            if os.path.realpath(item["src"]) != real:
+                continue
+            if not ended.no_room:
                 del item[BACKGROUND_NORMALIZE_KEY]
+                changed = True
+            elif not item.get(BACKGROUND_NORMALIZE_KEY):
+                item[BACKGROUND_NORMALIZE_KEY] = True
                 changed = True
     if ended is None or (not pending and BACKGROUND_NORMALIZE_KEY in settings):
         if settings.get("normalize") == "lazy":
@@ -2802,7 +2845,8 @@ def _settle_background_normalize(unit: _LookMigrationUnit) -> None:
     """After a unit finishes (either way), clear its clip's own mark, and the
     marker on every project it converted for that has nothing else queued. A
     failed conversion clears them too: export still conforms that clip inline,
-    and a marker left set would re-run a doomed encode on every open."""
+    and a marker left set would re-run a doomed encode on every open. Only one
+    the disk had no room for stays owed: it is asked again at the next open."""
     done: set[str] = set()
     for project_id, project_dir, field, _item_id, _item_src, broadcaster in unit.targets:
         if field != "src" or project_dir in done:
