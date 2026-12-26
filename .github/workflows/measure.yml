@@ -1,0 +1,48 @@
+# Throwaway: the repaired Python jobs, run once. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-discovery:
+    name: Windows full-suite discovery (non-blocking)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ['tests/test_shots.py']
+    env:
+      PYTHONUTF8: '1'
+      # Else serve starts its web dev server with `npm`, which Windows knows only as npm.cmd.
+      MONTAJ_HEADLESS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, fetch-depth: 0, ref: ee7c6460a4b3c73ecaa691dc71ef17a26b3e6e81 }
+      - run: git -c user.name=measure -c user.email=measure@example.invalid merge -q --no-edit e3e9cde2a594ace4379facfb0060df15efeb4388
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            montaj_assets/render/package-lock.json
+            montaj_assets/overlay-runtime/package-lock.json
+      - name: Install montaj
+        run: pip install -e ".[test,rvm,connectors]"
+      - name: Install ffmpeg
+        shell: bash
+        run: |
+          montaj install ffmpeg
+          python -c "from lib import ffmpeg_static; print(ffmpeg_static.bin_dir())" >> "$GITHUB_PATH"
+      - name: Run full suite (fast tests) — expected NOT green; failure list feeds later plans
+        shell: bash
+        run: pytest -m "not slow" --timeout=300 -rfE --durations=40 ${{ matrix.what }}
