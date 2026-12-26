@@ -1,0 +1,31 @@
+# Throwaway: two server tests that now and then stand still, before and after. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BEFORE: 0c1c63a41630d5ecaf6142b4982f4769f1441e67
+  AFTER: 6572703f099318abe743e3f529cab2d19a282839
+jobs:
+  repeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: before, ref: '${{ env.BEFORE }}' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: after, ref: '${{ env.AFTER }}' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - run: |
+          pip install -q -e "after[test]" "numpy>=1.24" pytest-timeout psutil
+          pip uninstall -q -y montaj
+          sudo apt-get install -y -qq ffmpeg > /dev/null
+          for n in 2 6; do MONTAJ_TEST_ALLOW_MISSING_CAPS=1 python _m/measure/repeat.py before after 40 $n tests/steps/test_speech_edit.py -k serve; done
