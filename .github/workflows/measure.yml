@@ -1,0 +1,57 @@
+# Throwaway: the tests of the changed render code, before and after, and with planted mistakes. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  MONTAJ_HEADLESS: '1'
+  MONTAJ_PYTHON: python
+  MONTAJ_RENDER_SOFTWARE_3D: '1'
+  BEFORE: 4dc50624b05745b8be1b5d516b9b6dc6a291e336
+  AFTER: d0be9336a5544ebb2782086702e59f5a451aa659
+jobs:
+  tests:
+    name: ${{ matrix.part }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        part: [tests, planted]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false && git config --global user.name t && git config --global user.email t@local
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: before, ref: '${{ env.BEFORE }}' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: after, ref: "${{ env.AFTER }}" }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '24' }
+      - name: Dependencies
+        run: |
+          pip install -q -e "after[test]" "numpy>=1.24" pytest-timeout
+          pip uninstall -q -y montaj
+          python _m/measure/tools.py after
+          for t in before after; do for d in overlay-runtime render; do (cd $t/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done; done
+      - name: The tools on the path
+        run: python -c "import os; open(os.environ['GITHUB_PATH'], 'a').write(os.path.dirname(os.environ['MONTAJ_FFMPEG']) + chr(10))"
+      - name: Tests, old and new
+        env: { PART: '${{ matrix.part }}' }
+        run: |
+          if [ "$PART" = planted ]; then python _m/measure/faults.py after; exit; fi
+          files=$(cd after && git grep -lE "overlay-page|puppeteer" -- montaj_assets/render/test | grep '\.test\.mjs$' | xargs -n1 basename)
+          python _m/measure/node.py before after $files
