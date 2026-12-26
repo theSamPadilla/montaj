@@ -13,7 +13,7 @@ env:
   PYTHONUTF8: '1'
   MONTAJ_PYTHON: python
   BEFORE: 0c1c63a41630d5ecaf6142b4982f4769f1441e67
-  AFTER: 6572703f099318abe743e3f529cab2d19a282839
+  AFTER: 122d5f8c1900c1f505572e8957fce380a84d36db
 jobs:
   whole:
     name: whole ${{ matrix.os }}
@@ -40,9 +40,12 @@ jobs:
         with: { node-version: '24' }
       - name: Dependencies
         run: |
-          pip install -q -e "after[test]" "numpy>=1.24"
+          pip install -q -e "after[test]" "numpy>=1.24" pytest-timeout psutil
           pip uninstall -q -y montaj
           python _m/measure/tools.py after
           for t in before after; do for d in overlay-runtime render; do (cd $t/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done; done
       - name: The export
         run: python _m/measure/whole.py before after
+      - name: Planted mistakes
+        if: always()
+        run: python _m/measure/faults.py after any-folder.integration tests/test_shots.py
