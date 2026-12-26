@@ -100,6 +100,7 @@ ONLY = {
     "a line is looked for as a whole": "lacks something", "a line is looked for beside the canvas too": "wider than the canvas", "any trace of colour counts as the word": "lacks something", "a word that fades in has to be as strong as any": "clean at scale", "what is drawn by itself is looked for up to its ends": "phrase at scale",
     "only words are looked for, not what is drawn by itself": "lacks something", "a blank text is looked for": "phrase at scale", "what has faded away is looked for": "phrase at scale",
     "what is hidden is looked for": "hero words", "each part of a line in two directions is looked for by itself": "accent at scale 1", "a word that is not there yet is looked for": "(pop|word-by-word) at scale", "a sign that only says how to write the next is looked for": "accent at scale", "nothing turns it off": "turns it off",
+    "the page does not get its size again before it changes": "in a window smaller", "each picture brings the page to the front": "in a window smaller",
     "a font that arrives late goes unnoticed": "a font that arrives", "the strip is found from the first frame only": "at scale", "the frames are stepped through twice": "at scale",
     "a Mac at 200 percent takes each picture once": "same twice", "a Mac at 200 percent takes each picture twice, whatever comes out": "same twice|lacks something", "a Mac at 200 percent never gives up on a picture": "lacks something",
 }
