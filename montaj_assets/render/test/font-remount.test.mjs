@@ -8,7 +8,7 @@
 // has loaded, and waits for a face the overlay first uses on a later frame.
 //
 // Every case drives a real page exactly the way renderChunk (renderer.js) does
-// (same launch args, `networkidle0`, `__setFrame`, wait for `renderedFrame`,
+// (same launch args, `openPage`, `__setFrame`, wait for `renderedFrame`,
 // double rAF), one page per chunk. The fonts are the offline fixture set in
 // fixtures/fonts, so nothing here reaches the network.
 //
@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url'
 import puppeteer from 'puppeteer'
 import { bundleComponent, cleanupBundle } from '../bundle.js'
 import { toFileHref } from '../file-url.js'
+import { openPage } from '../overlay-page.js'
 import { overlayPageLaunchOptions } from '../page-guard.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -51,7 +52,7 @@ async function openChunk(overlay, googleFonts) {
   })
   const page = await browser.newPage()
   await page.setViewport({ width: WIDTH, height: HEIGHT, deviceScaleFactor: 1 })
-  await page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' })
+  await openPage(page, htmlPath, () => page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' }))
   return {
     page,
     async frame(f) {
@@ -197,7 +198,7 @@ test('(f) a font file that fails to load does not remount the overlay', { timeou
   const page = await browser.newPage()
   try {
     await page.setViewport({ width: WIDTH, height: HEIGHT, deviceScaleFactor: 1 })
-    await page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' })
+    await openPage(page, htmlPath, () => page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' }))
     for (const f of [0, 1, 2]) {
       await page.evaluate((f) => window.__setFrame(f), f)
       await page.waitForFunction((f) => document.documentElement.dataset.renderedFrame === String(f), { timeout: 10000 }, f)

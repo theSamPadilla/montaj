@@ -25,7 +25,7 @@ import { frameTimes, shutterOf, cameraCutFrames, SHUTTER_3D, motionBlurFilter, s
 import { geometryAt } from '@bycrux/timeline-core'
 import { overlayPageLaunchOptions, installPageGuard } from './page-guard.js'
 import { installFxRead } from './fx-read.js'
-import { lacksLibrary, LacksLibraryError, pageToOpen, wholePage } from './overlay-page.js'
+import { lacksLibrary, LacksLibraryError, openPage, pageToOpen, wholePage } from './overlay-page.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
 import { stageWarningOf, STAGE_WARNING_PREFIX } from './stage-warnings.js'
 import { cleanHostNotes, hostNoteLines } from './stage-warnings.js'
@@ -1493,7 +1493,7 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
     // but only on file:// image fetches we replace — remote font fetches
     // (the load-bearing case for networkidle0) go through request.continue()
     // and are unaffected.
-    await page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' })
+    await openPage(page, htmlPath, () => page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' }))
 
     // For transparent overlays, force-clear any background the OS/browser might add.
     // For opaque overlays, skip this — the JSX root's CSS controls the background.
