@@ -444,6 +444,7 @@ const HIDDEN = {
   'a promise': `get('create', 'ImageBitmap')(new ImageData(1, 1))['then'](() => {})`,
   'a canvas made a file': `document.createElement('canvas')[['to', 'Blob'].join('')](() => {})`,
   'a video that is not in the page': `document.createElement(['Vid', 'eo'].join(''))`,
+  'a video by its full name': `document.createElementNS(document.documentElement.namespaceURI, ['any:vid', 'eo'].join(''))`,
   'a sound': `new (get('Aud', 'io'))()`,
   'a sound that is made': `new (get('Audio', 'Context'))()`,
   'a video being decoded': `new (get('Video', 'Decoder'))({ output() {}, error() {} })`,
@@ -523,7 +524,9 @@ describe('a page that is opened', () => {
           window.setInterval = (f, ms) => every(() => { window.ran = (window.ran ?? 0) + 1; f() }, ms)
           window.own = { setTimeout: window.setTimeout, then: Promise.prototype.then }
         })
+        const listening = page.listenerCount('request')
         await openPage(page, htmlPath, () => page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' }))
+        assert.equal(page.listenerCount('request'), listening, 'nobody listens on after it is open')
         const now = () => page.evaluate(() => ({
           ran: window.ran, left: '__montajTicks' in window, own: setTimeout === window.own.setTimeout && Promise.prototype.then === window.own.then,
           ms: performance.now() - performance.getEntriesByType('navigation')[0].domContentLoadedEventEnd,

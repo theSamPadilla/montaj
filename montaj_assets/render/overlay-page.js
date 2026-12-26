@@ -231,6 +231,7 @@ function tickWhileOpening() {
   watch(HTMLCanvasElement.prototype, 'toBlob')
   watch(HTMLVideoElement.prototype, 'requestVideoFrameCallback')
   watch(Document.prototype, 'createElement', (_, [name]) => !/^(?:video|audio)$/i.test(name)) // goesOn sees only one that is put into the page
+  watch(Document.prototype, 'createElementNS', (_, [, name]) => !/(?:^|:)(?:video|audio)$/i.test(name))
   watch(Element.prototype, 'attachShadow') // goesOn does not see into a shadow tree
   watch(Promise.prototype, 'then', (promise) => promise === document.fonts.ready) // every capture waits for the fonts as well
 

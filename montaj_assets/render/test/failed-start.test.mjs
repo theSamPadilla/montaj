@@ -1,11 +1,11 @@
 // A browser whose start fails (puppeteer.js): it is ended at once, and the process that started it goes on, to its end.
 // Each case runs in a process of its own, because what went wrong on Windows ended the whole process some 16 s later. Such a process
-// gets to its end only when every browser it started is gone.
+// gets to its end only when every browser it started is gone, or cannot be ended.
 // The limits are long, and the browsers are closed without the engine's limit of 15 s, for a very busy PC: there Chrome takes half a
 // minute to start and Windows a minute to end it.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -56,7 +56,10 @@ const SETUP = `
   const say = (what) => console.log(JSON.stringify(what))
 `
 
-/** Runs `script` after SETUP in a temp folder of its own; how it ended, what it said, and the profile folders still there. */
+/**
+ * Runs `script` after SETUP in a temp folder of its own; how it ended, what it said, and the profile folders still there.
+ * A browser it leaves behind on purpose it names in `runsOn`: that one is ended here, and `runsOn` says whether it was still there.
+ */
 async function run(script) {
   const temp = realpathSync(mkdtempSync(join(tmpdir(), 'montaj-failed-start-')))
   const child = spawn(process.execPath, ['--input-type=module', '-e', SETUP + script], { cwd: RENDER, env: { ...process.env, TMPDIR: temp, TEMP: temp, TMP: temp } })
@@ -66,10 +69,20 @@ async function run(script) {
   const stuck = setTimeout(() => child.kill('SIGKILL'), 200_000)
   const code = await new Promise((r) => child.once('close', (code, signal) => r(signal ?? code)))
   clearTimeout(stuck)
+  const said = out.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
+  for (const answer of said) if (answer.runsOn) answer.runsOn = endIfThere(answer.runsOn)
   const left = readdirSync(temp).filter((f) => f.startsWith('puppeteer_dev'))
   for (const f of left) if (existsSync(join(temp, f, 'shut'))) chmodSync(join(temp, f, 'shut'), 0o700)
   try { rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) } catch { /* Windows may hold a file a little longer */ }
-  return { code, err, left: left.length, said: out.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l)) }
+  return { code, err, left: left.length, said }
+}
+
+/** Ends the browser `pid` that a case left behind. False when there was none any more. */
+function endIfThere(pid) {
+  try { process.kill(pid, 0) } catch { return false }
+  if (process.platform === 'win32') execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' })
+  else process.kill(-pid, 'SIGKILL')
+  return true
 }
 
 test('a start that runs out of time: its browser is ended, the second try works, and the process gets to its end; two at once', { timeout: 240_000 }, async () => {
@@ -109,26 +122,27 @@ test('a profile folder that cannot be deleted ends nothing: neither after a fail
     for (const p of standing) p.kill()
   `)
   assert.deepEqual({ code, said }, { code: 0, said: [{ foldersThere: 2 }] }, err)
+  assert.equal(err.match(/^\[montaj render\] a browser's profile folder stays in the temp folder: puppeteer_dev_chrome_profile-\w+ \(E\w+\)$/gm)?.length, 2, err)
 })
 
-test('a browser that cannot be ended ends nothing either', { timeout: 240_000 }, async () => {
-  const { code, err, said } = await run(`
-    const { kill } = process, { execSync } = childProcess
-    const denied = () => { throw new Error('access denied') }
-    process.kill = (pid, signal) => (signal === 'SIGKILL' ? denied() : kill.call(process, pid, signal))
-    childProcess.execSync = denied // taskkill
-    onStart = () => { browsers[0].process.kill = denied }
-    outOfTime(1)
-    const worker = await relaunchWorker(() => launchWorkerBrowser({}), { label: 'worker 0', delayMs: 0, write: () => {} })
-    await worker.browser.close()
-    say({ runsOn: browsers[0].process.exitCode === null && browsers[0].process.signalCode === null })
-    Object.assign(process, { kill })
-    Object.assign(childProcess, { execSync })
-    delete browsers[0].process.kill
-    browsers[0].process.kill('SIGKILL')
-  `)
-  assert.deepEqual({ code, said }, { code: 0, said: [{ runsOn: true }] }, err)
-})
+for (const [what, toldToEnd, why] of [['refuses to end', `throw new Error('access denied')`, 'Error: access denied'], ['is told to end and stays', 'return true', 'still there after 20 s']]) {
+  test(`a browser that ${what} ends nothing either, and nobody stays for it`, { timeout: 240_000 }, async () => {
+    const { code, err, said } = await run(`
+      const { kill } = process, { setTimeout: later } = globalThis
+      const told = () => { ${toldToEnd} }
+      process.kill = (pid, signal) => (signal === 'SIGKILL' ? told() : kill.call(process, pid, signal))
+      childProcess.execSync = told // taskkill
+      onStart = () => { browsers[0].process.kill = told }
+      globalThis.setTimeout = (f, ms, ...more) => later(f, ms === 20_000 ? 200 : ms, ...more)
+      outOfTime(1)
+      const worker = await relaunchWorker(() => launchWorkerBrowser({}), { label: 'worker 0', delayMs: 0, write: () => {} })
+      await worker.browser.close()
+      say({ runsOn: browsers[0].process.pid })
+    `)
+    assert.deepEqual({ code, said }, { code: 0, said: [{ runsOn: true }] }, err)
+    assert.match(err, new RegExp(`^\\[montaj render\\] a browser that did not start could not be ended either and is left behind \\(process \\d+\\): ${why}$`, 'm'))
+  })
+}
 
 test('a browser that never starts: the error is puppeteer\'s own, and the process goes on', { timeout: 240_000 }, async () => {
   const { code, err, left, said } = await run(`
