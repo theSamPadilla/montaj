@@ -13,7 +13,7 @@ index d65e7c4a..dbc87463 100644
  
 diff --git a/montaj_assets/render/caption-sheet.js b/montaj_assets/render/caption-sheet.js
 new file mode 100644
-index 00000000..21a5e358
+index 00000000..43dafee0
 --- /dev/null
 +++ b/montaj_assets/render/caption-sheet.js
 @@ -0,0 +1,415 @@
@@ -238,8 +238,8 @@ index 00000000..21a5e358
 + * it shows no caption. Each line of a text is looked for in pieces, one to two times as wide as the line is high, and whatever else is drawn by
 + * itself (phrase's rule) in its middle: how much of it has faded in (`seen`), and the rows and columns. The rows are those from the middle of
 + * a line to three quarters of its height, where every letter has a part, and its rim is left out: the shadow of what is beside it can lie there.
-+ * What draws nothing is left out: blank text, a word that is not there yet (hidden, or no larger than 2 pixels), and whatever has
-+ * faded to less than a twentieth.
++ * What draws nothing is left out: text of spaces and signs that say how to write, a word that is not there yet (hidden, or no larger than 2
++ * pixels), and whatever has faded to less than a twentieth.
 + *
 + * A copy must come out as the page draws its frame, pixel for pixel. Chrome draws a page in layers and a layer in tiles, and how
 + * the edge of a box or a shadow comes out depends on where it lies in its layer. So a copy gets the layers the page has:
@@ -303,7 +303,7 @@ index 00000000..21a5e358
 +  const places = [], range = document.createRange(), nodes = document.createTreeWalker(sheet)
 +  while (nodes.nextNode()) {
 +    const node = nodes.currentNode
-+    if (node.firstChild || node.data?.trim() === '') continue
++    if (node.firstChild || node.data?.search(/[^\p{Z}\p{C}]/u) === -1) continue
 +    let seen = 1
 +    for (let el = node.data ? node.parentElement : node; el !== sheet; el = el.parentElement) seen *= el.style.visibility === 'hidden' ? 0 : el.style.opacity || 1
 +    if (seen < 0.05) continue
@@ -313,7 +313,7 @@ index 00000000..21a5e358
 +      const left = Math.max(0, Math.min(...line.map((part) => part.left))), wide = Math.min(width, Math.max(...line.map((part) => part.right))) - left
 +      const { top, height: high } = line[0]
 +      if (wide <= 2 || high <= 2) continue
-+      const size = node.data ? high : wide, rim = Math.min(wide, size) / 4, pieces = Math.max(1, Math.floor((wide - 2 * rim) / size))
++      const size = node.data ? high : wide, rim = Math.min(wide, size) / 4, pieces = Math.floor((wide - 2 * rim) / size) || 1
 +      const at = (i) => left + rim + (wide - 2 * rim) * i / pieces
 +      for (let i = 0; i < pieces; i++) places.push([seen, top + high / 2, top + high * 3 / 4, at(i), at(i + 1)])
 +    }
@@ -635,7 +635,7 @@ index c6c6d513..cee82e8b 100644
  
 diff --git a/montaj_assets/render/test/caption-sheet.integration.test.mjs b/montaj_assets/render/test/caption-sheet.integration.test.mjs
 new file mode 100644
-index 00000000..437d29fe
+index 00000000..08a652c7
 --- /dev/null
 +++ b/montaj_assets/render/test/caption-sheet.integration.test.mjs
 @@ -0,0 +1,526 @@
@@ -681,8 +681,8 @@ index 00000000..437d29fe
 +  })
 +  return { id, start, end: words.at(-1).end, text, words, ...extra }
 +}
-+/** A caption with nothing to draw but what a style puts behind it: a space, no text, and a space without a width. */
-+const blank = (start, end) => ({ id: 'z', start, end, text: ' ', words: [' ', '', '\u200B'].map((word, i) => ({ word, start: start + i * (end - start) / 3, end: start + (i + 1) * (end - start) / 3 })) })
++/** A caption with nothing to draw but what a style puts behind it: a space, no text, and a sign that only says how to write the next. */
++const blank = (start, end) => ({ id: 'z', start, end, text: ' ', words: [' ', '', '\u200F'].map((word, i) => ({ word, start: start + i * (end - start) / 3, end: start + (i + 1) * (end - start) / 3 })) })
 +const captions = (captureScale) => [
 +  caption('a', 0, 'the garden opens'),
 +  caption('b', 0.57, 'moved to the side', { offsetX: 6.3, offsetY: captureScale === 2 ? -11.692709 : -11.718752 }),
