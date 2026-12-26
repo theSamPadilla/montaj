@@ -155,7 +155,7 @@ def journey(side, tree, name, whisper, footage, footage2):
     try:
         clip, second = e.videos / "My talk (1).mp4", e.videos / "second one.mp4"
         shutil.copy2(footage, clip); shutil.copy2(footage2, second)
-        st, pid, folder, src = made(e, "Spring talk", clip)
+        st, pid, folder, src = made(e, f"Spring talk {side}", clip)
         tell("import: a project with a clip", st < 300, "" if st < 300 else why(pid))
         if st >= 300:
             return got
@@ -221,7 +221,7 @@ for name in (OTHER, "Anna"):
     say("after", name, "all of it works" if not broken else f"STILL BROKEN: {broken}")
     bad += broken
 if R["before", "Anna"].get("words"):
-    same = R["before", "Anna"]["words"] == R["after", "Anna"]["words"] == R["after", OTHER].get("words")
+    same = R["before", "Anna"]["words"] == R["after", "Anna"].get("words") == R["after", OTHER].get("words")
     say("the same words from the program as built and set to UTF-8, in both folders:", same)
     bad += [] if same else ["other words"]
 
