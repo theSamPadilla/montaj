@@ -18,7 +18,7 @@ import os
 import re
 import tempfile
 
-from lib.common import ff_input, ffmpeg_bin, get_duration, run
+from lib.common import ff_input, ffmpeg_bin, ffmpeg_filter_path, get_duration, run
 
 VERSION = 2          # 2: shot edges at the file's own frame times (1: on the 10 fps scan's grid); labels carry over
 CUT_SCORE = 0.15
@@ -43,7 +43,7 @@ def frame_scores(path, timeout=1800):
     with tempfile.TemporaryDirectory() as work:
         out = os.path.join(work, "scores.txt")
         run([ffmpeg_bin(), "-nostdin", "-v", "error", "-i", ff_input(path), "-an",
-             "-vf", f"fps={SCAN_FPS},scale={SCAN_WIDTH}:-2,select='gte(scene,0)',metadata=print:file={out}",
+             "-vf", f"fps={SCAN_FPS},scale={SCAN_WIDTH}:-2,select='gte(scene,0)',metadata=print:file={ffmpeg_filter_path(out)}",
              "-f", "null", "-"], timeout=timeout)
         with open(out, encoding="utf-8", errors="replace") as f:
             text = f.read()
@@ -60,7 +60,7 @@ def refine_cut(path, t):
         try:
             run([ffmpeg_bin(), "-nostdin", "-v", "error", "-ss", f"{a:.6f}", "-i", ff_input(path), "-t",
                  f"{t + 0.5 / SCAN_FPS - a:.6f}", "-an", "-vf",
-                 f"scale={SCAN_WIDTH}:-2,select='gte(scene,0)',metadata=print:file={out}", "-f", "null", "-"], timeout=120)
+                 f"scale={SCAN_WIDTH}:-2,select='gte(scene,0)',metadata=print:file={ffmpeg_filter_path(out)}", "-f", "null", "-"], timeout=120)
             with open(out, encoding="utf-8", errors="replace") as f:
                 text = f.read()
         except Exception:
