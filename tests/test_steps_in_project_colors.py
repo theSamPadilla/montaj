@@ -421,6 +421,69 @@ def test_a_package_does_not_wait_for_a_conversion_nobody_makes(project, encodes)
     assert job["result"]["read"] == [src] and notes == []
 
 
+# --------------------------------------------------------------------------- frames of the film
+
+LOOKS = [("sample_frame", {"at": 1}), ("contact_sheet", {"at": 1}), ("look", {"image": True}), ("place", {"at": "0"}), ("frame_broll", {})]
+AS_ASKED = [("sample_frame", {"at": 1, "raw": True}), ("sample_frame", {"at": 1, "scene": "s"}), ("sample_frame", {"at": 1, "prefer-proxy": True}),
+            ("contact_sheet", {"at": 1, "raw": True}), ("look", {})]
+
+
+def _noted(name: str, body: dict) -> str | None:
+    job, _ = _run(name, {"project": PID, **({"out": "sheet.jpg"} if name == "contact_sheet" else {}), **body})
+    assert job["status"] == "done", job
+    return job["result"].get("note")
+
+
+@pytest.mark.parametrize("name, body", LOOKS)
+def test_a_look_at_the_film_names_the_clips_it_shows_in_recorded_colors(project, encodes, name, body):  # noqa: F811
+    """It waits for no conversion. An SDR clip looks as in the film, and so does a converted one."""
+    clips = [{"id": n, "type": "video", "src": _clip(project, n)[0], "start": i, "end": i + 1}
+             for i, n in enumerate(["phone.mov", "screen.mp4", "phone.mov", "b.mov", "c.mov", "d.mov"])]
+    mark = {projects_mod.BACKGROUND_NORMALIZE_KEY: True}
+    _write(project, {}, [{**clip, **mark} for clip in clips])
+    assert _noted(name, body) == "Not converted yet, so shown in recorded HDR colors, paler than in the film: phone.mov, b.mov, c.mov and 1 more."
+    _write(project, mark, [{**clips[0], "src": _clip(project, "new.mov")[0]}, clips[1]])
+    assert _noted(name, body) == "Not converted yet, so shown in recorded HDR colors, paler than in the film: new.mov."
+    _write(project, {}, [{**clips[0], "src": _clip(project)[1]}, {**clips[3], **mark, "type": "audio"}])
+    assert _noted(name, body) is None
+    _write(project, {"colorSpace": "hdr_hlg", **mark}, clips)
+    assert _noted(name, body) is None and encodes.ran == []
+
+
+@pytest.mark.parametrize("name, body", AS_ASKED)
+def test_no_word_about_colors_where_none_is_needed(project, encodes, name, body):  # noqa: F811
+    """The clip as recorded was asked for, a scene without footage, or a preview copy, which has the film's colors."""
+    _owed(project)
+    assert _noted(name, body) is None
+
+
+def test_a_look_asks_only_about_the_clips_that_are_marked(project, encodes, monkeypatch):  # noqa: F811
+    """Not about hundreds of clips because one was added."""
+    src, _ = _clip(project)
+    clips = [{"id": str(i), "type": "video", "src": _clip(project, f"old-{i}.mov")[0], "start": i, "end": i + 1} for i in range(5)]
+    _write(project, {}, [*clips, {"id": "new", "type": "video", "src": src, "start": 5, "end": 6, projects_mod.BACKGROUND_NORMALIZE_KEY: True}])
+    asked, probe = [], nm.probe_video
+    monkeypatch.setattr(nm, "probe_video", lambda path: asked.append(path) or probe(path))
+    assert _noted("sample_frame", {"at": 1}).endswith("in the film: phone.mov.") and asked == [src]
+
+
+def test_a_clip_whose_conversion_failed_is_named_too_and_a_file_is_asked_once(project, encodes, monkeypatch):  # noqa: F811
+    src, out = _owed(project)
+    encodes.fails = [Path(out).name]
+    asked, probe = [], nm.probe_video
+    monkeypatch.setattr(nm, "probe_video", lambda path: asked.append(path) or probe(path))
+
+    async def run():
+        doc = json.loads((project / "project.json").read_text(encoding="utf-8"))
+        await projects_mod._ensure_background_normalize(PID, project, doc)
+        await _until(lambda: projects_mod._look_migration_worker is None)
+
+    _in_time(run())
+    assert projects_mod.BACKGROUND_NORMALIZE_KEY not in (project / "project.json").read_text(encoding="utf-8")
+    before = len(asked)
+    assert [_noted("sample_frame", {"at": at}) is None for at in (1, 2)] == [False, False] and len(asked) == before
+
+
 # --------------------------------------------------------------------------- stills
 
 SCENE = ("format=yuv444p,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,"

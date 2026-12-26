@@ -677,6 +677,8 @@ async def _execute_step(name: str, schema: dict, py_path: Path, body: dict, *, t
         pale = await _in_project_colors(name, body, named_refs, tell)
     elif name == "export_editor" and isinstance(body.get("project"), str):
         await _conversions_on_the_tracks(body["project"], tell)
+    elif name in _SHOWS_FRAMES:
+        pale = await asyncio.to_thread(_in_recorded_colors, name, body)
     cli_args = build_cli_args(schema, body)
     if timeout is None:
         timeout = _step_timeout(schema, body)
@@ -1036,6 +1038,23 @@ async def _in_project_colors(name: str, body: dict, refs: list, tell) -> list[st
         if clips and clips is not given:
             body[param] = clips[0]
     return pale
+
+
+# These show frames of the film for a look at it, and nothing of them is kept: they wait for no conversion.
+_SHOWS_FRAMES = frozenset({"sample_frame", "contact_sheet", "look", "place", "frame_broll"})
+
+
+def _in_recorded_colors(name: str, body: dict) -> list[str]:
+    """A sentence naming the HDR clips that a frame of the film shows in other colors than the film will have."""
+    from serve.routes import projects as projects_routes
+
+    # The clip as recorded was asked for, a scene without footage, or the preview copies, which have the film's colors.
+    if any(body.get(k) for k in ("raw", "scene", "prefer-proxy", "prefer_proxy")) \
+            or (name == "look" and not body.get("image")) or not isinstance(body.get("project"), str):
+        return []
+    clips = projects_routes.shown_in_recorded_colors(body["project"])
+    names = ", ".join(clips[:3]) + (f" and {len(clips) - 3} more" if len(clips) > 3 else "")
+    return [f"Not converted yet, so shown in recorded HDR colors, paler than in the film: {names}."] if clips else []
 
 
 async def _conversions_on_the_tracks(project_json: str, tell) -> None:

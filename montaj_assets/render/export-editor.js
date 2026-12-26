@@ -39,6 +39,7 @@ import { isMain as isMainModule } from './is-main.js'
 import { lowerPriority } from './load.js'
 import { buildNleTimeline } from './nle/timeline.js'
 import { probeSources } from './nle/probe.js'
+import { detectFromTransfer, isHdr } from './color-space.js'
 import { renderNleGraphics, removeNleScratch } from './nle/graphics.js'
 import { captionsToSrt } from './nle/srt.js'
 import { writeXmeml } from './nle/xmeml.js'
@@ -137,6 +138,10 @@ export async function exportForEditor({ projectPath, name, out, editor = 'premie
     const timeline = buildNleTimeline(renderResolved(project, projectDir), { projectDir })
     const sourcePaths = Object.keys(timeline.sources)
     const sourceProbes = await probeSources(sourcePaths)
+    // A clip that wasn't converted to the project's colors: the film shows it graded, the package holds it as it came.
+    const recorded = isHdr(timeline.colorSpace) ? [] : sourcePaths
+      .filter((p) => !sourceProbes[p].isStill && isHdr(detectFromTransfer(sourceProbes[p].colorTransfer)))
+      .map((p) => `${basename(p)} is HDR and in the package as recorded, so its colors differ from the film's`)
 
     // Footage and audio, copied beside the timeline so the package opens anywhere (App Store Resolve cannot read
     // ~/Montaj, only the folders it was handed).
@@ -198,7 +203,7 @@ export async function exportForEditor({ projectPath, name, out, editor = 'premie
       ...(isJsx ? { aep: built.aep } : {}),
       files: listFiles(finalDir),
       leftOut: built.leftOut,
-      warnings: [...new Set([...timeline.warnings, ...rendered.warnings, ...built.warnings, ...mediaCopies.warnings])],
+      warnings: [...new Set([...timeline.warnings, ...recorded, ...rendered.warnings, ...built.warnings, ...mediaCopies.warnings])],
       seconds: (Date.now() - startedAt) / 1000,
     }
   } catch (e) {

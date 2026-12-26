@@ -2995,6 +2995,27 @@ def _tracks_owe_conversions(project_json: str) -> bool:
         return False
 
 
+def shown_in_recorded_colors(project_json: str) -> list[str]:
+    """The HDR clips on an SDR project's tracks that aren't converted yet, by name: a frame sampled from the project
+    shows them in the colors they were recorded in. Asks about the clips that are marked, and those that were asked
+    about before (a failed conversion clears its mark); `_conversion_owed` keeps its answers, so a file is probed once."""
+    from lib.normalize import normalized_output_path
+    from lib.types.colorspace import is_hdr
+    try:
+        project = json.loads(Path(project_json).read_text(encoding="utf-8"))
+        space = _color_space_of(project)
+        every = (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True
+        marked = {item["src"] for item in _owed_clips(project)}
+        srcs = dict.fromkeys(item["src"] for items in track_items(project) for item in items or []
+                             if isinstance(item, dict) and item.get("type") == "video" and isinstance(item.get("src"), str))
+        return [] if is_hdr(space) else [
+            os.path.basename(src) for src in srcs
+            if (every or src in marked or (src, space) in _owed_answers)
+            and (_conversion_owed(src, space) or [None])[0] == normalized_output_path(src, space, tonemapped=True)]
+    except (OSError, ValueError):
+        return []
+
+
 async def _ensure_background_normalize(
     project_id: str,
     project_dir: Path,
