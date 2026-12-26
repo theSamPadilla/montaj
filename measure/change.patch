@@ -13,10 +13,10 @@ index d65e7c4a..dbc87463 100644
  
 diff --git a/montaj_assets/render/caption-sheet.js b/montaj_assets/render/caption-sheet.js
 new file mode 100644
-index 00000000..5dd32ee0
+index 00000000..21a5e358
 --- /dev/null
 +++ b/montaj_assets/render/caption-sheet.js
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,415 @@
 +/**
 + * Captions, many frames to a picture.
 + *
@@ -252,7 +252,8 @@ index 00000000..5dd32ee0
 + *     picture would share a layer.
 + *   - A word that pops in has the size it was placed at until Chrome has worked out its place (elementFromPoint() makes it do so),
 + *     then the size it was drawn at until it is drawn, then the size it has. Chrome skips that last step again, or draws it, as it
-+ *     did on the page: past the edge of the canvas it draws some it skips elsewhere.
++ *     did on the page: past the edge of the canvas it draws some it skips elsewhere. Without a strip it has that size at once: which rows
++ *     are drawn does not hang on it, and each step draws all the copies once more.
 + *   - What has faded (`fades`) is faded until then too. Chrome draws it as a group of its own, and does so at full opacity from then
 + *     on. In a group the place of a letter is worked out from another corner, so its last digit can come out differently, and with it
 + *     the quarter of a pixel the letter is drawn on. Not when the display's scale (`px`) is not the pictures': there every picture
@@ -282,8 +283,8 @@ index 00000000..5dd32ee0
 +    }
 +    sheet.append(box(`top:${i * strip}px;height:${strip || height}px;overflow:hidden`, ...(apart ? captions.map((c) => page(c)) : [page(...captions)])))
 +  })
-+  const words = [...sheet.querySelectorAll('[style*="scale("]')]
-+  const faded = px === devicePixelRatio ? [...sheet.querySelectorAll('[data-fades="yes"]')].filter(({ style }) => style.opacity === '1') : []
++  const words = strip ? [...sheet.querySelectorAll('[style*="scale("]')] : []
++  const faded = strip && px === devicePixelRatio ? [...sheet.querySelectorAll('[data-fades="yes"]')].filter(({ style }) => style.opacity === '1') : []
 +  const resize = (size) => words.forEach(({ style, dataset }) => { style.transform = `scale(${dataset[size]})` })
 +  const fade = (opacity) => faded.forEach(({ style }) => { style.opacity = opacity })
 +  resize('placed')
