@@ -14,7 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { persist-credentials: false, ref: 0ce654ad668f4443067ae196fc0e8e5228b1ec72 }
+        with: { persist-credentials: false, fetch-depth: 0, ref: ee7c6460a4b3c73ecaa691dc71ef17a26b3e6e81 }
+      - run: git -c user.name=measure -c user.email=measure@example.invalid merge -q --no-edit f8bbad2e076509fc1d6fa23e167ce86f0f4f9121
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -39,11 +40,14 @@ jobs:
       - run: npm ci
         working-directory: montaj_assets/render
       - run: sudo apt-get update && sudo apt-get install -y fonts-inter
+      # Beside Montaj's own folder, not in it: there it would come before the stand-ins the tests put on the PATH.
       - name: Whisper from the cache
         id: whisper
         uses: actions/cache@v4
         with:
-          path: ~/.local/share/montaj/models/whisper
+          path: |
+            ~/whisper
+            ~/.local/share/montaj/models/whisper
           key: whisper-1.9.4-${{ runner.os }}-${{ runner.arch }}
       - name: Install Whisper
         if: steps.whisper.outputs.cache-hit != 'true'
@@ -54,9 +58,10 @@ jobs:
           tar xzf whisper.tar.gz
           cmake -S whisper.cpp-1.9.4 -B whisper -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF
           cmake --build whisper --target whisper-cli -j 4
-          install -D whisper/bin/whisper-cli ~/.local/share/montaj/models/whisper/whisper-cli
+          install -D whisper/bin/whisper-cli ~/whisper/whisper-cli
           montaj models download base.en
           montaj models download large-v3-turbo-q5_0
+      - run: echo "$HOME/whisper" >> "$GITHUB_PATH"
       - name: Run tests (fast suite)
         run: pytest -m "not slow" --timeout=300 -rfE --durations=40
 
@@ -71,10 +76,12 @@ jobs:
         what: ['', 'tests/test_s*.py tests/test_[t-z]*.py']
     env:
       PYTHONUTF8: '1'
+      # Else serve starts its web dev server with `npm`, which Windows knows only as npm.cmd.
+      MONTAJ_HEADLESS: '1'
     steps:
       - uses: actions/checkout@v4
-        with: { persist-credentials: false, fetch-depth: 0, ref: 0ce654ad668f4443067ae196fc0e8e5228b1ec72 }
-      - run: git -c user.name=measure -c user.email=measure@example.invalid merge -q --no-edit 8d372973c70a58dd20f5b0a1ada6448e9b738998
+        with: { persist-credentials: false, fetch-depth: 0, ref: ee7c6460a4b3c73ecaa691dc71ef17a26b3e6e81 }
+      - run: git -c user.name=measure -c user.email=measure@example.invalid merge -q --no-edit f8bbad2e076509fc1d6fa23e167ce86f0f4f9121
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
