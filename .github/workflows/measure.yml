@@ -1,0 +1,53 @@
+# Throwaway: would a change from the converted copy to the clip as it came be seen inside a film? Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  PUPPETEER_SKIP_DOWNLOAD: '1'
+  MONTAJ_HEADLESS: '1'
+  FIRST: acc8140a
+  TODAY: 65b434a4565bcbb1e547c70ae12c3b556ab1575b
+  NOW: 948f7cbe78cddd96736a16ca8e331867044e5e90
+jobs:
+  soon:
+    name: ${{ matrix.part }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        part: [seam]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: now, fetch-depth: 0, ref: '${{ env.NOW }}' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '24' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - name: Dependencies
+        run: |
+          if [ "${{ matrix.part }}" = kinds ]; then unset PUPPETEER_SKIP_DOWNLOAD; fi
+          for t in now; do for d in overlay-runtime render; do (cd $t/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done; done & npm=$!
+          pip install -q -e "now[test]" "numpy>=1.24" psutil && pip uninstall -q -y montaj
+          python _m/measure/tools.py now
+          wait $npm
+      - name: Exports
+        run: |
+          export PATH="$(dirname "$MONTAJ_FFMPEG"):$PATH" MONTAJ_PYTHON=python
+          SEAM_PICTURES="$PWD/seam-${{ matrix.os }}" python _m/measure/seam.py now 3840x2160
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: 'seam-${{ matrix.os }}', path: 'seam-*.png' }
