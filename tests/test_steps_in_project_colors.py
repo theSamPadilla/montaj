@@ -10,6 +10,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -17,7 +19,7 @@ import pytest
 import lib.normalize as nm
 import serve.routes.projects as projects_mod
 from lib.disk_space import DiskFull
-from serve.jobs import _STEP_JOBS, get_job
+from serve.jobs import _STEP_JOBS, get_job, set_done
 from serve.routes import steps as steps_mod
 from tests.test_background_normalize import _clean_state                              # noqa: F401  (autouse there, used here)
 from tests.test_one_conversion_at_a_time import HLG, HOLDER, REPO_ROOT, _temp, encodes  # noqa: F401
@@ -79,8 +81,39 @@ async def _polled(name: str, body: dict, meanwhile=None) -> tuple[dict, list[str
     return job, notes
 
 
+def _in_time(work):
+    """A wait that never ends fails the test, and doesn't hang it."""
+    return asyncio.run(asyncio.wait_for(work, 90))
+
+
 def _run(name: str, body: dict, meanwhile=None) -> tuple[dict, list[str]]:
-    return asyncio.run(_polled(name, body, meanwhile))
+    return _in_time(_polled(name, body, meanwhile))
+
+
+@pytest.fixture
+def held(encodes, monkeypatch):  # noqa: F811
+    """The conversions stand still until `held.go` is set; `held.begun` says which began, and at which priority."""
+    class Held:
+        go, begun = threading.Event(), []
+
+    def encode(cmd, tmp, out, *, priority=None, **kw):
+        Held.begun.append((Path(out).name.partition("_normalized_")[0], "before the steps" if priority is None else "behind them"))
+        assert Held.go.wait(80)
+        encodes(cmd, tmp, out, **kw)
+
+    encodes.seconds = 0.02
+    monkeypatch.setattr(nm, "_run_atomic_encode", encode)
+    yield Held
+    Held.go.set()
+
+
+async def _until(true) -> None:
+    while not true():
+        await asyncio.sleep(0.02)
+
+
+def _in_the_background(src: str) -> projects_mod._LookMigrationUnit:
+    return projects_mod._LookMigrationUnit("normalize", src, nm.normalized_output_path(src, "sdr_bt709", tonemapped=True), "sdr_bt709")
 
 
 def test_a_cut_out_is_made_from_the_file_that_is_there(project, encodes):  # noqa: F811
@@ -169,11 +202,47 @@ def test_nothing_is_converted_when_nothing_is_owed(project, encodes, tmp_path, c
     assert notes == [] and encodes.ran == []
 
 
-def test_a_clip_outside_the_folder_goes_by_the_project_the_step_names(project, encodes, tmp_path):  # noqa: F811
+def test_a_clip_of_another_project_is_converted_beside_it_for_the_one_the_step_names(project, encodes):  # noqa: F811
+    other = project.parent / "other" / "camera"
+    other.mkdir(parents=True)
+    _write(other.parent, {"colorSpace": "hdr_hlg"})
+    src, out = _clip(other)
+    job, _ = _run("remove_bg", {"input": src, "out": str(project / "cut.mov"), "_project": str(project)})
+    assert job["result"]["read"] == [out] and "note" not in job["result"]
+
+
+def test_a_linked_clip_is_converted_beside_its_link(project, encodes, tmp_path):  # noqa: F811
+    (tmp_path / "card").mkdir()
+    real, _ = _clip(tmp_path / "card")
+    try:
+        os.symlink(real, project / "clip-1.mov")
+    except OSError:
+        pytest.skip("this computer allows no links")
+    job, _ = _run("remove_bg", {"input": str(project / "clip-1.mov")})
+    assert job["result"]["read"] == [nm.normalized_output_path(str(project / "clip-1.mov"), "sdr_bt709", tonemapped=True)]
+    assert os.listdir(tmp_path / "card") == ["phone.mov"]
+
+
+def test_a_clip_of_no_project_is_left_as_it_is_and_nothing_is_written_beside_it(project, encodes, tmp_path):  # noqa: F811
     (tmp_path / "Videos").mkdir()
-    src, out = _clip(tmp_path / "Videos")
+    src, _ = _clip(tmp_path / "Videos")
     job, _ = _run("remove_bg", {"input": src, "out": str(project / "cut.mov"), "_project": PID})
-    assert job["result"]["read"] == [out]
+    assert job["result"]["read"] == [src] and encodes.ran == [] and os.listdir(tmp_path / "Videos") == ["phone.mov"]
+    assert job["result"]["note"].endswith("look pale in the film: it isn't in a project's folder")
+
+
+def test_a_clip_never_gets_the_converted_file_of_another_one_of_its_name(project, encodes):  # noqa: F811
+    """`phone.mov` and `phone.MP4` are converted to one file."""
+    (src, out), (other, _) = _clip(project), _clip(project, "phone.MP4")
+    for there_already in (False, True):
+        if there_already:
+            Path(out).write_bytes(b"which one's?")
+        job, _ = _run("remove_bg", {"input": src})
+        assert job["result"]["read"] == [src] and encodes.ran == []
+        assert job["result"]["note"].endswith("look pale in the film: another video beside it has the same name")
+    os.unlink(other)
+    job, _ = _run("remove_bg", {"input": src})
+    assert job["result"]["read"] == [out] and "note" not in job["result"]
 
 
 def test_every_way_to_name_the_clips(project, encodes):  # noqa: F811
@@ -194,8 +263,97 @@ def test_two_steps_on_one_clip_convert_it_once(project, encodes):  # noqa: F811
     async def both():
         return await asyncio.gather(_polled("remove_bg", {"input": src}), _polled("remove_bg", {"input": src}))
 
-    assert [job["result"]["read"] for job, _ in asyncio.run(both())] == [[out]] * 2
+    assert [job["result"]["read"] for job, _ in _in_time(both())] == [[out]] * 2
     assert encodes.ran == [Path(out).name]
+
+
+def test_many_cut_outs_are_converted_one_by_one_and_their_wait_holds_no_thread(project, held, encodes):  # noqa: F811
+    """serve has few threads on a computer with few processors, and the project list and every save go through them."""
+    clips = [_clip(project, f"take-{i}.mov") for i in range(14)]
+
+    async def run():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
+        steps = [asyncio.create_task(_polled("remove_bg", {"input": src})) for src, _ in clips]
+        await _until(lambda: held.begun and sum(1 for job in _STEP_JOBS.values() if job.get("note")) == 14)
+        await asyncio.sleep(0.3)
+        assert len(held.begun) == 1
+        await asyncio.wait_for(asyncio.to_thread(os.listdir, project), 20)
+        held.go.set()
+        return await asyncio.gather(*steps)
+
+    assert [job["result"]["read"] for job, _ in _in_time(run())] == [[out] for _, out in clips]
+    assert encodes.most == 1 and sorted(held.begun) == sorted((f"take-{i}", "before the steps") for i in range(14))
+
+
+def test_the_clip_a_step_waits_for_is_the_next_one(project, held, monkeypatch):
+    """Before the conversions nobody waits for, also when it is one of them, and beside a preview that is being made."""
+    previews = asyncio.Event()
+
+    async def preview(job_id, src, *, out, tonemap=None):
+        await previews.wait()
+        set_done(job_id, {"path": out, "skipped": False})
+
+    monkeypatch.setattr(steps_mod, "run_proxy_job", preview)
+    a, b, c, d = (_clip(project, f"{name}.mov")[0] for name in "abcd")
+
+    async def run():
+        for unit in (projects_mod._LookMigrationUnit("proxy", a, a + ".preview", "sdr_bt709"), *map(_in_the_background, (a, b, c))):
+            projects_mod._look_migration_enqueue(unit)
+        await asyncio.sleep(0.1)
+        assert held.begun == [], "a conversion nobody waits for comes after the previews"
+        first = asyncio.create_task(_polled("remove_bg", {"input": c}))
+        await _until(lambda: held.begun)
+        second = asyncio.create_task(_polled("remove_bg", {"input": d}))
+        await _until(lambda: any("c.mov" in (job.get("note") or "") and "d.mov" in job["note"] for job in _STEP_JOBS.values()))
+        previews.set()
+        held.go.set()
+        notes = [(await step)[1][0] for step in (first, second)]
+        await _until(lambda: projects_mod._look_migration_worker is None)
+        return notes
+
+    assert _in_time(run()) == ["c.mov is converted to the project's colors first.",
+                               "d.mov is converted to the project's colors first, as soon as c.mov is."]
+    assert held.begun == [("c", "before the steps"), ("d", "before the steps"), ("a", "behind them"), ("b", "behind them")]
+
+
+def test_a_converted_file_that_an_export_makes_ends_the_wait_in_the_queue(project, held):
+    (src, out), (long, _) = _clip(project), _clip(project, "long.mov")
+
+    async def run():
+        projects_mod._look_migration_enqueue(_in_the_background(long))
+        await _until(lambda: held.begun)
+
+        async def export():
+            Path(out).write_bytes(b"the export's")
+
+        job, _ = await _polled("remove_bg", {"input": src}, export)
+        assert held.begun == [("long", "behind them")] and not held.go.is_set()
+        held.go.set()
+        await _until(lambda: projects_mod._look_migration_worker is None)
+        return job
+
+    assert _in_time(run())["result"]["read"] == [out]
+    assert Path(out).read_bytes() == b"the export's" and len(held.begun) == 1
+
+
+@pytest.mark.parametrize("before_it", [[], ["long.mov"]])
+def test_no_step_waits_for_a_queue_that_has_stopped(project, held, before_it):
+    src, _ = _clip(project)
+
+    async def run():
+        for name in before_it:
+            projects_mod._look_migration_enqueue(_in_the_background(_clip(project, name)[0]))
+
+        async def stop():
+            await _until(lambda: held.begun)
+            projects_mod._look_migration_worker.cancel()
+
+        job, _ = await _polled("remove_bg", {"input": src}, stop)
+        held.go.set()
+        return job["result"]
+
+    result = _in_time(run())
+    assert result["read"] == [src] and result["note"].endswith("look pale in the film: its conversion was stopped")
 
 
 def test_a_project_made_with_the_clip(project, encodes):  # noqa: F811
@@ -211,7 +369,7 @@ def test_a_project_made_with_the_clip(project, encodes):  # noqa: F811
             await asyncio.sleep(0.02)
         return answer
 
-    job, _ = asyncio.run(run())
+    job, _ = _in_time(run())
     assert job["result"]["read"] == [out] and encodes.ran == [Path(out).name]
     assert json.loads((project / "project.json").read_text(encoding="utf-8"))["tracks"][0]["items"][0]["src"] == out
 
@@ -244,7 +402,7 @@ def test_a_package_holds_the_converted_clips(project, encodes, by):  # noqa: F81
         assert projects_mod._look_migration_worker is not None
         return await _polled("export_editor", {"project": PID, "editor": "premiere"})
 
-    job, notes = asyncio.run(run())
+    job, notes = _in_time(run())
     assert job["result"]["read"] == [out] and encodes.ran == [Path(out).name]
     assert notes == ["The project's clips are converted to its colors first."]
 

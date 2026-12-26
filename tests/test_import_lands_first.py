@@ -449,7 +449,7 @@ def test_a_project_deleted_meanwhile_does_not_come_back(project, encodes, ingest
     from serve.jobs import set_done
     started = []
 
-    async def convert(job_id, src, color_space, *, out=None):
+    async def convert(job_id, src, color_space, *, out=None, wanted=False):
         started.append(src)
         await encodes.gate.wait()
         set_done(job_id, {"path": out, "skipped": False})       # even one that ended well

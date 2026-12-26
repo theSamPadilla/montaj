@@ -972,21 +972,6 @@ def _behind_the_steps(cmd: list[str]) -> tuple[list[str], dict]:
     return _low_priority(cmd, 19)
 
 
-async def _converted(input_path: str, color_space: str, out: str | None, priority=None, check=None) -> dict:
-    """`_normalize_sync` off the event loop, once for all who want `out`: whoever comes second waits for the first
-    (lib/normalize.py `_only_conversion`), here and not in the thread, so that serve can stop. `check(input_path, out)`
-    is called before one is started."""
-    from lib.normalize import as_new_as, being_converted
-    while out and being_converted(out):
-        await asyncio.sleep(1)
-    if out and as_new_as(out, input_path):
-        return {"path": out, "skipped": False}
-    if check is not None:
-        await asyncio.to_thread(check, input_path, out)
-    async with heavy_slot("normalize"):  # §683: a background re-encode waits out playback
-        return await asyncio.to_thread(_normalize_sync, input_path, color_space, out, priority)
-
-
 # A clip can be used at once, while its conversion to the project's color space is still to come or running. What these
 # steps make of its picture stays in the film and says nothing of its colors, so they read the converted file. The
 # params that name clips:
@@ -996,7 +981,9 @@ _KEEPS_THE_PICTURE = {"remove_bg": ("input", "inputs"), "kinovi_generate": ("ref
 def _hdr_clip_owed(path: str, refs: list) -> "tuple[str, str] | None":
     """(color space, file) of the conversion that the HDR clip at `path` owes its project: the one a step names in
     `refs`, else the one whose folder it is in. None when it can be read as it is, and in a project that converts
-    nothing ahead of an export (`normalize: lazy`). Probes the file: call it off the event loop."""
+    nothing ahead of an export (`normalize: lazy`). LookupError, with the reason, when no converted file is surely this
+    clip's own. Probes the file: call it off the event loop."""
+    from lib.converted import stem_is_taken
     from lib.normalize import probe_video
     from lib.slide_text import IMAGE_EXTS
     from lib.types.colorspace import detect_from_transfer, is_hdr
@@ -1005,23 +992,29 @@ def _hdr_clip_owed(path: str, refs: list) -> "tuple[str, str] | None":
     if not os.path.isfile(path) or path.lower().endswith(IMAGE_EXTS):
         return None
     try:
-        folder = next((n[1] for n in map(_named_project, refs) if n is not None and n[1] is not None), None) \
-            or (save_guard.project_folder_of_path(path) or [None])[-1]
+        own = save_guard.project_folder_of_path(os.path.dirname(path), folder=True)      # of a linked clip, the link's
+        folder = next((n[1] for n in map(_named_project, refs) if n is not None and n[1] is not None), None) or (own or [None])[-1]
         if folder is None:
             return None
         project = json.loads((Path(folder) / "project.json").read_text(encoding="utf-8"))
         info = probe_video(path) if (project.get("settings") or {}).get("normalize") != "lazy" else None
         now, wanted = detect_from_transfer((info or {}).get("color_transfer")), projects_routes._color_space_of(project)
         owed = projects_routes._conversion_owed(path, wanted, info) if is_hdr(now) and now != wanted else None
-        return (wanted, owed[0]) if owed else None
     except (Exception, SystemExit):
         return None
+    if owed is None:
+        return None
+    if own is None:
+        raise LookupError("it isn't in a project's folder")
+    if stem_is_taken(*os.path.split(path), in_place=True):      # a.mov and a.mp4 are converted to one file
+        raise LookupError("another video beside it has the same name")
+    return wanted, owed[0]
 
 
 async def _in_project_colors(name: str, body: dict, refs: list, tell) -> list[str]:
-    """Give a step that keeps the picture of a clip the clip's converted file: the one that is there, the one being
-    made, or one made now, as an export does. Returns a sentence for each clip that can't be converted: the step
-    reads that one as it came."""
+    """Give a step that keeps the picture of a clip the clip's converted file: the one that is there, or the one that
+    it waits for (`converted_for_a_step`). Returns a sentence for each clip without one: the step reads that one as it
+    came."""
     from serve.routes import projects as projects_routes
 
     pale = []
@@ -1030,16 +1023,14 @@ async def _in_project_colors(name: str, body: dict, refs: list, tell) -> list[st
         clips = given if isinstance(given, list) else [given] if given else []
         for i, path in enumerate(clips):
             path = os.path.join(str(resolve_workspace()), str(path))      # the step's cwd
-            owed = await asyncio.to_thread(_hdr_clip_owed, path, refs)
-            if owed is None:
-                continue
             clip = os.path.basename(path)
-            tell(f"{clip} is converted to the project's colors first.")
             try:
-                clips[i] = (await _converted(path, *owed, check=projects_routes._check_room_to_convert))["path"]
-            except Exception as e:
-                detail = getattr(e, "detail", None)
-                why = detail.get("message") if isinstance(detail, dict) else str(e)
+                owed = await asyncio.to_thread(_hdr_clip_owed, path, refs)
+                if owed is not None:
+                    clips[i] = await projects_routes.converted_for_a_step(
+                        path, owed[1], owed[0], lambda other: tell(f"{clip} is converted to the project's colors first"
+                                                                   f"{f', as soon as {other} is' if other else ''}."))
+            except (LookupError, RuntimeError) as why:
                 pale.append(f"{clip} was read in its own HDR colors, which look pale in the film: {why}")
             tell(None)
         if clips and clips is not given:
@@ -1061,7 +1052,8 @@ async def _conversions_on_the_tracks(project_json: str, tell) -> None:
     tell(None)
 
 
-async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, out: str | None = None) -> None:
+async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, out: str | None = None,
+                            wanted: bool = False) -> None:
     """Background driver for a master re-encode: run `_normalize_sync` off the
     event loop and record its result/error on `job_id` — the same job shape
     `_run_proxy_to_job` produces (`{"path": ..., "skipped": ...}`).
@@ -1071,9 +1063,22 @@ async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, o
     migration (serve/routes/projects.py) can't block a GET on a multi-minute
     ffmpeg run, so it schedules this wrapper instead — same registry, same
     GET /api/steps/jobs/{job_id} polling surface as every other async step.
+
+    An export may be making the same file (lib/normalize.py `_only_conversion`):
+    then this waits for it, here and not in the thread, so that serve can stop.
+    One that somebody waits for (`wanted`) isn't put behind the steps.
     """
+    from lib.normalize import as_new_as, being_converted
     try:
-        set_done(job_id, await _converted(input_path, color_space, out, _behind_the_steps))
+        while out and being_converted(out):
+            await asyncio.sleep(1)
+        if out and as_new_as(out, input_path):
+            set_done(job_id, {"path": out, "skipped": False})
+            return
+        async with heavy_slot("normalize"):  # §683: a background re-encode waits out playback
+            result = await asyncio.to_thread(_normalize_sync, input_path, color_space, out,
+                                             None if wanted else _behind_the_steps)
+        set_done(job_id, result)
     except HTTPException as e:
         set_error(job_id, e.detail)
     except Exception as e:

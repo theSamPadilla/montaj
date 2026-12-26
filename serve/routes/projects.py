@@ -2150,7 +2150,7 @@ class _LookMigrationUnit:
     workflow fans N child projects out over one shared lazy source, so opening
     all N asks for the same proxy path.
     """
-    __slots__ = ("kind", "src", "out", "color_space", "sdr_stretch", "targets", "job_id", "no_room")
+    __slots__ = ("kind", "src", "out", "color_space", "sdr_stretch", "targets", "job_id", "no_room", "wanted")
 
     def __init__(self, kind: str, src: str, out: str, color_space: str,
                  *, sdr_stretch: bool = False) -> None:
@@ -2164,6 +2164,7 @@ class _LookMigrationUnit:
         self.targets: list[tuple] = []
         self.job_id: str | None = None
         self.no_room = False              # not made because the disk had no room for it
+        self.wanted = False               # a step waits for it (`converted_for_a_step`)
 
 
 # Pending units (FIFO) and the ones currently encoding. Together these are the
@@ -2179,7 +2180,8 @@ class _LookMigrationUnit:
 # starts once no preview is waiting, one at a time, and a preview that is asked
 # for while it runs is encoded beside it (`_look_migration_converting`): a short
 # clip added behind a long one is not left without a picture until the long
-# one is converted.
+# one is converted. A conversion that a step waits for (`converted_for_a_step`)
+# is the next one, and waits for no preview.
 _look_migration_queue: list[_LookMigrationUnit] = []
 _look_migration_current: _LookMigrationUnit | None = None
 _look_migration_converting: _LookMigrationUnit | None = None
@@ -2200,8 +2202,13 @@ def _look_migration_pending(kind: str, out: str) -> _LookMigrationUnit | None:
 
 def _look_migration_enqueue(unit: _LookMigrationUnit) -> None:
     """Queue `unit` and make sure a worker is draining."""
-    global _look_migration_worker
     _look_migration_queue.append(unit)
+    _look_migration_wake()
+
+
+def _look_migration_wake() -> None:
+    """Have a worker look at the queue now."""
+    global _look_migration_worker
     if _look_migration_worker is None or _look_migration_worker.done():
         _look_migration_worker = asyncio.create_task(_look_migration_drain())
     elif _look_migration_news is not None:
@@ -2294,35 +2301,72 @@ async def _locked_writeback(project_paths, fn):
 
 async def _look_migration_drain() -> None:
     """Run the queued encodes, writing each result back into project.json as it
-    lands: previews one at a time, and a conversion when no preview is waiting,
-    also one at a time, with later previews beside it. Ends once both are done."""
+    lands: previews one at a time, and a conversion when there is no preview to
+    make or a step waits for it, also one at a time, with later previews beside
+    it. Ends once both are done."""
     global _look_migration_current, _look_migration_converting, _look_migration_worker, _look_migration_news
     _look_migration_news = news = asyncio.Event()
     converting: "asyncio.Task | None" = None
+    previewing: "asyncio.Task | None" = None
     try:
-        while _look_migration_queue or converting is not None:
+        while _look_migration_queue or converting is not None or previewing is not None:
             preview = next((u for u in _look_migration_queue if u.kind == "proxy"), None)
-            if preview is not None:
+            wanted = next((u for u in _look_migration_queue if u.wanted), None)
+            if preview is not None and previewing is None:
                 _look_migration_queue.remove(preview)
                 _look_migration_current = preview
-                await _finish_look_migration_unit(preview)
-            elif converting is None:
-                _look_migration_converting = _look_migration_queue.pop(0)
+                previewing = asyncio.create_task(_finish_look_migration_unit(preview))
+            elif converting is None and (wanted is not None or previewing is None):
+                _look_migration_converting = wanted or _look_migration_queue[0]
+                _look_migration_queue.remove(_look_migration_converting)
                 converting = asyncio.create_task(_finish_look_migration_unit(_look_migration_converting))
             else:
                 news.clear()
                 queued = asyncio.ensure_future(news.wait())
                 try:
-                    await asyncio.wait({converting, queued}, return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait({queued, *filter(None, (converting, previewing))},
+                                       return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     queued.cancel()
             if converting is not None and converting.done():
                 converting = None
+            if previewing is not None and previewing.done():
+                previewing = None
     finally:
         _look_migration_worker = None
         if converting is not None:
             converting.cancel()
             _look_migration_converting = None
+        if previewing is not None:
+            previewing.cancel()
+            _look_migration_current = None
+
+
+async def converted_for_a_step(src: str, out: str, color_space: str, tell) -> str:
+    """The converted file of the clip `src`, for a step that can't start without it: `out`, there already, or made in
+    the queue, one after another like every conversion, but before those that nobody waits for. Any number of steps can
+    wait: they do it on the event loop, in no thread. `tell` gets the name of another clip while that one is converted
+    first, else None. Raises RuntimeError with the reason when there is no converted file at the end."""
+    if _is_fresh(out, src):
+        return out
+    unit = _look_migration_pending("normalize", out)
+    if unit is None:
+        unit = _LookMigrationUnit("normalize", src, out, color_space)
+        _look_migration_queue.append(unit)
+    unit.wanted = True
+    _look_migration_wake()
+    # An export may make the file meanwhile, and a queue that serve stopped goes nowhere.
+    while unit in _look_migration_units() and _look_migration_worker is not None and not _is_fresh(out, src):
+        first = _look_migration_converting
+        tell(None if first in (None, unit) else os.path.basename(first.src))
+        await asyncio.sleep(0.5)
+    job = get_job(unit.job_id) or {}
+    if job.get("status") == "done":
+        return job["result"]["path"]
+    if _is_fresh(out, src):
+        return out
+    error = job.get("error")
+    raise RuntimeError((error.get("message") if isinstance(error, dict) else error) or "its conversion was stopped")
 
 
 async def _finish_look_migration_unit(unit: _LookMigrationUnit) -> None:
@@ -2435,7 +2479,7 @@ async def _run_look_migration_unit(unit: _LookMigrationUnit) -> str | None:
     else:
         try:
             await asyncio.to_thread(_check_room_to_convert, unit.src, unit.out)
-            await run_normalize_job(unit.job_id, unit.src, unit.color_space, out=unit.out)
+            await run_normalize_job(unit.job_id, unit.src, unit.color_space, out=unit.out, wanted=unit.wanted)
         except DiskFull as full:
             set_error(unit.job_id, full.detail())
 

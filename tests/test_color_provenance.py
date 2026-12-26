@@ -662,7 +662,7 @@ def serve_state(monkeypatch):
         Path(out).write_bytes(b"proxy")
         set_done(job_id, {"path": out, "skipped": False})
 
-    async def _fake_normalize(job_id, input_path, color_space, *, out=None):
+    async def _fake_normalize(job_id, input_path, color_space, *, out=None, wanted=False):
         rec["normalize"].append((input_path, out))
         Path(out).write_bytes(b"converted")
         set_done(job_id, {"path": out, "skipped": False})
