@@ -13,10 +13,10 @@ index d65e7c4a..dbc87463 100644
  
 diff --git a/montaj_assets/render/caption-sheet.js b/montaj_assets/render/caption-sheet.js
 new file mode 100644
-index 00000000..e643b9f9
+index 00000000..27e92ec9
 --- /dev/null
 +++ b/montaj_assets/render/caption-sheet.js
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,408 @@
 +/**
 + * Captions, many frames to a picture.
 + *
@@ -235,10 +235,10 @@ index 00000000..e643b9f9
 +
 +/**
 + * In the page: shows `copies` number `from` to `to` in place of the captions. With a `strip`, one under the other, each cut to the
-+ * strip of the canvas that starts at `top`; without, over each other where they are. Returns, for each word one can see and what else is
-+ * drawn by itself (phrase's rule), where something must be drawn: the lower half of its box, but for a quarter at each side, where the
-+ * shadow of its neighbour may lie. What draws nothing is left out: blank text, a word that is not there yet (hidden, or no larger than 2
-+ * pixels), and whatever has faded to less than a twentieth. Null when it shows no caption.
++ * strip of the canvas that starts at `top`; without, over each other where they are. Returns, for each line of each text one can see and
++ * for what else is drawn by itself (phrase's rule), where something must be drawn: the lower half of its box, but for a quarter at each
++ * side, where the shadow of its neighbour may lie. What draws nothing is left out: blank text, a word that is not there yet (hidden, or
++ * no larger than 2 pixels), and whatever has faded to less than a twentieth. Null when it shows no caption.
 + *
 + * A copy must come out as the page draws its frame, pixel for pixel. Chrome draws a page in layers and a layer in tiles, and how
 + * the edge of a box or a shadow comes out depends on where it lies in its layer. So a copy gets the layers the page has:
@@ -304,8 +304,13 @@ index 00000000..e643b9f9
 +    if (node.firstChild || node.data?.trim() === '') continue
 +    let seen = 1
 +    for (let el = node.data ? node.parentElement : node; el !== sheet; el = el.parentElement) seen *= el.style.visibility === 'hidden' ? 0 : el.style.opacity || 1
++    if (seen < 0.05) continue
 +    range.selectNode(node)
-+    if (seen >= 0.05) for (const { left, top, width, height } of range.getClientRects()) if (width > 2 && height > 2) places.push([top + height / 2, top + height, left + width / 4, left + width * 3 / 4])
++    // A line written in two directions has a box for each part, and one can be a space.
++    for (const line of Object.values(Object.groupBy(range.getClientRects(), ({ top }) => top))) {
++      const left = Math.min(...line.map((part) => part.left)), width = Math.max(...line.map((part) => part.right)) - left, { top, height } = line[0]
++      if (width > 2 && height > 2) places.push([top + height / 2, top + height, left + width / 4, left + width * 3 / 4])
++    }
 +  }
 +  return sheet.childElementCount ? places : null
 +}
@@ -623,10 +628,10 @@ index c6c6d513..cee82e8b 100644
  
 diff --git a/montaj_assets/render/test/caption-sheet.integration.test.mjs b/montaj_assets/render/test/caption-sheet.integration.test.mjs
 new file mode 100644
-index 00000000..f28ef1be
+index 00000000..a75a8405
 --- /dev/null
 +++ b/montaj_assets/render/test/caption-sheet.integration.test.mjs
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,516 @@
 +// Captions, many frames to a picture (caption-sheet.js), through the real path: a worker Chrome, the real bundle of each built-in
 +// style, renderChunk and its ffmpeg. The same chunk captured one frame to a picture is what it is held to, by framemd5 over the
 +// packets: each frame's bytes, size, timestamp and duration, so the frame count and the order too.
@@ -637,7 +642,7 @@ index 00000000..f28ef1be
 +// different. A copy on a sheet has nothing before it.
 +//
 +// The canvas is half of 1080x1920 with fonts to match, and the captions are made up to hold what could tell the two apart:
-+// captions moved aside, two at once, a translation under one, an emoji, right-to-left words, gaps.
++// captions moved aside, two at once, a translation under one, an emoji, right-to-left words, one without text, gaps.
 +// The first is there at frame 0, where every page starts, whatever its chunk; and a font first used by the third loads while the
 +// second is on screen. Both decide where a plate measures its text. The second lies a hair off the middle between two pixel
 +// rows (112.50002 pixels up at scale 1, 224.50002 at scale 2): when its last digits are lost, it falls to the other side.
@@ -669,10 +674,13 @@ index 00000000..f28ef1be
 +  })
 +  return { id, start, end: words.at(-1).end, text, words, ...extra }
 +}
++/** A caption with nothing to draw but what a style puts behind it. */
++const blank = (start, end) => ({ id: 'z', start, end, text: ' ', words: [{ word: ' ', start, end: (start + end) / 2 }, { word: '', start: (start + end) / 2, end }] })
 +const captions = (captureScale) => [
 +  caption('a', 0, 'the garden opens'),
 +  caption('b', 0.57, 'moved to the side', { offsetX: 6.3, offsetY: captureScale === 2 ? -11.692709 : -11.718752 }),
 +  caption('c', 0.73, 'two at once', { lane: 1, offsetX: -3.2, offsetY: 4.45, fontSize: 23, fontFamily: 'Oswald', fontWeight: 400 }),
++  blank(1.1, 1.2),
 +  caption('d', 1.2, 'a party \u{1F389} tonight', { color: '#7dd3fc' }),
 +  { id: 'd2', start: 1.2, end: 1.6, lang: 'es', translationOf: ['d'], text: 'una fiesta esta noche' },
 +  caption('e', 1.8, '\u05D4\u05D2\u05DF \u05E0\u05E4\u05EA\u05D7', { offsetY: -6.51 }),
@@ -998,47 +1006,48 @@ index 00000000..f28ef1be
 +}, what)
 +
 +// The first pictures find the strip that every frame of the chunk is cut to, until two are the same; then come the sheets. The first caption
-+// has a rule over it. The second, a translation by itself, has none and lies higher. Between the two there is nothing for a while.
++// has a rule over it. The second, a translation by itself, has none and lies higher. After each there is nothing for a while.
 +test('a picture that lacks something: the chunk is captured one by one, unless the next picture of the strip has it', { timeout: 300_000 }, async (t) => {
-+  const segments = [caption('a', 0, 'the garden opens'), { id: 'b', start: 1, end: 1.3, lang: 'es', translationOf: ['z'], text: 'arriba', offsetY: -12.3 }]
-+  const job = await captionJob(t, 'phrase', { segments, frames: 40 }), today = await oneByOne(job), anew = await oneByOne(job, wholeTiles)
++  const first = caption('a', 0, 'the garden opens'), second = { id: 'b', start: 1, end: 1.3, lang: 'es', translationOf: ['z'], text: 'arriba', offsetY: -12.3 }
 +  const all = { parts: '*' }, wrong = /: one frame to a picture \(a picture does not show what the page does\)\n/, past = /: one frame to a picture \(the captions reach past their strip\)\n/
-+  for (const [what, lost, way] of [
-+    ['the first picture of the strip is empty', ({ n }) => n === 1 && all],
-+    ['all pictures of the strip are', ({ strip }) => strip && all, wrong],
-+    ['they lack the second caption', ({ strip }) => strip && { parts: '[data-caption-id="b"]' }, wrong],
-+    ['they lack the rule', ({ strip }) => strip && { parts: 'div:empty' }, wrong],
-+    ['they lack the upper part of the highest letters', ({ strip }) => strip && { above: 0.4 }, past],
-+    ['they lack the lower part of the lowest letters', ({ strip }) => strip && { below: 0.65 }, past],
-+    ['no two of them are the same', ({ n }) => ({ parts: '[data-caption-id]', faded: 1 - n / 50 }), /: one frame to a picture \(a picture never came out the same twice\)\n/],
-+    ['a sheet ends just above the middle of its last line', ({ sheet }) => sheet === 2 && { below: 0.4 }, wrong],
-+    ['a sheet lacks one word of a line', ({ sheet }) => sheet === 2 && { parts: 'span:nth-of-type(2)' }, wrong],
-+    ['a sheet of frames without a caption has something on it', () => ({ more: true }), wrong],
-+  ]) await t.test(what, async () => {
-+    let sheet = 0
-+    const sheets = await chunk(worker, job, async (n, page) => {
-+      const strip = await page.evaluate((h) => document.querySelector('#caption-sheet > div')?.style.height === `${h}px`, H)
-+      if (!strip) sheet++
-+      const it = lost({ n, strip, sheet })
-+      if (it) await lose(page, it)
++  for (const [segments, frames, cases] of [
++    [[first, second], 40, [
++      ['the first picture of the strip is empty', ({ n }) => n === 1 && all],
++      ['all pictures of the strip are', ({ strip }) => strip && all, wrong],
++      ['they lack the second caption', ({ strip }) => strip && { parts: '[data-caption-id="b"]' }, wrong],
++      ['they lack the upper part of the highest letters', ({ strip }) => strip && { above: 0.4 }, past],
++      ['they lack the lower part of the lowest letters', ({ strip }) => strip && { below: 0.65 }, past],
++      ['no two of them are the same', ({ n }) => ({ parts: '[data-caption-id]', faded: 1 - n / 50 }), /: one frame to a picture \(a picture never came out the same twice\)\n/],
++      ['a sheet ends just above the middle of its last line', ({ sheet }) => sheet === 2 && { below: 0.4 }, wrong],
++      ['a sheet of frames without a caption has something on it', () => ({ more: true }), wrong],
++    ]],
++    [[first], 16, [
++      ['the pictures of the strip lack the rule', ({ strip }) => strip && { parts: 'div:empty' }, wrong],
++      ['a sheet lacks one word of a line', ({ sheet }) => sheet === 2 && { parts: 'span:nth-of-type(2)' }, wrong],
++    ]],
++  ]) {
++    const job = await captionJob(t, 'phrase', { segments, frames }), today = await oneByOne(job), anew = await oneByOne(job, wholeTiles)
++    for (const [what, lost, way] of cases) await t.test(what, async () => {
++      let sheet = 0
++      const sheets = await chunk(worker, job, async (n, page) => {
++        const strip = await page.evaluate((h) => document.querySelector('#caption-sheet > div')?.style.height === `${h}px`, H)
++        if (!strip) sheet++
++        const it = lost({ n, strip, sheet })
++        if (it) await lose(page, it)
++      })
++      same(sheets, way ? today : anew, what)
++      if (way) assert.match(sheets.log, way)
++      else onSheets(sheets)
++      assert.deepEqual([sheets.pages, sheets.frames], [way ? 2 : 1, frames])
 +    })
-+    same(sheets, way ? today : anew, what)
-+    if (way) assert.match(sheets.log, way)
-+    else onSheets(sheets)
-+    assert.deepEqual([sheets.pages, sheets.frames], [way ? 2 : 1, 40])
-+  })
++  }
 +})
 +
-+// A caption is at opacity 0 in its first frame, and so are the words of a phrase before they are spoken. What rightly draws nothing is no
-+// fault of a picture: such a chunk stays on sheets.
-+test('captions that draw nothing: blank ones, and a chunk of blank ones only', { timeout: 180_000 }, async (t) => {
-+  const blank = { id: 'z', start: 0, end: 0.4, text: ' ', words: [{ word: ' ', start: 0, end: 0.2 }, { word: '', start: 0.2, end: 0.4 }] }
-+  for (const style of STYLES) for (const frames of style === 'clean' ? [8, 24] : [24]) {
-+    const job = await captionJob(t, style, { segments: [blank, caption('a', 0.4, 'the garden')], frames, captureScale: 2 })
-+    const sheets = await chunk(worker, job)
-+    same(sheets, await oneByOne(job, wholeTiles), `${style}, ${frames} frames`)
-+    onSheets(sheets)
-+  }
++test('a chunk with nothing but a blank caption stays on sheets', { timeout: 120_000 }, async (t) => {
++  const job = await captionJob(t, 'clean', { segments: [blank(0, 0.3)], frames: 9 })
++  const sheets = await chunk(worker, job)
++  same(sheets, await oneByOne(job), 'blank')
++  onSheets(sheets)
 +})
 +
 +test('a Mac at 200 percent, 1080p: every picture is taken until it comes out the same twice', { skip: process.platform !== 'darwin' && 'other systems draw a page the same way each time', timeout: 180_000 }, async (t) => {
