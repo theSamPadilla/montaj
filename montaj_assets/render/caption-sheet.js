@@ -11,11 +11,12 @@
  *   1. The strip. The copies of a few hundred frames are shown over each other, where they are, and the rows with anything on
  *      them are read from the picture: a shadow, an outline, a descender or an emoji is found, never guessed.
  *   2. The pictures. Each copy goes on its own row (showCopies).
+ * Every picture is looked at before it counts (captureSheets): what the page shows must be on it, and nothing where two strips meet.
  *
  * Only when nothing is in doubt. whyNotSheets() says no before the page opens, or once it is open and before its first picture when
- * the display is what rules it out. Anything found later (a strip higher than half the canvas, a font that arrives late, a failure
- * half-way) throws, and renderChunk captures the whole chunk again from a new page. Then the chunk goes one frame to a picture, as
- * every other overlay.
+ * the display is what rules it out. Anything found later (a strip higher than half the canvas, a picture without one of its words, a
+ * font that arrives late, a failure half-way) throws, and renderChunk captures the whole chunk again from a new page. Then the chunk
+ * goes one frame to a picture, as every other overlay.
  */
 import { spawnSync } from 'child_process'
 import { basename } from 'path'
@@ -79,10 +80,12 @@ const pagesBounce = bouncing(() => spawnSync('/usr/bin/defaults', ['read', '-g',
  * And on a Mac where pages do not bounce (`bounces`), captions that are on together share a layer. A sheet gives each its own
  * (showCopies), and the letters of a second caption can come out up to 194 of 255 differently.
  * A Mac at 200 percent goes on sheets at 1080p too, but there each picture is taken until it comes out the same twice (captureSheets).
+ * MONTAJ_CAPTION_SHEETS=0 in the environment turns sheets off, for every caption.
  */
 export function whyNotSheets(job, display = null, bounces = pagesBounce) {
   const { componentPath = '', props, fps, frameStart, frameEnd, width, height, captureScale: scale = 2 } = job
   const style = basename(componentPath, '.jsx')
+  if (process.env.MONTAJ_CAPTION_SHEETS === '0') return 'MONTAJ_CAPTION_SHEETS is 0'
   if (componentPath !== captionTemplatePath(style)) return 'not a built-in style'
   if (job.opaque || job.keyframes?.length || job.transitionTo) return 'an animated layer'
   if ((job.subframes ?? 1) > 1) return 'motion blur'
@@ -130,27 +133,34 @@ export function planStrip({ y0, y1, height, scale }) {
 }
 
 /**
- * The first pixel row of a transparent screenshot with anything drawn on it and the one after the last, or null when nothing is.
- * Chrome writes these PNGs without row filters (optimizeForSpeed), so an empty row is a row of zeros. Any other row counts as
- * drawn, so a PNG written some other way only makes the strip too high.
+ * What is drawn on a transparent screenshot: the `first` pixel row with anything on it and the `end`, the one after the last (`first` again
+ * when nothing is), and `ink(least, y0, y1, x0, x1)`, whether a pixel on these rows, between these columns, is at least so opaque (of 255).
+ * Chrome writes these PNGs without row filters (optimizeForSpeed), so what is empty is zeros. A PNG written some other way counts as drawn
+ * all over, which captures the chunk one by one.
  */
-export function drawnRows(png, { width, height }) {
+export function readPicture(png, { width, height }) {
   const w = png.readUInt32BE(16), h = png.readUInt32BE(20), rgba = png[24] === 8 && png[25] === 6
   if (w !== width || h !== height) throw new Error(`the page came back as ${w}x${h}, not ${width}x${height}`)
-  if (!rgba) return [0, h]
+  if (!rgba) return { first: 0, end: h, ink: () => true }
   const data = []
   for (let at = 8; at < png.length;) {
     const size = png.readUInt32BE(at)
     if (png.toString('latin1', at + 4, at + 8) === 'IDAT') data.push(png.subarray(at + 8, at + 8 + size))
     at += size + 12
   }
-  const rows = inflateSync(Buffer.concat(data)), stride = w * 4 + 1, none = Buffer.alloc(stride)
+  const stride = w * 4 + 1, none = Buffer.alloc(stride) // a row starts with the byte that names its filter
+  const rows = inflateSync(Buffer.concat(data), { chunkSize: stride * h + 1 }) // in one piece, not in thousands of 16 KB
   const empty = (y) => rows.compare(none, 0, stride, y * stride, (y + 1) * stride) === 0
   let first = 0, end = h
   while (first < h && empty(first)) first++
-  if (first === h) return null
-  while (empty(end - 1)) end--
-  return [first, end]
+  while (end > first && empty(end - 1)) end--
+  const ink = (least, y0, y1, x0 = 0, x1 = w) => {
+    for (let y = Math.max(0, Math.floor(y0)); y < Math.min(h, Math.ceil(y1)); y++) {
+      for (let x = Math.max(0, Math.floor(x0)); x < Math.min(w, Math.ceil(x1)); x++) if (rows[y * stride + 4 * x + 4] >= least) return true
+    }
+    return false
+  }
+  return { first, end, ink }
 }
 
 /**
@@ -205,7 +215,12 @@ async function copyFrames(copies, { from, to, px }) {
 
 /**
  * In the page: shows `copies` number `from` to `to` in place of the captions. With a `strip`, one under the other, each cut to the
- * strip of the canvas that starts at `top`; without, over each other where they are. Returns how many it shows.
+ * strip of the canvas that starts at `top`; without, over each other where they are. Returns where something must be drawn, or null when
+ * it shows no caption: how much of it has faded in (`seen`), its rows and its columns. A line of text is looked for in pieces, each one to two
+ * times as wide as the line is high, from its middle to three quarters of its height, where every letter has a part. Whatever else is drawn by
+ * itself (phrase's rule) is looked for in its middle. The rim is left out, for the shadow of what is beside it can lie there. So is what draws
+ * nothing: blank text (spaces, a mark for the direction), a word that is not there yet (hidden, or no larger than 2 pixels), and whatever has
+ * faded to less than a twentieth.
  *
  * A copy must come out as the page draws its frame, pixel for pixel. Chrome draws a page in layers and a layer in tiles, and how
  * the edge of a box or a shadow comes out depends on where it lies in its layer. So a copy gets the layers the page has:
@@ -218,7 +233,8 @@ async function copyFrames(copies, { from, to, px }) {
  *     picture would share a layer.
  *   - A word that pops in has the size it was placed at until Chrome has worked out its place (elementFromPoint() makes it do so),
  *     then the size it was drawn at until it is drawn, then the size it has. Chrome skips that last step again, or draws it, as it
- *     did on the page: past the edge of the canvas it draws some it skips elsewhere.
+ *     did on the page: past the edge of the canvas it draws some it skips elsewhere. Without a strip it has that size at once: the
+ *     rows it is on do not depend on it, and each step draws all the copies once more.
  *   - What has faded (`fades`) is faded until then too. Chrome draws it as a group of its own, and does so at full opacity from then
  *     on. In a group the place of a letter is worked out from another corner, so its last digit can come out differently, and with it
  *     the quarter of a pixel the letter is drawn on. Not when the display's scale (`px`) is not the pictures': there every picture
@@ -248,8 +264,8 @@ async function showCopies(copies, { from, to, width, height, top, strip, apart, 
     }
     sheet.append(box(`top:${i * strip}px;height:${strip || height}px;overflow:hidden`, ...(apart ? captions.map((c) => page(c)) : [page(...captions)])))
   })
-  const words = [...sheet.querySelectorAll('[style*="scale("]')]
-  const faded = px === devicePixelRatio ? [...sheet.querySelectorAll('[data-fades="yes"]')].filter(({ style }) => style.opacity === '1') : []
+  const words = strip ? [...sheet.querySelectorAll('[style*="scale("]')] : []
+  const faded = strip && px === devicePixelRatio ? [...sheet.querySelectorAll('[data-fades="yes"]')].filter(({ style }) => style.opacity === '1') : []
   const resize = (size) => words.forEach(({ style, dataset }) => { style.transform = `scale(${dataset[size]})` })
   const fade = (opacity) => faded.forEach(({ style }) => { style.opacity = opacity })
   resize('placed')
@@ -265,7 +281,25 @@ async function showCopies(copies, { from, to, width, height, top, strip, apart, 
     resize('size')
   }
   if (sheet.querySelector('canvas, video, img, svg, iframe, [style*="url("]') || document.getAnimations().length) throw new Error('the captions hold more than text')
-  return sheet.childElementCount
+  const places = [], range = document.createRange(), nodes = document.createTreeWalker(sheet)
+  while (nodes.nextNode()) {
+    const node = nodes.currentNode
+    if (node.firstChild || node.data?.search(/[^\p{Z}\p{C}]/u) === -1) continue
+    let seen = 1
+    for (let el = node.data ? node.parentElement : node; el !== sheet; el = el.parentElement) seen *= el.style.visibility === 'hidden' ? 0 : el.style.opacity || 1
+    if (seen < 0.05) continue
+    range.selectNode(node)
+    // A line written in two directions has a box for each part, and one can be a space. Beside the canvas nothing is drawn.
+    for (const line of Object.values(Object.groupBy(range.getClientRects(), ({ top }) => top))) {
+      const left = Math.max(0, Math.min(...line.map((part) => part.left))), wide = Math.min(width, Math.max(...line.map((part) => part.right))) - left
+      const { top, height: high } = line[0]
+      if (wide <= 2 || high <= 2) continue
+      const size = node.data ? high : wide, rim = Math.min(wide, size) / 4, pieces = Math.floor((wide - 2 * rim) / size) || 1
+      const at = (i) => left + rim + (wide - 2 * rim) * i / pieces
+      for (let i = 0; i < pieces; i++) places.push([seen, top + high / 2, top + high * 3 / 4, at(i), at(i + 1)])
+    }
+  }
+  return sheet.childElementCount ? places : null
 }
 
 /** In the page: how many font faces are loaded. */
@@ -302,13 +336,17 @@ export async function captureSheets(page, job, { screenshot, sinkFor, frameDone,
   const total = frameEnd - frameStart
   const copies = await page.evaluateHandle(() => [])
   const here = { width, height, px: display, apart: process.platform === 'darwin' }
+  // At 1080p on a Mac's display of 200 percent, Chrome now and then draws the same page a little differently, one frame to a picture or
+  // many: one column of pixels, by up to 5 of 255. There every picture is taken until it comes out the same twice.
+  const wavers = process.platform === 'darwin' && display > scale
   // Of a page that changed Chrome first draws what is in view. page.screenshot() brings the page to the front each time, which on a Mac
   // shrinks its view to the window, and then makes the view as large as the page. If Chrome shows the changed page just then, the rest of it
   // can be missing in the picture. So the page is not brought to the front (it is the only one at work here), and whatever else made its
-  // view smaller, it gets the page's size before each change.
-  page.bringToFront = async () => {}
-  const show = async (from, to, { top = 0, strip = 0 } = {}) => {
-    await page.setViewport(page.viewport())
+  // view smaller, it gets the page's size before each change. Not where every picture has to come out the same twice: there Chrome would
+  // first draw all that is in view at the display's scale, and for `clean` that takes it longer than a picture per frame does.
+  if (!wavers) page.bringToFront = async () => {}
+  const show = async (from, to, top, strip) => {
+    if (!wavers) await page.setViewport(page.viewport())
     return page.evaluate(showCopies, copies, { from, to, top, strip, ...here })
   }
   // The second frame after the change is on the screen, as in captureChunkFrames.
@@ -317,38 +355,51 @@ export async function captureSheets(page, job, { screenshot, sinkFor, frameDone,
     return page.screenshot(screenshot)
   }
 
+  // A picture of copies `from` to `to`, and the rows with anything on it. `twice`: it counts once it has come out the same twice in a row, each
+  // time from copies put in anew. Something must be drawn at every place the page names, and nothing when it shows no caption.
+  let nothing = null // §392(c): a picture with nothing on it is taken once
+  let fonts = null // how many were loaded when the strip was found
+  const take = async (from, to, twice, { top = 0, strip = 0 } = {}) => {
+    const places = await show(from, to, top, strip)
+    if (!places && nothing) return nothing
+    let png = await shoot()
+    for (let same = !places || !twice, tries = 1; !same; tries++) {
+      if (tries > 5) throw new Error('a picture never came out the same twice')
+      await show(from, to, top, strip)
+      const again = await shoot()
+      same = Buffer.compare(again, png) === 0
+      png = again
+    }
+    if (fonts !== null && await page.evaluate(fontsLoaded) !== fonts) throw new Error('a font arrived late')
+    const { first, end, ink } = readPicture(png, { width: px(width), height: px(height) })
+    // Drawn is what is a quarter as opaque as it should be: the shadow of the next line is less.
+    if (places ? places.some(([seen, ...place]) => !ink(seen * 64, ...place.map(px))) : first < end) throw new Error('a picture does not show what the page does')
+    // What reaches this near to a cut is more than was measured, and would be cut or leave its colour on the next strip.
+    for (let y = 0; strip && y + px(strip) <= px(height); y += px(strip)) {
+      if (ink(1, y, y + MARGIN_PX / 2) || ink(1, y + px(strip) - MARGIN_PX / 2, y + px(strip))) throw new Error('the captions reach past their strip')
+    }
+    const picture = { png, first, end }
+    if (!places) nothing = picture
+    return picture
+  }
+
   let y0 = Infinity, y1 = -Infinity
   for (let from = 0; from < total; from += MEASURE_FRAMES) {
     const to = Math.min(from + MEASURE_FRAMES, total)
     await page.evaluate(copyFrames, copies, { from: frameStart + from, to: frameStart + to, px: display })
-    const drawn = await show(from, to) ? drawnRows(await shoot(), { width: px(width), height: px(height) }) : null
-    if (drawn) { y0 = Math.min(y0, drawn[0]); y1 = Math.max(y1, drawn[1]) }
+    const { first, end } = await take(from, to, true)
+    if (first < end) { y0 = Math.min(y0, first); y1 = Math.max(y1, end) }
   }
-  const fonts = await page.evaluate(fontsLoaded)
+  fonts = await page.evaluate(fontsLoaded)
   // Nothing drawn in the whole chunk: any strip will do.
   if (y1 < y0) y0 = y1 = px(height) / 2
   const { top, strip, rows } = planStrip({ y0, y1, height, scale })
   log(`${rows} frames to a picture`)
 
   const sink = sinkFor({ rows, strip: px(strip), top: px(top), width: px(width), height: px(height), frames: total })
-  // At 1080p on a Mac's display of 200 percent, Chrome now and then draws the same page a little differently, one frame to a picture or
-  // many: one column of pixels, by up to 5 of 255. There a picture counts once it has come out the same twice in a row, each time from
-  // copies put in anew.
-  const wavers = process.platform === 'darwin' && display > scale
-  let nothing = null // §392(c): a picture with nothing on it is taken once
   for (let from = 0; from < total; from += rows) {
-    const drawn = await show(from, from + rows, { top, strip })
-    let picture = !drawn && nothing ? nothing : await shoot()
-    if (!drawn) nothing = picture
-    for (let same = !drawn || !wavers, tries = 1; !same; tries++) {
-      if (tries > 5) throw new Error('a picture never came out the same twice')
-      await show(from, from + rows, { top, strip })
-      const again = await shoot()
-      same = Buffer.compare(again, picture) === 0
-      picture = again
-    }
-    if (await page.evaluate(fontsLoaded) !== fonts) throw new Error('a font arrived late')
-    await sink.write(picture)
+    const { png } = await take(from, from + rows, wavers, { top, strip })
+    await sink.write(png)
     for (let i = from; i < Math.min(from + rows, total); i++) frameDone(i)
   }
   return true
