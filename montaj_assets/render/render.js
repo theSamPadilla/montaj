@@ -2298,7 +2298,7 @@ function applySdrLayers(project) {
 /**
  * The items of an HDR project whose picture needs no HDR (resolvePictureColorSpace `downgraded`), collected anew: a clip
  * SDR by origin plays from the file it came as. Its conversion into the project's HDR space is only a cache, and graded
- * back to SDR it no longer has the clip's own colours: 10.6 of 255 off on average (measured 2026-12-26).
+ * back to SDR it is darker than the clip: by 9 to 42 of 255 on average in four real ones (measured 2026-12-26).
  *
  * Everything else stays: a clip HDR by origin, which is not on screen here, one whose cache is SDR already, and one that
  * cannot be read, for which the export must not fail when only its place on the timeline is known.

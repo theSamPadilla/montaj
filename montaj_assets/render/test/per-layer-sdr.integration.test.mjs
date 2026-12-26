@@ -314,8 +314,8 @@ test('--export sdr: an HLG item whose normalizedSrc is an already graded SDR mas
   })
 
 // An HDR project is exported in SDR when its colour space was only picked for it and no HDR video is on screen (§378).
-// The SDR clip's conversion into the project's space, made in the background after an import, was then graded back:
-// 10.6 of 255 off its own colours on average. An export pressed before that conversion was right all along.
+// The SDR clip's conversion into the project's space, made in the background after an import, was then graded back, and
+// that is darker than the clip. An export pressed before that conversion was right all along.
 test('HDR project, no HDR on screen: an SDR clip comes out as in an SDR project, converted or not',
   { skip: SKIP, timeout: 300_000 }, async () => {
     const { dir, a, b, g } = fixture()

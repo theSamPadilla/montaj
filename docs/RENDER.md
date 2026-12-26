@@ -250,8 +250,8 @@ regardless of source detection.
 **An HDR project with no HDR on screen exports SDR**, unless its color space
 was chosen by hand (`settings.colorSpaceSource: "explicit"`). A clip that was
 SDR when it came is then read from its own file, as in an SDR project, and not
-from `normalizedSrc`, its conversion into the project's HDR space: graded back,
-that one is about 10 of 255 off the clip's own colors. The SDR pass
+from `normalizedSrc`, its conversion into the project's HDR space: graded back
+to SDR, that one comes out darker than the clip. The SDR pass
 (`--export sdr|both`) picks the same way, clip by clip.
 
 **Per-color-space behavior in the segment encoder.** `encode-segment.js`
