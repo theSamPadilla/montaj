@@ -6,6 +6,7 @@ unchanged. Real ffmpeg, tiny clips.
 """
 import asyncio
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -90,6 +91,8 @@ def test_a_conversion_that_fills_the_disk_says_so_and_leaves_nothing(tmp_path, m
 
     monkeypatch.setattr(nm, "run", run)
     monkeypatch.setattr(nm, "is_normalized", lambda *_: False)
+    there = []      # what lies in the folder when its free space is read for the sentence
+    monkeypatch.setattr(nm.disk_space, "free_bytes", lambda folder: there.append(os.listdir(folder)) or 5_000_000)
     with pytest.raises(HTTPException) as refused:
         _normalize_sync(str(src), "sdr_bt709", None)
     assert refused.value.status_code == 507 and refused.value.detail["error"] == "disk_full"
@@ -98,7 +101,7 @@ def test_a_conversion_that_fills_the_disk_says_so_and_leaves_nothing(tmp_path, m
     job = create_job("normalize")
     asyncio.run(run_normalize_job(job, str(src), "sdr_bt709"))
     assert get_job(job)["status"] == "error" and get_job(job)["error"]["message"].startswith("Not enough disk space.")
-    assert [p.name for p in tmp_path.iterdir()] == ["clip.mp4"]
+    assert os.listdir(tmp_path) == ["clip.mp4"] and there and all(names == ["clip.mp4"] for names in there)
 
 
 @pytest.mark.parametrize("system, chip, argv, kw", [

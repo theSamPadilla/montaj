@@ -2418,7 +2418,7 @@ async def _run_look_migration_unit(unit: _LookMigrationUnit) -> str | None:
     job = get_job(unit.job_id) or {}
     if job.get("status") != "done":
         error = job.get("error")
-        unit.no_room = unit.kind == "normalize" and isinstance(error, dict) and error.get("error") == DISK_FULL
+        unit.no_room = isinstance(error, dict) and error.get("error") == DISK_FULL
         if unit.no_room:
             logger.warning("%s stays as it is until its project is opened with more room: %s",
                            os.path.basename(unit.src), error.get("message"))

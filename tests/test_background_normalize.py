@@ -53,6 +53,7 @@ class _Encodes:
         self.normalize: list[tuple[str, str]] = []
         self.gate: asyncio.Event | None = None
         self.fail_normalize: "bool | dict" = False      # True, or the error it ends with
+        self.fail_proxy: "dict | None" = None
 
 
 @pytest.fixture
@@ -64,6 +65,9 @@ def encodes(monkeypatch) -> _Encodes:
 
     async def _fake_proxy(job_id, input_path, *, out, tonemap=None):
         rec.proxy.append((input_path, out))
+        if rec.fail_proxy:
+            set_error(job_id, rec.fail_proxy)
+            return
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"proxy")
         set_done(job_id, {"path": out, "skipped": False})
@@ -479,7 +483,8 @@ def test_failed_conversion_clears_marker_and_leaves_original(workspace, encodes,
 
     project = _read(project_dir)
     assert track_items(project)[0][0]["src"] == str(src)
-    assert BACKGROUND_NORMALIZE_KEY not in project["settings"]
+    for owes in (project["settings"], track_items(project)[0][0], project["sources"][0]):
+        assert BACKGROUND_NORMALIZE_KEY not in owes
 
 
 def _open(project_dir: Path) -> dict:
@@ -541,6 +546,18 @@ def test_a_conversion_that_runs_out_of_room_stays_owed(workspace, encodes, probe
     encodes.fail_normalize = False
     _assert_cached(track_items(_open(project_dir))[0][0], src, proxy_path_for(str(src)))
     assert len(encodes.normalize) == 2
+
+
+def test_a_preview_without_room_is_said_in_the_log_too_and_owes_nothing(workspace, encodes, probes, caplog):
+    encodes.fail_proxy = {"error": "disk_full", "message": "Not enough disk space."}
+    project_dir, src = _make_project(workspace, lazy=False)
+    Path(proxy_path_for(str(src))).unlink()
+    clip = track_items(_open(project_dir))[0][0]
+    assert len(encodes.proxy) == 1 and "screen.MP4" in caplog.text and "Not enough disk space." in caplog.text
+    assert BACKGROUND_NORMALIZE_KEY not in clip
+
+    encodes.fail_proxy = None
+    assert track_items(_open(project_dir))[0][0]["proxySrc"] == proxy_path_for(str(src)) and len(encodes.proxy) == 2
 
 
 def test_room_for_a_conversion_is_guessed_by_its_size_or_its_pictures(tmp_path, monkeypatch, room):
