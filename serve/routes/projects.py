@@ -2936,6 +2936,21 @@ def _owes_conversions(project: dict) -> bool:
     return (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True or bool(_owed_clips(project))
 
 
+def _tracks_owe_conversions(project_json: str) -> bool:
+    """Whether a clip on the project's tracks still waits for the conversion that a package for another editor holds. An
+    HDR project's clips go into one as they came."""
+    from lib.types.colorspace import is_hdr
+    try:
+        project = json.loads(Path(project_json).read_text(encoding="utf-8"))
+        if is_hdr(_color_space_of(project)):
+            return False
+        owed = {item["src"] for item in _owed_clips(project)}
+        return (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True or any(
+            item.get("src") in owed for items in track_items(project) for item in items or [] if isinstance(item, dict))
+    except (OSError, ValueError):
+        return False
+
+
 async def _ensure_background_normalize(
     project_id: str,
     project_dir: Path,

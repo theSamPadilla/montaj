@@ -38,14 +38,29 @@ SHEET_TILE_WIDTH = 320
 SHEET_LABEL_PX = 30
 
 
+def project_colors(src):
+    """What a filter chain ends with for a picture of `src` in the colors the clip has in the film: the conversion to SDR
+    of an HDR clip (HLG or PQ, as phones record), "" for any other. A still can go into the film itself, and says
+    nothing of its colors."""
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+    from lib.normalize import _build_tonemap_vf_to_sdr, probe_video
+    from lib.types.colorspace import detect_from_transfer, is_hdr
+    try:
+        space = detect_from_transfer((probe_video(src) or {}).get("color_transfer"))
+    except Exception:       # a clip that can't be asked is shown as it is
+        return ""
+    return "," + _build_tonemap_vf_to_sdr(space)[0] if is_hdr(space) else ""
+
+
 def times_sheet(src, times, cols, out, explicit_cols=False):
     """One labelled sheet of `src` at `times`: each frame by a fast seek, then tiled (lib/sheet.tile_sheet)."""
+    colors = project_colors(src)
     with tempfile.TemporaryDirectory() as work:
         paths = [os.path.join(work, f"f_{i:04d}.png") for i in range(len(times))]
 
         def grab(i):
             run([ffmpeg_bin(), "-y", "-ss", ff_seconds(times[i]), "-i", ff_input(src),
-                 "-frames:v", "1", "-vf", f"scale={SHEET_TILE_WIDTH * 2}:-2", paths[i]])
+                 "-frames:v", "1", "-vf", f"scale={SHEET_TILE_WIDTH * 2}:-2{colors}", paths[i]])
             check_output(paths[i])
 
         with ThreadPoolExecutor(SEEKS_AT_ONCE) as pool:
@@ -62,6 +77,7 @@ def clips_sheet(inputs, names, cols, out):
     name and the time, fitted into the same square box (takes and screen recordings of any shape). Returns each clip's
     tile times, [(name, src, [t])], for the `faces` pass."""
     times, srcs, labels, per_clip = [], [], [], []
+    colors = {src: project_colors(src) for src in inputs}
     for src, name in zip(inputs, names):
         d = get_duration(src)
         per_clip.append((name, src, []))
@@ -76,7 +92,7 @@ def clips_sheet(inputs, names, cols, out):
 
         def grab(i):
             run([ffmpeg_bin(), "-y", "-ss", ff_seconds(times[i]), "-i", ff_input(srcs[i]),
-                 "-frames:v", "1", "-vf", f"scale={SHEET_TILE_WIDTH * 2}:-2", paths[i]])
+                 "-frames:v", "1", "-vf", f"scale={SHEET_TILE_WIDTH * 2}:-2{colors[srcs[i]]}", paths[i]])
             check_output(paths[i])
 
         with ThreadPoolExecutor(SEEKS_AT_ONCE) as pool:
@@ -197,6 +213,7 @@ def main():
              "-ss", ff_seconds(at),
              "-i", ff_input(args.input),
              "-frames:v", "1",
+             "-vf", f"null{project_colors(args.input)}",
              "-q:v", "2",  # high-quality JPEG (scale: 1=best..31=worst)
              out])
         check_output(out)
@@ -208,6 +225,9 @@ def main():
     if window_end <= window_start:
         fail("invalid_window", f"--end ({window_end}) must be greater than --start ({window_start})")
     window_duration = window_end - window_start
+    small = "scale=320:-1"
+    if colors := project_colors(args.input):
+        small = "scale=320:-2" + colors      # the conversion takes even sizes only
 
     # ------------------------------------------------------------------ #
     # All-frames mode                                                      #
@@ -219,7 +239,7 @@ def main():
         run([ffmpeg_bin(), "-y",
              "-ss", ff_seconds(window_start), "-to", ff_seconds(window_end),
              "-i", ff_input(args.input),
-             "-vf", "scale=320:-1",
+             "-vf", small,
              os.path.join(out_dir, "frame_%04d.jpg")])
 
         paths = sorted(glob.glob(os.path.join(out_dir, "frame_*.jpg")))
@@ -262,7 +282,7 @@ def main():
     run([ffmpeg_bin(), "-y",
          "-ss", ff_seconds(window_start), "-to", ff_seconds(window_end),
          "-i", ff_input(args.input),
-         "-vf", f"fps=1/{interval},scale=320:-1,tile={cols}x{rows}",
+         "-vf", f"fps=1/{interval},{small},tile={cols}x{rows}",
          "-frames:v", "1", out])
 
     check_output(out)
