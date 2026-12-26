@@ -82,7 +82,7 @@ def original_of(path: str) -> str:
     return clips[0] if len(clips) == 1 else path
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=8192)      # two files a clip; a project can hold hundreds
 def _seconds(path: str, size: int, mtime_ns: int) -> float:
     probe = [ffprobe_bin(), "-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0", ff_path(path)]
     return float(subprocess.run(probe, capture_output=True, text=True, timeout=30).stdout)

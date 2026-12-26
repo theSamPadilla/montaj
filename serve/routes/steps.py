@@ -25,7 +25,7 @@ from serve.common import (
     run_subprocess,
     not_found, bad_request, server_error, json_answer,
 )
-from serve.jobs import create_job, set_done, set_error, get_job
+from serve.jobs import create_job, set_done, set_error, set_note, get_job
 from serve.out_guard import check_route_out, check_step_out
 from serve import provenance, save_guard
 from serve.playback_gate import heavy_slot, low_priority
@@ -623,7 +623,7 @@ async def _queue_proxies_after_step(name: str, refs: list, broadcaster) -> None:
 
 
 async def _execute_step(name: str, schema: dict, py_path: Path, body: dict, *, timeout: int | None = None,
-                        queue_proxies: bool = False, broadcaster=None) -> dict:
+                        queue_proxies: bool = False, broadcaster=None, tell=lambda note: None) -> dict:
     """Run one step subprocess and return its wrap_output payload.
 
     Raises HTTPException on credential/validation/subprocess error exactly as
@@ -634,6 +634,9 @@ async def _execute_step(name: str, schema: dict, py_path: Path, body: dict, *, t
     duration-scaled ceiling for a whisper step); the proxy job driver forwards
     its own duration-scaled timeout (see proxy_video) so a long-form source
     doesn't get killed mid-encode.
+
+    `tell` gets a sentence while the step waits for something (`set_note`), and
+    None when it goes on.
     """
     # Reserved field: per-request credentials become env vars for THIS one
     # subprocess and nothing else. Pop FIRST — before validate_params /
@@ -669,6 +672,13 @@ async def _execute_step(name: str, schema: dict, py_path: Path, body: dict, *, t
     check_step_out(name, schema, body, native=job_step_name(name, py_path) == name)
     resolve_spacing(schema, body)
     validate_params(schema, body)
+    pale = []
+    if name in _KEEPS_THE_PICTURE:
+        pale = await _in_project_colors(name, body, named_refs, tell)
+    elif name == "export_editor" and isinstance(body.get("project"), str):
+        await _conversions_on_the_tracks(body["project"], tell)
+    elif name in _SHOWS_FRAMES:
+        pale = await asyncio.to_thread(_in_recorded_colors, name, body)
     cli_args = build_cli_args(schema, body)
     if timeout is None:
         timeout = _step_timeout(schema, body)
@@ -742,6 +752,9 @@ async def _execute_step(name: str, schema: dict, py_path: Path, body: dict, *, t
     result = await asyncio.to_thread(wrap_output, stdout_text, schema)
     if resolved_out and isinstance(result, dict):
         result.setdefault("out", resolved_out)
+    for made in (result if isinstance(result, list) else [result]) if pale else ():
+        if isinstance(made, dict):
+            made["note"] = " ".join([*filter(None, [made.get("note")]), *pale])
     # In a thread: the record is written under the project lock, which blocks.
     await asyncio.to_thread(_note_provenance, name, schema, body, result, project_ref)
     if queue_proxies and _writes_tracks(name):
@@ -805,8 +818,8 @@ async def _run_to_job(job_id: str, name: str, schema: dict, py_path: Path, body:
                       broadcaster=None) -> None:
     """Background driver: run a step and record its result/error on the job."""
     try:
-        result = await _execute_step(name, schema, py_path, body,
-                                     queue_proxies=True, broadcaster=broadcaster)
+        result = await _execute_step(name, schema, py_path, body, queue_proxies=True, broadcaster=broadcaster,
+                                     tell=lambda note: set_note(job_id, note))
         set_done(job_id, result)
     except HTTPException as e:
         set_error(job_id, e.detail)
@@ -961,7 +974,112 @@ def _behind_the_steps(cmd: list[str]) -> tuple[list[str], dict]:
     return _low_priority(cmd, 19)
 
 
-async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, out: str | None = None) -> None:
+def _as_the_steps(cmd: list[str]) -> tuple[list[str], dict]:
+    """The priority of a conversion that a step waits for. It is a part of the step's work, so the preview's playback
+    goes before it, and preview copies and an export get their share beside it."""
+    return low_priority(cmd), {}
+
+
+# A clip can be used at once, while its conversion to the project's color space is still to come or running. What these
+# steps make of its picture stays in the film and says nothing of its colors, so they read the converted file. The
+# params that name clips:
+_KEEPS_THE_PICTURE = {"remove_bg": ("input", "inputs"), "kinovi_generate": ("ref-video", "ref_video")}
+
+
+def _hdr_clip_owed(path: str, refs: list) -> "tuple[str, str] | None":
+    """(color space, file) of the conversion that the HDR clip at `path` owes its project: the one a step names in
+    `refs`, else the one whose folder it is in. None when it can be read as it is, and in a project that converts
+    nothing ahead of an export (`normalize: lazy`). LookupError, with the reason, when no converted file is surely this
+    clip's own. Probes the file: call it off the event loop."""
+    from lib.converted import stem_is_taken
+    from lib.normalize import probe_video
+    from lib.slide_text import IMAGE_EXTS
+    from lib.types.colorspace import detect_from_transfer, is_hdr
+    from serve.routes import projects as projects_routes
+
+    if not os.path.isfile(path) or path.lower().endswith(IMAGE_EXTS):
+        return None
+    try:
+        own = save_guard.project_folder_of_path(os.path.dirname(path), folder=True)      # of a linked clip, the link's
+        folder = next((n[1] for n in map(_named_project, refs) if n is not None and n[1] is not None), None) or (own or [None])[-1]
+        if folder is None:
+            return None
+        project = json.loads((Path(folder) / "project.json").read_text(encoding="utf-8"))
+        info = probe_video(path) if (project.get("settings") or {}).get("normalize") != "lazy" else None
+        now, wanted = detect_from_transfer((info or {}).get("color_transfer")), projects_routes._color_space_of(project)
+        owed = projects_routes._conversion_owed(path, wanted, info) if is_hdr(now) and now != wanted else None
+    except (Exception, SystemExit):
+        return None
+    if owed is None:
+        return None
+    if own is None:
+        raise LookupError("it isn't in a project's folder")
+    if stem_is_taken(*os.path.split(path), in_place=True):      # a.mov and a.mp4 are converted to one file
+        raise LookupError("another video beside it has the same name")
+    return wanted, owed[0]
+
+
+async def _in_project_colors(name: str, body: dict, refs: list, tell) -> list[str]:
+    """Give a step that keeps the picture of a clip the clip's converted file: the one that is there, or the one that
+    it waits for (`converted_for_a_step`). Returns a sentence for each clip without one: the step reads that one as it
+    came."""
+    from serve.routes import projects as projects_routes
+
+    pale = []
+    for param in _KEEPS_THE_PICTURE[name]:
+        given = body.get(param)
+        clips = given if isinstance(given, list) else [given] if given else []
+        for i, path in enumerate(clips):
+            path = os.path.join(str(resolve_workspace()), str(path))      # the step's cwd
+            clip = os.path.basename(path)
+            try:
+                owed = await asyncio.to_thread(_hdr_clip_owed, path, refs)
+                if owed is not None:
+                    clips[i] = await projects_routes.converted_for_a_step(
+                        path, owed[1], owed[0], lambda other: tell(f"{clip} is converted to the project's colors first"
+                                                                   f"{f', as soon as {other} is' if other else ''}."))
+            except (LookupError, RuntimeError) as why:
+                pale.append(f"{clip} was read in its own HDR colors, which look pale in the film: {why}")
+            tell(None)
+        if clips and clips is not given:
+            body[param] = clips[0]
+    return pale
+
+
+# These show frames of the film for a look at it, and nothing of them is kept: they wait for no conversion.
+_SHOWS_FRAMES = frozenset({"sample_frame", "contact_sheet", "look", "place", "frame_broll"})
+
+
+def _in_recorded_colors(name: str, body: dict) -> list[str]:
+    """A sentence naming the HDR clips that a frame of the film shows in other colors than the film will have."""
+    from serve.routes import projects as projects_routes
+
+    # The clip as recorded was asked for, a scene without footage, or the preview copies, which have the film's colors.
+    if any(body.get(k) for k in ("raw", "scene", "prefer-proxy", "prefer_proxy")) \
+            or (name == "look" and not body.get("image")) or not isinstance(body.get("project"), str):
+        return []
+    clips = projects_routes.shown_in_recorded_colors(body["project"])
+    names = ", ".join(clips[:3]) + (f" and {len(clips) - 3} more" if len(clips) > 3 else "")
+    return [f"These clips of the project aren't converted yet; wherever they appear, they look paler than in the film: {names}."] if clips else []
+
+
+async def _conversions_on_the_tracks(project_json: str, tell) -> None:
+    """Wait until the clips on a project's tracks are converted, before those that nobody waits for: the package for
+    another editor holds the clips themselves, and a finished conversion takes its clip's place there. One that failed,
+    or finds no room on the disk, isn't waited for."""
+    from serve.routes import projects as projects_routes
+
+    quiet = 0       # seconds with nothing under way: a file that is just done is written into the project in them
+    while quiet < 5 and (owed := await asyncio.to_thread(projects_routes._owed_on_the_tracks, project_json)):
+        projects_routes.convert_first(owed)
+        tell("The project's clips are converted to its colors first.")
+        quiet = 0 if projects_routes._background_normalize_pending(os.path.dirname(project_json)) else quiet + 1
+        await asyncio.sleep(1)
+    tell(None)
+
+
+async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, out: str | None = None,
+                            wanted: bool = False) -> None:
     """Background driver for a master re-encode: run `_normalize_sync` off the
     event loop and record its result/error on `job_id` — the same job shape
     `_run_proxy_to_job` produces (`{"path": ..., "skipped": ...}`).
@@ -974,6 +1092,7 @@ async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, o
 
     An export may be making the same file (lib/normalize.py `_only_conversion`):
     then this waits for it, here and not in the thread, so that serve can stop.
+    One that a step waits for (`wanted`) runs as the steps do, any other behind them.
     """
     from lib.normalize import as_new_as, being_converted
     try:
@@ -983,7 +1102,9 @@ async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, o
             set_done(job_id, {"path": out, "skipped": False})
             return
         async with heavy_slot("normalize"):  # §683: a background re-encode waits out playback
-            result = await asyncio.to_thread(_normalize_sync, input_path, color_space, out, _behind_the_steps)
+            # Windows runs the steps as they are, and an encode without a priority of its own too.
+            priority = _behind_the_steps if not wanted else None if sys.platform == "win32" else _as_the_steps
+            result = await asyncio.to_thread(_normalize_sync, input_path, color_space, out, priority)
         set_done(job_id, result)
     except HTTPException as e:
         set_error(job_id, e.detail)

@@ -48,3 +48,14 @@ export function ffmpegFilterPath(p) {
   const inner = s.replace(/'/g, "\\'").replace(/:/g, '\\:')
   return `'${inner.replace(/'/g, "'\\''")}'`
 }
+
+/**
+ * One line of a concat demuxer list, `file '<path>'`. Inside those quotes only a
+ * quote needs care, as in `C:\Users\Pat O'Neil`: it would end the name there.
+ *
+ * @param {string} p  absolute: a relative entry is read against the list's folder
+ * @returns {string}
+ */
+export function concatEntry(p) {
+  return `file '${p.replace(/'/g, "'\\''")}'`
+}

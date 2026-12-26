@@ -18,6 +18,7 @@ import { randomBytes } from 'crypto'
 import { FFMPEG } from './ffmpeg-bin.js'
 import { ffSeconds } from './ff-seconds.js'
 import { ffmpegErrorTail } from './ffmpeg-error.js'
+import { concatEntry } from './ffmpeg-filter-path.js'
 import { syncResultError } from './child-killed.js'
 import { planSegments, groupShortSegments, MIN_SEGMENT_FRAMES } from './segment-plan.js'
 import { encodeSegmentGroup, buildVividLutChain, hasLut3d, twoStageSeek } from './encode-segment.js'
@@ -429,7 +430,7 @@ function concatSegments(segments, outputPath) {
   const listFile = outputPath + '.concat.txt'
   // Absolute: the concat demuxer resolves a relative entry against the LIST's
   // directory, not the cwd, so a relative outputPath doubled its own prefix.
-  writeFileSync(listFile, segments.map(s => `file '${resolve(s.path)}'`).join('\n'))
+  writeFileSync(listFile, segments.map(s => concatEntry(resolve(s.path))).join('\n'))
 
   // PHASE MARKER: "concatenating" → encoding in serve's _render_phase_for (projects.py).
   clog(`concatenating ${segments.length} segment(s)...`)

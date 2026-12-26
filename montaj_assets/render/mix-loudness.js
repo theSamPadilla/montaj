@@ -55,6 +55,7 @@ import { plannedDescriptors } from './slice-run.js'
 import { encodeSegment, runFfmpeg, FFMPEG_STALL_MS } from './encode-segment.js'
 import { buildMixGraph, measureLoudness, isSilentInputI, masterGainDb } from './mix-audio.js'
 import { assertInputsExist, fileInputsOf, ffmpegErrorTail } from './ffmpeg-error.js'
+import { concatEntry } from './ffmpeg-filter-path.js'
 import { loadRenderProject, collectPuppeteerSegments, collectAllItems, stampSourceProbes } from './render.js'
 
 const isMain = isMainModule(import.meta.url, process.argv[1])
@@ -257,7 +258,7 @@ export async function measureMixLoudness(projectPath, { speechSet = null, workDi
     }, concurrency)
     // Joined as compose.js concatSegments joins the segments (absolute entries).
     const list = join(dir, 'segments.txt')
-    writeFileSync(list, wavs.map((w) => `file '${resolve(w)}'`).join('\n'))
+    writeFileSync(list, wavs.map((w) => concatEntry(resolve(w))).join('\n'))
 
     const graph = buildMixGraph(projectJson.audio?.tracks ?? [], ['-f', 'concat', '-safe', '0', '-i', list])
     const m = measureLoudness(graph.inputs, lufs, graph)

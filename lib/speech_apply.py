@@ -269,7 +269,7 @@ def apply(project_path: str, text: str, *, preview: bool, max_pause: float | Non
             if os.path.exists(tmp):
                 os.remove(tmp)
     if lower is None:
-        with open(os.path.join(project_dir, SPEECH_TEXT_FILE), "w", encoding="utf-8") as f:
+        with open(os.path.join(project_dir, SPEECH_TEXT_FILE), "w", encoding="utf-8", newline="\n") as f:
             f.write(new_text)
     out = _result(applied=True, preview=False, version=version, before=before, after=after,
                   report=report, warnings=warnings, text=new_text)

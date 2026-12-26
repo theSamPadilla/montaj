@@ -8,7 +8,7 @@
 
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { ffmpegFilterPath } from '../ffmpeg-filter-path.js'
+import { concatEntry, ffmpegFilterPath } from '../ffmpeg-filter-path.js'
 
 describe('ffmpegFilterPath — plain paths are unchanged', () => {
   for (const p of ['/Users/sam/Montaj/montaj_assets/luts/montaj-vivid-v1.cube', '/a/b/c.ttf']) {
@@ -37,5 +37,16 @@ describe('ffmpegFilterPath — POSIX paths with filtergraph-special characters',
     test(`${JSON.stringify(raw)} -> ${JSON.stringify(expected)}`, () => {
       assert.equal(ffmpegFilterPath(raw), expected)
     })
+  }
+})
+
+describe('concatEntry: one line of a concat list', () => {
+  for (const [raw, expected] of [
+    ['/Users/sam/Montaj/a b/seg-0.mp4', "file '/Users/sam/Montaj/a b/seg-0.mp4'"],
+    ['C:\\Users\\a\\seg-0.mp4', "file 'C:\\Users\\a\\seg-0.mp4'"],
+    ["C:\\Users\\Pat O'Neil\\seg-0.mp4", "file 'C:\\Users\\Pat O'\\''Neil\\seg-0.mp4'"],
+    ["/films/Mum's 'best' day/0.mkv", "file '/films/Mum'\\''s '\\''best'\\'' day/0.mkv'"],
+  ]) {
+    test(`${JSON.stringify(raw)} -> ${JSON.stringify(expected)}`, () => assert.equal(concatEntry(raw), expected))
   }
 })

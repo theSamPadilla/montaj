@@ -1083,7 +1083,8 @@ def overlay_texts(project_dir, path, limit=12):
     while todo and len(out) < limit:
         p = todo.pop(0)
         real = os.path.realpath(p)
-        if real in seen or not os.path.isfile(real) or not write_places.within(real, root):
+        # `root` is in lower case on Windows, so the file has to be for this question too, or none is ever inside.
+        if real in seen or not os.path.isfile(real) or not write_places.within(os.path.normcase(real), root):
             continue
         seen.add(real)
         try:

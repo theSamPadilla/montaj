@@ -449,7 +449,7 @@ def test_a_project_deleted_meanwhile_does_not_come_back(project, encodes, ingest
     from serve.jobs import set_done
     started = []
 
-    async def convert(job_id, src, color_space, *, out=None):
+    async def convert(job_id, src, color_space, *, out=None, wanted=False):
         started.append(src)
         await encodes.gate.wait()
         set_done(job_id, {"path": out, "skipped": False})       # even one that ended well
@@ -522,6 +522,20 @@ def test_a_save_keeps_an_original_that_was_there_and_a_file_that_only_shares_the
     asyncio.run(_save(project, tracks=[{"id": "main", "items": [*items, {**items[0], "id": "twin", "src": str(twin)}]}]))
     assert _item(project, "twin")["src"] == str(twin)
     assert _source(project, clip)["src"] == _swapped(path, SDR)
+
+
+@pytest.mark.parametrize("name", ["phone.mp4", "phone.MOV"])
+def test_a_save_keeps_another_recording_that_took_the_place_of_the_converted_one(project, encodes, ingests, name):  # noqa: F811
+    """A team replaces a clip's file, under another ending or under the same name."""
+    path = _clip(project)
+    _landed(project, path)
+    path.unlink()
+    other = _clip(project, name)
+    later = os.path.getmtime(_swapped(path, SDR)) + 5
+    os.utime(other, (later, later))
+    items = _read(project)["tracks"][0]["items"]
+    asyncio.run(_save(project, tracks=[{"id": "main", "items": [*items, {**items[0], "id": "other", "src": str(other)}]}]))
+    assert _item(project, "other")["src"] == str(other)
 
 
 def test_the_name_rule_is_the_conversions():

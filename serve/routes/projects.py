@@ -18,6 +18,7 @@ import subprocess
 import threading
 import sys
 import time
+import weakref
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -52,7 +53,7 @@ from lib.project_versions import GIT_SAFE_FLAGS, commit_version
 from lib.fs_remove import rmtree_force
 from lib import project_lock as _project_lock_mod
 from lib.project_lock import ProjectLockTimeout, ProjectReadOnly, project_lock, project_lock_async, write_json_atomic
-from lib.proc import kill_tree as _kill_tree, detached_kwargs as _detached_kwargs
+from lib.proc import kill_tree as _kill_tree, finish_kill as _finish_kill, detached_kwargs as _detached_kwargs
 from lib.parallelism import total_memory_bytes
 from lib.overlay_validation import overlay_item_errors
 from lib.audio_validation import audio_track_check
@@ -111,9 +112,38 @@ _active_renders: set[str] = set()
 _render_procs: dict[str, "asyncio.subprocess.Process"] = {}
 
 
+# A stopped render ends by itself within 5 s (render/stop-signal.js); what is left after this long is killed for good.
+RENDER_STOP_GRACE_S = 8.0
+# The stops still being seen through. The next render waits for them, so it never meets the lock of one that is ending.
+_render_stops: "set[asyncio.Task]" = set()
+# The renders stopped from here: one that had to be forced (-9) is told as the stop it was, not as the system killing it.
+_stopped_renders: "weakref.WeakSet" = weakref.WeakSet()
+
+
+# The renders waiting for those stops, not started yet: a cancel reaches them here (_drop_waiting_render).
+_waiting_renders: "dict[str, _RenderJob]" = {}
+
+
+def _drop_waiting_render(project_id: str) -> bool:
+    """Stop a render that has not started yet, if there is one: it ends as a stopped one and never runs."""
+    job = _waiting_renders.pop(project_id, None)
+    if job is None:
+        return False
+    job.status, job.result = "error", "Render failed (exit -15)"
+    return True
+
+
 def _kill_render_proc(proc: "asyncio.subprocess.Process") -> None:
-    """Kill a render's whole process group so orphaned ffmpeg/browser children die too."""
+    """Kill a render's whole process group so orphaned ffmpeg/browser children die too: asked first, then forced."""
+    _stopped_renders.add(proc)
     _kill_tree(proc)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(asyncio.to_thread(_finish_kill, proc, RENDER_STOP_GRACE_S))
+    _render_stops.add(task)
+    task.add_done_callback(_render_stops.discard)
 
 
 def _supersede_active_render(project_id: str) -> bool:
@@ -131,6 +161,11 @@ def _supersede_active_render(project_id: str) -> bool:
         _active_renders.discard(project_id)
         return True
     return project_id not in _active_renders
+
+
+def _outputs_exist(written: str) -> bool:
+    """Whether a render that ended with code 0 left what it says it wrote (one path a line): one that did not is no export."""
+    return bool(written) and all(Path(p).exists() for p in written.split("\n"))
 
 
 class _RenderJob:
@@ -374,6 +409,12 @@ async def _run_render_detached(project_id: str, cmd: list[str], env: dict,
     proc = None
     echo_state = {"n": 0, "held": 0}
     try:
+        if _render_stops:
+            _waiting_renders[project_id] = job
+            await asyncio.gather(*list(_render_stops), return_exceptions=True)
+            if _waiting_renders.get(project_id) is not job:
+                return
+            del _waiting_renders[project_id]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -402,12 +443,16 @@ async def _run_render_detached(project_id: str, cmd: list[str], env: dict,
                     job.phase = p
         stdout = await proc.stdout.read()
         await proc.wait()
-        if proc.returncode == 0:
-            job.status, job.result, job.phase = "done", stdout.decode().strip(), "done"
+        written = stdout.decode().strip()
+        if proc.returncode == 0 and not _outputs_exist(written):
+            job.status, job.result = "error", "Render failed (it ended without writing its file)"
+        elif proc.returncode == 0:
+            job.status, job.result, job.phase = "done", written, "done"
             if cover is not None and output_path is not None:
                 await _extract_cover_frame(output_path, cover, job)
         else:
-            job.status, job.result = "error", f"Render failed (exit {proc.returncode})"
+            code = -15 if proc.returncode == -9 and proc in _stopped_renders else proc.returncode
+            job.status, job.result = "error", f"Render failed (exit {code})"
     except Exception as e:  # surface any spawn/IO failure to the viewer
         job.status, job.result = "error", str(e)
     finally:
@@ -2150,7 +2195,7 @@ class _LookMigrationUnit:
     workflow fans N child projects out over one shared lazy source, so opening
     all N asks for the same proxy path.
     """
-    __slots__ = ("kind", "src", "out", "color_space", "sdr_stretch", "targets", "job_id", "no_room")
+    __slots__ = ("kind", "src", "out", "color_space", "sdr_stretch", "targets", "job_id", "no_room", "wanted")
 
     def __init__(self, kind: str, src: str, out: str, color_space: str,
                  *, sdr_stretch: bool = False) -> None:
@@ -2164,6 +2209,7 @@ class _LookMigrationUnit:
         self.targets: list[tuple] = []
         self.job_id: str | None = None
         self.no_room = False              # not made because the disk had no room for it
+        self.wanted = False               # a step waits for it (`converted_for_a_step`, `convert_first`)
 
 
 # Pending units (FIFO) and the ones currently encoding. Together these are the
@@ -2179,7 +2225,8 @@ class _LookMigrationUnit:
 # starts once no preview is waiting, one at a time, and a preview that is asked
 # for while it runs is encoded beside it (`_look_migration_converting`): a short
 # clip added behind a long one is not left without a picture until the long
-# one is converted.
+# one is converted. A conversion that a step waits for (`converted_for_a_step`,
+# `convert_first`) is the next one, and waits for no preview.
 _look_migration_queue: list[_LookMigrationUnit] = []
 _look_migration_current: _LookMigrationUnit | None = None
 _look_migration_converting: _LookMigrationUnit | None = None
@@ -2200,8 +2247,13 @@ def _look_migration_pending(kind: str, out: str) -> _LookMigrationUnit | None:
 
 def _look_migration_enqueue(unit: _LookMigrationUnit) -> None:
     """Queue `unit` and make sure a worker is draining."""
-    global _look_migration_worker
     _look_migration_queue.append(unit)
+    _look_migration_wake()
+
+
+def _look_migration_wake() -> None:
+    """Have a worker look at the queue now."""
+    global _look_migration_worker
     if _look_migration_worker is None or _look_migration_worker.done():
         _look_migration_worker = asyncio.create_task(_look_migration_drain())
     elif _look_migration_news is not None:
@@ -2294,35 +2346,81 @@ async def _locked_writeback(project_paths, fn):
 
 async def _look_migration_drain() -> None:
     """Run the queued encodes, writing each result back into project.json as it
-    lands: previews one at a time, and a conversion when no preview is waiting,
-    also one at a time, with later previews beside it. Ends once both are done."""
+    lands: previews one at a time, and a conversion when there is no preview to
+    make or a step waits for it, also one at a time, with later previews beside
+    it. Ends once both are done."""
     global _look_migration_current, _look_migration_converting, _look_migration_worker, _look_migration_news
     _look_migration_news = news = asyncio.Event()
     converting: "asyncio.Task | None" = None
+    previewing: "asyncio.Task | None" = None
     try:
-        while _look_migration_queue or converting is not None:
+        while _look_migration_queue or converting is not None or previewing is not None:
             preview = next((u for u in _look_migration_queue if u.kind == "proxy"), None)
-            if preview is not None:
+            wanted = next((u for u in _look_migration_queue if u.wanted), None)
+            if preview is not None and previewing is None:
                 _look_migration_queue.remove(preview)
                 _look_migration_current = preview
-                await _finish_look_migration_unit(preview)
-            elif converting is None:
-                _look_migration_converting = _look_migration_queue.pop(0)
+                previewing = asyncio.create_task(_finish_look_migration_unit(preview))
+            elif converting is None and (wanted is not None or previewing is None):
+                _look_migration_converting = wanted or _look_migration_queue[0]
+                _look_migration_queue.remove(_look_migration_converting)
                 converting = asyncio.create_task(_finish_look_migration_unit(_look_migration_converting))
             else:
                 news.clear()
                 queued = asyncio.ensure_future(news.wait())
                 try:
-                    await asyncio.wait({converting, queued}, return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait({queued, *filter(None, (converting, previewing))},
+                                       return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     queued.cancel()
             if converting is not None and converting.done():
                 converting = None
+            if previewing is not None and previewing.done():
+                previewing = None
     finally:
         _look_migration_worker = None
         if converting is not None:
             converting.cancel()
             _look_migration_converting = None
+        if previewing is not None:
+            previewing.cancel()
+            _look_migration_current = None
+
+
+def convert_first(srcs: set[str]) -> None:
+    """Have the conversions of these clips that are queued done before those that nobody waits for."""
+    units = [unit for unit in _look_migration_queue if unit.kind == "normalize" and unit.src in srcs and not unit.wanted]
+    for unit in units:
+        unit.wanted = True
+    if units:
+        _look_migration_wake()
+
+
+async def converted_for_a_step(src: str, out: str, color_space: str, tell) -> str:
+    """The converted file of the clip `src`, for a step that can't start without it: `out`, there already, or made in
+    the queue, one after another like every conversion, but before those that nobody waits for. Any number of steps can
+    wait: they do it on the event loop, in no thread. `tell` gets the name of another clip while that one is converted
+    first, else None. Raises RuntimeError with the reason when there is no converted file at the end."""
+    if _is_fresh(out, src):
+        return out
+    unit = _look_migration_pending("normalize", out)
+    if unit is None:
+        unit = _LookMigrationUnit("normalize", src, out, color_space)
+        _look_migration_queue.append(unit)
+    unit.wanted = True
+    _look_migration_wake()
+    # An export may make the file meanwhile, and a queue that serve stopped goes nowhere.
+    while unit in _look_migration_units() and _look_migration_worker is not None and not _is_fresh(out, src):
+        first = _look_migration_converting
+        tell(None if first in (None, unit) else os.path.basename(first.src))
+        await asyncio.sleep(0.5)
+    job = get_job(unit.job_id) or {}
+    if job.get("status") == "done":
+        return job["result"]["path"]
+    if _is_fresh(out, src):
+        return out
+    error = job.get("error")
+    raise RuntimeError((error.get("message") if isinstance(error, dict) else error) or "its conversion was stopped")
 
 
 async def _finish_look_migration_unit(unit: _LookMigrationUnit) -> None:
@@ -2435,7 +2533,7 @@ async def _run_look_migration_unit(unit: _LookMigrationUnit) -> str | None:
     else:
         try:
             await asyncio.to_thread(_check_room_to_convert, unit.src, unit.out)
-            await run_normalize_job(unit.job_id, unit.src, unit.color_space, out=unit.out)
+            await run_normalize_job(unit.job_id, unit.src, unit.color_space, out=unit.out, wanted=unit.wanted)
         except DiskFull as full:
             set_error(unit.job_id, full.detail())
 
@@ -2934,6 +3032,44 @@ def _conversion_owed(src: str, color_space: str, info: dict | None = None) -> tu
 def _owes_conversions(project: dict) -> bool:
     """Whether the project, or a clip of it, still owes a background conversion."""
     return (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True or bool(_owed_clips(project))
+
+
+def _owed_on_the_tracks(project_json: str) -> set[str]:
+    """The files of the clips on the project's tracks that still wait for the conversion that a package for another
+    editor holds. An HDR project's clips go into one as they came."""
+    from lib.types.colorspace import is_hdr
+    try:
+        project = json.loads(Path(project_json).read_text(encoding="utf-8"))
+        space = _color_space_of(project)
+        if is_hdr(space):
+            return set()
+        every = (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True
+        marked = {item["src"] for item in _owed_clips(project)}
+        items = [item for items in track_items(project) for item in items or [] if isinstance(item, dict) and isinstance(item.get("src"), str)]
+        return {item["src"] for item in items if item["src"] in marked
+                or (every and item.get("type") == "video" and _conversion_owed(item["src"], space))}
+    except (OSError, ValueError):
+        return set()
+
+
+def shown_in_recorded_colors(project_json: str) -> list[str]:
+    """The HDR clips on an SDR project's tracks that aren't converted yet, by name: a frame sampled from the project
+    shows them in the colors they were recorded in. Asks about the clips that are marked, and those that were asked
+    about before (a failed conversion clears its mark); `_conversion_owed` keeps its answers, so a file is probed once."""
+    from lib.normalize import normalized_output_path
+    try:
+        project = json.loads(Path(project_json).read_text(encoding="utf-8"))
+        space = _color_space_of(project)
+        every = (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True
+        marked = {item["src"] for item in _owed_clips(project)}
+        srcs = dict.fromkeys(item["src"] for items in track_items(project) for item in items or []
+                             if isinstance(item, dict) and item.get("type") == "video" and isinstance(item.get("src"), str))
+        return [
+            os.path.basename(src) for src in srcs
+            if (every or src in marked or (src, space) in _owed_answers)
+            and (_conversion_owed(src, space) or [None])[0] == normalized_output_path(src, space, tonemapped=True)]
+    except (OSError, ValueError):
+        return []
 
 
 async def _ensure_background_normalize(
@@ -4311,6 +4447,7 @@ async def _stop_project_writers(project_id: str, project_dir: Path) -> None:
     proc = _render_procs.pop(project_id, None)
     if proc is not None:
         _kill_render_proc(proc)
+    _drop_waiting_render(project_id)
     _active_renders.discard(project_id)
     uploads = resolve_workspace() / "_uploads"
     folder = project_dir.resolve()
@@ -5002,7 +5139,8 @@ def _follow_converted_srcs(merged: dict, existing: dict) -> None:
     """Point each new or changed video item that plays a clip's original at the converted file the project has that clip
     on by now, in place. A save made from an answer older than the conversion (a clip dropped the moment its import was
     done, a path an agent remembers, an undo) would else put the original back beside it, and one clip would be two
-    files to everything that matches an item to its source."""
+    files to everything that matches an item to its source. A file newer than the conversion is not what it was made
+    from: a teammate has put another recording in its place."""
     def clips(project):
         return [(item, (item.get("id"), item["src"])) for item in _look_migration_items(project) if isinstance(item["src"], str)]
 
@@ -5010,7 +5148,7 @@ def _follow_converted_srcs(merged: dict, existing: dict) -> None:
     converted = {stem: src for _id, src in before if (stem := source_stem(src))}
     for item, key in clips(merged):
         path = converted.get(os.path.splitext(item["src"])[0]) if key not in before else None
-        if path and os.path.isfile(path) and original_of(path) == item["src"]:
+        if path and original_of(path) == item["src"] and _is_fresh(path, item["src"]):
             item["src"] = path
             item.pop(BACKGROUND_NORMALIZE_KEY, None)
 
@@ -6339,7 +6477,8 @@ def _with_speech_set(script_args: list[str], project_dir: Path, project_json: Pa
         doc = json.loads(Path(project_json).read_text())
         if not isinstance(doc, dict):
             return args
-        name = "speech-set-export.json"
+        # Its own name: the export this one takes the place of removes its file when it ends, after this one is written.
+        name = f"speech-set-export-{uuid.uuid4().hex[:12]}.json"
         return [*args, "--speech-set", str(write_speech_set(doc, project_dir, name))]
     except (OSError, ValueError):
         return args
@@ -6871,7 +7010,7 @@ async def cancel_render(project_id: str):
     if proc is not None:
         _kill_render_proc(proc)
         return {"cancelled": True}
-    return {"cancelled": False}
+    return {"cancelled": _drop_waiting_render(project_id)}
 
 
 @router.get("/projects/{project_id}/render/status")
@@ -7428,7 +7567,7 @@ async def put_project_overlay(
         raise bad_request("empty_body", "Overlay JSX body is required")
 
     try:
-        jsx_text = body_bytes.decode("utf-8")
+        body_bytes.decode("utf-8")
     except UnicodeDecodeError:
         raise bad_request("invalid_encoding", "Overlay body must be UTF-8 text")
 
@@ -7440,7 +7579,7 @@ async def put_project_overlay(
     def write() -> bool:
         target.parent.mkdir(parents=True, exist_ok=True)
         created = not target.exists()
-        target.write_text(jsx_text, encoding="utf-8")
+        target.write_bytes(body_bytes)      # as sent: text mode writes Windows line ends, which an edit of this text then misses
         return created
 
     created = write()

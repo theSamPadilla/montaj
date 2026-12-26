@@ -86,7 +86,7 @@ def test_put_overlay_writes_jsx_to_workspace(project_id):
 
     on_disk = Path(body["path"])
     assert on_disk.exists()
-    assert on_disk.read_text() == HEADLINE_JSX
+    assert on_disk.read_bytes() == HEADLINE_JSX.encode("utf-8")
 
 
 # Task 3: Idempotent overwrite
@@ -106,7 +106,17 @@ def test_put_overlay_overwrite_returns_200(project_id):
     )
     assert second.status_code == 200
     assert second.json()["created"] is False
-    assert Path(second.json()["path"]).read_text() == "// v2 — updated"
+    assert Path(second.json()["path"]).read_bytes() == "// v2 — updated".encode("utf-8")
+
+
+@pytest.mark.parametrize("text", ["const a = 1\nconst b = 2\n", "const a = 1\r\nconst b = 2\r\n"])
+def test_put_overlay_keeps_the_line_ends_it_is_sent(project_id, text):
+    """An edit of a text finds what it looks for only where the file is the text that was sent. Windows got its own line
+    ends, and one more at every save."""
+    for _ in range(2):
+        res = client.put(f"/api/projects/{project_id}/overlays/line-ends", content=text, headers={"Content-Type": "text/plain"})
+        assert Path(res.json()["path"]).read_bytes() == text.encode("utf-8")
+        assert res.json()["bytes"] == len(text)
 
 
 # Task 4: Name validation

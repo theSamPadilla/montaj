@@ -188,6 +188,11 @@ def test_export_argv_carries_the_set_of_the_rendered_json(pd):
     assert json.loads(Path(argv[i + 1]).read_text()) == speech_set(conv, pd)
     # replaced, never doubled
     assert _with_speech_set(argv, pd, pd / "project.json").count("--speech-set") == 1
+    # an export that takes the place of a running one has a file of its own: the old one removes only its own
+    again = _with_speech_set(argv, pd, pd / "project.json")
+    assert again[again.index("--speech-set") + 1] != argv[i + 1]
+    Path(argv[i + 1]).unlink()
+    assert json.loads(Path(again[again.index("--speech-set") + 1]).read_text())
 
 
 def test_write_is_atomic_file(pd):

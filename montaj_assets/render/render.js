@@ -60,7 +60,8 @@ import { spawnSync, spawn } from 'child_process'
 import { bundleComponent, cleanupBundle } from './bundle.js'
 import { lowerPriority } from './load.js'
 import { isMain as isMainModule }        from './is-main.js'
-import { renderAllSegments, planChunks, chunkJobs, currentRenderPlan, stopSignal, bakeTotal, createBakeProgress }  from './renderer.js'
+import { renderAllSegments, planChunks, chunkJobs, currentRenderPlan, stopSignal, workersLive, bakeTotal, createBakeProgress }  from './renderer.js'
+import { endOnStop } from './stop-signal.js'
 import { openSegmentCache, SEGMENT_CACHE_DIR } from './segment-cache.js'
 import { readMemoryPressure } from './memory.js'
 import { isChildKilled }              from './child-killed.js'
@@ -297,6 +298,7 @@ function designCanvasFor(resolution) {
 // ---------------------------------------------------------------------------
 
 if (isMain) {
+  endOnStop({ busy: workersLive })
   const argv = process.argv.slice(2)
 
   if (!argv.length || argv[0] === '--help') {
@@ -749,7 +751,7 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
   // 3D36: each cinematic spec gets its host's cache key now, before any chunk is planned (no host fails here).
   logExposureNotes(await linkHostExposures(segmentSpecs, exposureItemId))
   try { await stampCinematic(segmentSpecs) } catch (e) { fail(e.code || 'render_error', e.message) }
-  const { imageItems, videoItems } = collectAllItems(projectJson)
+  let { imageItems, videoItems } = collectAllItems(projectJson)
   const background = backgroundClips(projectJson, projectDir, segDir)
 
   // Every http(s) URL an overlay's props name, fetched once, now, by Node: the
@@ -778,7 +780,10 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
   // A smart-detected key is persisted back to project.json so subsequent
   // renders skip the detection step.
   const { colorSpace: projectColorSpace, detectedFrom, downgraded } = resolvePictureColorSpace(projectJson, settings, videoItems)
-  if (downgraded) log(`rendering in SDR: ${settings.colorSpace} is only the project default and no video on screen is HDR`)
+  if (downgraded) {
+    log(`rendering in SDR: ${settings.colorSpace} is only the project default and no video on screen is HDR`)
+    ;({ imageItems, videoItems } = sdrClipsAsTheyCame(projectJson, transferCache))
+  }
   if (detectedFrom != null) {
     log(`colorSpace not set — smart-detected ${projectColorSpace} from ${detectedFrom} clip(s); writing back to project.json`)
     // Re-reads the raw JSON itself (projectJson in memory has absolute srcs) and
@@ -1204,13 +1209,15 @@ async function estimateMain(projectPath, { out = null, workers = null, exportMod
   // §378: what the picture needs, for the export window's Format row. null: not worked out.
   let pictureColor = null
   const segmentSpecs = collectPuppeteerSegments(projectJson, fps, renderWidth, renderHeight, segDir)
-  const { imageItems, videoItems } = collectAllItems(projectJson)
+  let { imageItems, videoItems } = collectAllItems(projectJson)
   const captureScale = captureScaleFor(settings.resolution)
   // As main() does: planChunks' memory plan prices a 2D worker by its capture (memory.js captureWorkerBytes).
   for (const spec of segmentSpecs) spec.captureScale = captureScale
-  stampSourceProbes(videoItems, new Map())
+  const transferCache = new Map()
+  stampSourceProbes(videoItems, transferCache)
   const picture = resolvePictureColorSpace(projectJson, settings, videoItems)
   const { colorSpace: projectColorSpace } = picture
+  if (picture.downgraded) ({ imageItems, videoItems } = sdrClipsAsTheyCame(projectJson, transferCache))
   pictureColor = { colorSpace: picture.colorSpace, hdrVisible: picture.hdrVisible }
   const exportPlan = planExport({ exportMode, projectColorSpace, outputPath })
   const disk = planDisk({
@@ -1465,7 +1472,7 @@ async function cinematicStillsMain(projectPath, opts = {}) {
     const ids = new Set(drawn.map((s) => s.id))
     const off = onCinematicFrame((f) => { if (ids.has(f.id)) timed.set(`${f.id}\n${f.frame}`, { frame: f.frame, ms: f.ms, peakBytes: f.peakBytes, gpuBytes: f.gpuBytes, gpuLimitBytes: f.gpuLimitBytes }) })
     const workDirs = []
-    let unmeasured = new Set() // the shots drawn at their own exposure because the one they name could not be measured
+    let unkept = new Set() // the shots the next export must draw again (renderAllSegments)
     try {
       log(`cinematic stills: ${todo.length} of ${wanted.length} frame(s) to draw, ${wanted.length - todo.length} kept; drawing ${todo.map((w) => `${w.t} s`).join(', ')}...`)
       // A shot drawn at another's exposure needs that shot's page too, to measure it from.
@@ -1475,7 +1482,7 @@ async function cinematicStillsMain(projectPath, opts = {}) {
         ...w.spec, frameFrom: w.frame, frameTo: w.frame + 1, cinematicTest: true, keepFrames: folderOf.get(w.spec).dir,
         outputPath: join(testDir, `test-${i}-${basename(w.spec.outputPath)}`),
       }))
-      unmeasured = new Set((await renderAllSegments(trimmed, { workers: 1, motionBlur })).filter((r) => r.unmeasured).map((r) => r.id))
+      unkept = new Set((await renderAllSegments(trimmed, { workers: 1, motionBlur })).filter((r) => r.unkept).map((r) => r.id))
     } finally {
       off()
       for (const dir of workDirs) { try { cleanupBundle(dir) } catch {} }
@@ -1488,7 +1495,7 @@ async function cinematicStillsMain(projectPath, opts = {}) {
         throw Object.assign(new Error(`The Cinematic still at ${w.t} s was not drawn (the renderer kept no frame ${w.frame} of ${w.spec.id}).`), { code: 'render_error' })
       }
       // Without its report a still is drawn again the next time (keptStill).
-      if (!unmeasured.has(w.spec.id)) keepStillMeta(dir, w.frame, info)
+      if (!unkept.has(w.spec.id)) keepStillMeta(dir, w.frame, info)
       report.set(idOf(w.spec, w.frame), info)
     }
   }
@@ -2279,31 +2286,66 @@ function planSdrPass(pristineProject, { projectColorSpace, prepare = null }) {
 
 /**
  * Replace each video item on an enabled track of `project` with its SDR layer's
- * item (sdrLayerFor), carrying the layer under SDR_LAYER. Disabled tracks render
- * nothing and are left alone. Rewrites project.tracks, keeping its shape; the
- * raw items are never mutated.
+ * item (sdrLayerFor), carrying the layer under SDR_LAYER.
  */
 function applySdrLayers(project) {
-  if (!Array.isArray(project.tracks)) return
-  // One ffprobe per distinct path per call, not one per item.
+  const deps = probingEachOnce()
+  replaceVideoItems(project, (item) => {
+    const layer = sdrLayerFor(item, deps)
+    layer.item[SDR_LAYER] = layer
+    return layer.item
+  })
+}
+
+/**
+ * The items of an HDR project whose picture needs no HDR (resolvePictureColorSpace `downgraded`), collected anew: a clip
+ * SDR by origin plays from the file it came as. Its conversion into the project's HDR space is only a cache, and graded
+ * back to SDR it is darker than the clip: by 9 to 42 of 255 on average in four real ones (measured 2026-12-26).
+ *
+ * Everything else stays: a clip HDR by origin, which is not on screen here, one whose cache is SDR already, and one that
+ * cannot be read, for which the export must not fail when only its place on the timeline is known.
+ */
+function sdrClipsAsTheyCame(projectJson, transferCache) {
+  const deps = probingEachOnce()
+  replaceVideoItems(projectJson, (item) => {
+    try {
+      const { item: own, grade } = sdrLayerFor(item, deps)
+      const converted = item.normalizedSrc && isHdr(detectFromTransfer(deps.probe(item.normalizedSrc).transfer))
+      return !grade && (converted || own.src !== item.src) ? own : item
+    } catch {
+      return item
+    }
+  })
+  const items = collectAllItems(projectJson)
+  stampSourceProbes(items.videoItems, transferCache)
+  stampCutoutMatrices(items.videoItems, transferCache)
+  return items
+}
+
+/** sdrLayerFor's `deps` with one ffprobe per distinct path, not one per item. */
+function probingEachOnce() {
   const probed = new Map()
-  const deps = {
+  return {
     ...defaultDeps,
     probe: (path) => {
       if (!probed.has(path)) probed.set(path, probeMedia(path))
       return probed.get(path)
     },
   }
-  const toLayer = (item) => {
-    if (item?.type !== 'video') return item
-    const layer = sdrLayerFor(item, deps)
-    layer.item[SDR_LAYER] = layer
-    return layer.item
-  }
+}
+
+/**
+ * Give each video item on an enabled track of `project` to `replace`. Disabled
+ * tracks render nothing and are left alone. Rewrites project.tracks, keeping its
+ * shape; `replace` must not mutate the raw items.
+ */
+function replaceVideoItems(project, replace) {
+  if (!Array.isArray(project.tracks)) return
+  const each = (item) => (item?.type === 'video' ? replace(item) : item)
   project.tracks = project.tracks.map((track) => {
-    if (Array.isArray(track)) return track.map(toLayer)
+    if (Array.isArray(track)) return track.map(each)
     if (track && Array.isArray(track.items) && track.enabled !== false) {
-      return { ...track, items: track.items.map(toLayer) }
+      return { ...track, items: track.items.map(each) }
     }
     return track
   })

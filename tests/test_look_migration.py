@@ -84,7 +84,7 @@ def encodes(monkeypatch) -> _Encodes:
         Path(out).write_bytes(b"proxy")
         set_done(job_id, {"path": out, "skipped": False})
 
-    async def _fake_normalize(job_id, input_path, color_space, *, out=None):
+    async def _fake_normalize(job_id, input_path, color_space, *, out=None, wanted=False):
         rec.normalize.append((input_path, out))
         if rec.gate is not None:
             await rec.gate.wait()
@@ -912,7 +912,7 @@ def test_vivid1_master_is_requeued_at_natural1(workspace, probe_hdr, monkeypatch
     calls: list = []
     gate: dict = {}
 
-    async def _fake_normalize(job_id, input_path, color_space, *, out=None):
+    async def _fake_normalize(job_id, input_path, color_space, *, out=None, wanted=False):
         calls.append((input_path, color_space, out))
         await gate["event"].wait()
         Path(out).write_bytes(b"natural-master")

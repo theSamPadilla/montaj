@@ -337,6 +337,7 @@ def test_the_apply_cuts_through_the_speech_edit_save(tmp_path, stub_transcribe, 
     stub_transcribe(retake_transcript())
     d = make_project(tmp_path)
     plan, _ = run(d, monkeypatch=monkeypatch)
+    assert (d / "cut-plan.md").read_bytes() == plan["text"].encode("utf-8")
     unsaved = touch_unsaved(d)
     commits = int(git(d, "rev-list", "--count", "HEAD"))
     (d / "cut-plan.md").write_text(dropped(plan["text"], *TAKEN))         # the agent takes the labeled takes
@@ -345,7 +346,7 @@ def test_the_apply_cuts_through_the_speech_edit_save(tmp_path, stub_transcribe, 
     assert int(git(d, "rev-list", "--count", "HEAD")) == commits + 1
     assert git(d, "log", "-1", "--format=%s").strip() == "version: before cut"
     assert git(d, "show", "HEAD:project.json") == unsaved
-    assert (d / "speech-text.md").is_file()
+    assert b"\r" not in (d / "speech-text.md").read_bytes()
     assert out == {"project": "cut-fixture", "mode": "applied", "version": "version: before cut",
                    "duration": out["duration"], "undo": 'Restore the version "version: before cut".',
                    "hardCuts": out["hardCuts"], "hardCutAt": out["hardCutAt"], "layers": {}, "seams": out["seams"]}

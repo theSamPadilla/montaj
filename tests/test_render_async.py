@@ -29,7 +29,8 @@ PID = "44444444-4444-4444-8444-444444444444"
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(monkeypatch):
+    monkeypatch.setattr(projects_mod, "_outputs_exist", bool)   # the fakes write no file (test_render_stop.py checks it)
     projects_mod._active_renders.clear()
     projects_mod._render_procs.clear()
     projects_mod._render_jobs.clear()
