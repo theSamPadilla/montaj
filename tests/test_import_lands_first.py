@@ -103,7 +103,8 @@ def test_the_clip_is_there_before_its_conversion_and_moves_onto_it(project, enco
         clip = await _add(project, path)
         assert ingests == ["lazy"]
         assert clip["src"] == str(path)
-        assert _source(project, clip) == clip
+        # Its preview is made behind the answer, so on a slow machine it is in the project already.
+        assert {**_source(project, clip), "proxySrc": None} == {**clip, "proxySrc": None}
         assert clip[BACKGROUND_NORMALIZE_KEY] is True
         _place(project, "dropped", clip["src"])     # a person drops it while it converts
         while not encodes.normalize:

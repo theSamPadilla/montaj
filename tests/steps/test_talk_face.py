@@ -207,7 +207,7 @@ def test_body_key_at_zero_is_no_turn_so_additive_play_keeps_the_posture(tmp_path
 def test_no_body_move_when_the_skeleton_has_no_body_bone(tmp_path):
     d = make_model(tmp_path)
     m = json.loads((d / "model.json").read_text())
-    m["skeleton"] = [r for r in G.REFERENCE["rows"] if r[0] in ("hips", "neck", "head")]
+    m["skeleton"] = [list(r) for r in G.REFERENCE["rows"] if r[0] in ("hips", "neck", "head")]
     m["skeleton"][1][1] = "hips"  # neck hangs from hips
     (d / "model.json").write_text(json.dumps(m))
     res = step(tmp_path, "--model", str(d / "model.json"))

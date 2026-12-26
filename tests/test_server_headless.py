@@ -87,13 +87,13 @@ def test_default_mode_spa_route_registered():
     app = _reload_server_with_headless(False)
     # Don't actually GET (would try to read dist/ or proxy to Vite).
     # Instead, inspect the route table.
-    paths = [r.path for r in app.routes]
+    paths = [getattr(r, "path", None) for r in app.routes]     # newer FastAPI lists an included router as one entry
     assert "/{full_path:path}" in paths
 
 
 def test_headless_mode_spa_route_not_registered():
     app = _reload_server_with_headless(True)
-    paths = [r.path for r in app.routes]
+    paths = [getattr(r, "path", None) for r in app.routes]
     assert "/{full_path:path}" not in paths
 
 

@@ -7,9 +7,10 @@ from lib import ffmpeg_static
 
 
 def _make_zip(binary_name: str, content: bytes) -> bytes:
+    """The same bytes at any time: zipped with the clock's time, a second zip of the same file misses the first one's sum."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
-        z.writestr(binary_name, content)
+        z.writestr(zipfile.ZipInfo(binary_name, (2026, 1, 1, 0, 0, 0)), content)
     return buf.getvalue()
 
 

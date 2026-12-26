@@ -734,9 +734,10 @@ def test_the_real_measurer_sees_text_spill_out_of_its_box(tmp_path):
 
 
 @pytest.mark.skipif(not _has_render(), reason="needs node and the render bundle's puppeteer")
-def test_a_tight_heading_at_the_top_edge_is_not_off_the_frame(tmp_path, monkeypatch):
+def test_a_tight_heading_at_the_top_edge_is_not_off_the_frame(tmp_path, tmp_path_factory, monkeypatch):
     # its glyphs rise ~10 px past a line-height of 1 at 160 px: inside the 30% slack, so the box stays the element's
-    monkeypatch.setenv("TMPDIR", str(tmp_path))   # a fresh sample cache
+    # a fresh sample cache; a short name, as Chrome keeps a socket in there and Linux ends a socket's path at 107 characters
+    monkeypatch.setenv("TMPDIR", str(tmp_path_factory.mktemp("t")))
     tight = ("export default function O() { return <div style={{position: 'absolute', left: 100, top: 0, width: 880, "
              "fontSize: 160, lineHeight: 1, fontWeight: 800, color: 'white'}}>Big</div> }")
     path, _ = _project(tmp_path, overlays=[{"id": "ov-top", "start": 1, "end": 3, "jsx": tight}])

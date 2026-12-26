@@ -239,11 +239,10 @@ def test_an_export_into_library_of_the_real_home_is_refused(places):
     agents.mkdir(parents=True)
     refused(schema, {"out": str(agents)})
     refused(schema, {"out": str(places["home"] / "Library")})
-    # spelled in another case (a case-insensitive disk keeps the spelling given)
+    # spelled in another case, where the disk takes both for one folder (it keeps the spelling given)
     other_case = places["home"] / "LIBRARY" / "LaunchAgents"
-    if not other_case.exists():
-        other_case.mkdir(parents=True)
-    refused(schema, {"out": str(other_case)})
+    if other_case.exists():
+        refused(schema, {"out": str(other_case)})
     docs = places["home"] / "Documents"
     docs.mkdir()
     allowed(schema, {"out": str(docs)})

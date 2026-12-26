@@ -12,7 +12,7 @@ options:
                         Music vendor to use. ElevenLabs music needs their paid
                         plan.
   --model MODEL         Override the vendor's default model (Gemini default:
-                        lyria-3.5, ~68s tracks)
+                        lyria-4)
   --seed SEED           RNG seed for reproducible outputs. Gemini only;
                         ignored for ElevenLabs.
   --with-vocals         Allow vocals in the output. Gemini only; ElevenLabs
