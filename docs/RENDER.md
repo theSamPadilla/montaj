@@ -247,6 +247,13 @@ the entire project down to SDR.
 `"colorSpace"` in the HTTP intake JSON, to force a specific working space
 regardless of source detection.
 
+**An HDR project with no HDR on screen exports SDR**, unless its color space
+was chosen by hand (`settings.colorSpaceSource: "explicit"`). A clip that was
+SDR when it came is then read from its own file, as in an SDR project, and not
+from `normalizedSrc`, its conversion into the project's HDR space: graded back
+to SDR, that one comes out darker than the clip. The SDR pass
+(`--export sdr|both`) picks the same way, clip by clip.
+
 **Per-color-space behavior in the segment encoder.** `encode-segment.js`
 reads `settings.colorSpace` and looks up the spec at compose time. SDR
 projects emit `libx264 yuv420p` with `bt709` color metadata; HDR projects
