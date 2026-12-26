@@ -10,6 +10,7 @@ completion) so a post-completion status poll can still read it. Reuses the
 ``_FakeProc``/``_FakeStream`` mocking style from test_render_detach.py.
 """
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -288,6 +289,7 @@ def test_render_status_done_includes_output_path(tmp_path):
         "status": "done", "phase": "done",
         "outputPath": "/p/output/x.mp4",
         "outputPaths": ["/p/output/x.mp4"],
+        "unconverted": [],
     }
 
 
@@ -304,7 +306,27 @@ def test_render_status_done_with_export_both_splits_output_paths(tmp_path):
         "status": "done", "phase": "done",
         "outputPath": "/p/output/x.mp4",  # first line only, compat with single-path readers
         "outputPaths": ["/p/output/x.mp4", "/p/output/x-sdr.mp4"],
+        "unconverted": [],
     }
+
+
+def test_render_status_done_names_the_clips_that_could_not_be_converted(monkeypatch, tmp_path):
+    clips = ["/p/Café 1.mov", "C:\\clips\\b [2].mov"]
+    proc = _FakeProc(
+        stderr_lines=[
+            b"[montaj render] exported unconverted: [an overlay's own words]\n",
+            f"\x1b[36m[montaj render]\x1b[0m exported unconverted: {json.dumps(clips, ensure_ascii=False)}\n".encode(),
+            b"[montaj render] done\n",
+        ],
+        stdout_blob=b"/p/output/x.mp4\n",
+    )
+    _patch_spawn(monkeypatch, proc)
+    job = _RenderJob()
+    _reserve(job)
+    pp = tmp_path / "project.json"
+
+    asyncio.run(_run_render_detached(PID, ["node", "render.js"], {}, pp, pp, job))
+    assert asyncio.run(render_status(PID, project_dir=tmp_path))["unconverted"] == clips
 
 
 def test_render_status_error_includes_error_and_log_tail(tmp_path):

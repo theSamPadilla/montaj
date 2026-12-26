@@ -9,11 +9,12 @@
 // render.js reads MONTAJ_PYTHON at import, so the env is set first.
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { FFMPEG } from '../ffmpeg-bin.js'
 
 const WORK = mkdtempSync(join(tmpdir(), 'montaj-normalize-stall-'))
 after(() => rmSync(WORK, { recursive: true, force: true }))
@@ -43,7 +44,7 @@ if (mode === 'grow') {
 
 process.env.MONTAJ_PYTHON = STUB
 process.env.MONTAJ_NORMALIZE_STALL_MS = '400'
-const { normalizeIfNeeded, killNormalizeTree, buildNormalizedOutputPath } = await import('../render.js')
+const { normalizeIfNeeded, killNormalizeTree, buildNormalizedOutputPath, unconverted } = await import('../render.js')
 
 let n = 0
 function setup(mode) {
@@ -65,6 +66,7 @@ test('items sharing a src share one conform', async () => {
   assert.equal(lines().length, 1)
   assert.equal(new Set(r).size, 1)
   assert.notEqual(r[0], src)
+  assert.equal(unconverted.has(src), false)
 })
 
 test('a stalled conform is killed with its child, its tmp file removed, and falls back to src', async () => {
@@ -79,6 +81,28 @@ test('a stalled conform is killed with its child, its tmp file removed, and fall
   // A later item on the same src falls back at once rather than conforming again.
   assert.equal(await normalizeIfNeeded(src, 'sdr_bt709', false), src)
   assert.equal(lines().filter((l) => !l.startsWith('child')).length, 1)
+  assert.equal(unconverted.has(src), true)
+})
+
+test('an export whose conforms fail is made, and names the clips it shows as they are', () => {
+  const { dir } = setup('ok')
+  const clips = ['Café 1.mp4', 'b.mp4'].map((name) => join(dir, name))
+  for (const clip of clips) {
+    const r = spawnSync(FFMPEG, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30:duration=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip], { encoding: 'utf8' })
+    assert.equal(r.status, 0, r.stderr)
+  }
+  const item = (src, start) => ({ id: `at-${start}`, type: 'video', src, start, end: start + 1, inPoint: 0, outPoint: 1, muted: true })
+  writeFileSync(join(dir, 'project.json'), JSON.stringify({
+    version: '0.2', id: 'as-they-are', name: 'as they are', status: 'final', settings: { resolution: [64, 64], fps: 30, colorSpace: 'sdr_bt709' },
+    tracks: [{ id: 'main', items: [item(clips[0], 0), item(clips[1], 1), item(clips[0], 2)] }],
+  }))
+  const out = join(dir, 'out.mp4')
+  const env = { ...process.env, MONTAJ_PYTHON: process.execPath }     // node knows no `-m`: a conform that fails, on Windows too
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('../render.js', import.meta.url)), join(dir, 'project.json'), '--out', out], { env, encoding: 'utf8', timeout: 120_000 })
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(existsSync(out), true)
+  // The line serve reads (projects.py _note_unconverted).
+  assert.deepEqual(JSON.parse(/ exported unconverted: (\[.*\])$/m.exec(r.stderr)[1]).sort(), [...clips].sort())
 })
 
 test('a conform that keeps growing outlives the stall window', async () => {

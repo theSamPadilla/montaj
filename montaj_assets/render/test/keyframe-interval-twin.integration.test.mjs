@@ -48,6 +48,8 @@ const FILES = {
   '23.976 a second.mp4': [96 * 1001 / 24000, (out) => ff([...picture(96 * 1001 / 24000, '24000/1001'), ...h264(), out])],
   'pictures left out, the last too.mp4': [5.9, (out) => ff([...picture(6), '-vf', "select='lt(mod(n,9),6)'", '-fps_mode', 'vfr', ...h264(), out])],
   'the sound goes on.mp4': [4, (out) => ff([...picture(4), ...sound(12), ...h264(), '-c:a', 'pcm_s16le', '-f', 'mov', out])],
+  '240 a second.mp4': [2, (out) => ff([...picture(2, 240), ...h264(), out])],
+  '1,000 a second.mp4': [1, (out) => ff([...picture(1, 1000), ...h264(), out])],
   '9.9 s.mp4': [9.9, (out) => ff([...picture(9.9), ...h264(), out])],
   '10 s.mp4': [10, (out) => ff([...picture(10), ...h264(), out])],
   'trimmed without encoding.mp4': [6, (out) => ff(['-ss', '2', '-i', path.join(dir, 'no B-frames.mp4'), '-c', 'copy', out])],
@@ -58,6 +60,11 @@ const FILES = {
   'one keyframe.mkv': [NONE, (out) => again('one keyframe.mp4', [], out)],
   'one keyframe.ts': [NONE, (out) => again('one keyframe.mp4', [], out)],
   'was an MKV.mp4': [NONE, (out) => again('one keyframe.mkv', [], out)],
+  // Two pictures a millisecond apart, and the last one shown for one: every time is a whole number of milliseconds.
+  'was an MKV, in steps of a millisecond.mp4': [NONE, (out) => {
+    again('no B-frames.mp4', [], path.join(dir, 'no B-frames.mkv'))
+    again('no B-frames.mkv', ['-bsf:v', "setts=ts='if(eq(N,90),TS-32,TS)':duration='if(eq(N,179),1,DURATION)'"], out)
+  }],
   '23.976 a second in ticks of 90000.mp4': [NONE, (out) => ff([...picture(4, '24000/1001'), ...h264(), '-video_track_timescale', '90000', out])],
   // One keyframe in the 10 s that are read, and more to come, or less than the header says.
   '10.1 s.mp4': [NONE, (out) => ff([...picture(10.1), ...h264(), out])],

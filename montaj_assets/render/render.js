@@ -35,7 +35,7 @@
  * launches a browser and the host's renderer, so it takes as long as two frames
  * plus the host's one-off setup. No host fails it with cinematic_unavailable.
  * §845: the frames it timed are kept in render/cinematic-estimates.json under
- * the shots' estimate key (the host's estimateKey: scene, samples, renderer,
+ * the tested shot's estimate key (the host's estimateKey: scene, samples, renderer,
  * computer; and the export's size and rate), and a test with the same key
  * answers at once from them, times the frames the project has now, with
  * `"remembered": true` and `testSeconds` 0.
@@ -983,6 +983,10 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
     log('intermediate files cleaned')
   }
 
+  // Read by serve (projects.py _note_unconverted): once such a clip has been
+  // converted after all, this export no longer shows the project as it is.
+  if (unconverted.size) log(`exported unconverted: ${JSON.stringify([...unconverted])}`)
+
   // Step output convention: final path on stdout. --export both emits two files;
   // the master keeps line 1 so every single-path reader (montaj render, Hub,
   // serve's job.result) still sees the same thing it always has, and the SDR
@@ -1290,15 +1294,21 @@ export const CINEMATIC_ESTIMATES_FILE = 'cinematic-estimates.json'
 const CINEMATIC_ESTIMATES_KEPT = 16
 
 /**
- * §845: the key the 2-frame test's frames are remembered under: every cinematic shot's host key (scene3d-host.js
- * estimateKeysOf; null remembers nothing) and the export's size, capture scale, rate and motion blur. Never a frame
- * window: a changed range is the same frames' cost times a new count.
+ * §845: the key the 2-frame test's frames are remembered under: the tested shot's host key (scene3d-host.js
+ * estimateKeysOf; none remembers nothing) and the export's size, capture scale, rate and motion blur. Never a frame
+ * window: a changed range is the same frames' cost times a new count. Nor another shot: an edit there changes neither
+ * these frames nor their time, and the frames of all shots are counted anew at every test.
  */
-export function cinematicEstimateKey(hostKeys, { width, height, captureScale, fps, motionBlur = null }) {
-  if (!Array.isArray(hostKeys) || !hostKeys.length) return null
+export function cinematicEstimateKey(hostKey, { width, height, captureScale, fps, motionBlur = null }) {
+  if (typeof hostKey !== 'string' || !hostKey) return null
   return createHash('sha256')
-    .update(JSON.stringify({ v: 1, shots: [...hostKeys].sort(), width, height, captureScale, fps, motionBlur }))
+    .update(JSON.stringify({ v: 1, shots: [hostKey], width, height, captureScale, fps, motionBlur }))
     .digest('hex').slice(0, 32)
+}
+
+/** That key for a test's plan (planCinematicTest), taken before the shot's capture scale is set. */
+async function testedShotKey(plan, look) {
+  return cinematicEstimateKey((await estimateKeysOf([plan.spec]))?.[0], look)
 }
 
 /** §845: the frames remembered under `key` (`[{ frame, ms, peakBytes?, ... }]`, as the test timed them), or null. */
@@ -1336,7 +1346,7 @@ export function rememberEstimate(file, key, timed, now = Date.now()) {
  * 3D36 --cinematic-test: the project as cinematic, its longest cinematic shot's first and middle frame rendered by the
  * host into a scratch folder (each a one-frame window of that shot, marked `cinematicTest`), timed by the host's own
  * per-frame report (onCinematicFrame), then the scratch removed. §845: the timed frames are remembered in the render
- * folder (CINEMATIC_ESTIMATES_FILE) under the shots' estimate key, and a test whose key matches answers from them at once
+ * folder (CINEMATIC_ESTIMATES_FILE) under that shot's estimate key, and a test whose key matches answers from them at once
  * (`remembered: true`), times the cinematic frames the project has now, without starting a browser or the host's renderer.
  */
 async function cinematicTestMain(projectPath, { out = null, quality = null } = {}) {
@@ -1349,7 +1359,7 @@ async function cinematicTestMain(projectPath, { out = null, quality = null } = {
   await stampCinematic([plan.spec])
   const captureScale = captureScaleFor(settings.resolution)
   const rememberFile = join(renderDir, CINEMATIC_ESTIMATES_FILE)
-  const key = cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur })
+  const key = await testedShotKey(plan, { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur })
   const before = rememberedEstimate(rememberFile, key)
   if (before) {
     const memory = cinematicMemory(before)
@@ -1406,8 +1416,8 @@ export async function prepareCinematicStills(projectPath, { out = null, quality 
   const wanted = planCinematicStills(specs, { fps, at, plan })
   const shots = [...new Set(wanted.map((w) => w.spec))]
   const captureScale = captureScaleFor(settings.resolution)
-  // The test's own key, taken as the test takes it (before any spec is stamped or scaled).
-  const estimateKey = at == null ? cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur }) : null
+  // The test's own key, taken as the test takes it.
+  const estimateKey = at == null ? await testedShotKey(plan, { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur }) : null
   logExposureNotes(await linkHostExposures(specs, exposureItemId))
   await stampCinematic(shots)
   const root = join(renderDir, CINEMATIC_STILLS_DIR)
@@ -1802,12 +1812,13 @@ function oneKeyframeLength(path) {
   try { found = JSON.parse(r.stdout) } catch { return 999 }
   const { packets = [], streams: [{ duration_ts: length, time_base: tick = '' } = {}] = [], format } = found
   const times = packets.map((p) => p.pts).sort((a, b) => a - b)
-  const step = packets.length < 2 ? 0 : Math.min(...times.slice(1).map((t, i) => t - times[i]))
-  const even = step > 0 && times.every((t) => (t - times[0]) % step === 0)
+  const steps = [...new Set(times.slice(1).map((t, i) => t - times[i]))]
+  const step = steps.length ? Math.min(...steps) : 0
+  const [num, den] = tick.split('/').map(Number)
+  const even = step > 0 && (steps.length === 1 || (step * num * 250 >= den && steps.every((s) => s % step === 0)))
   if (!(format?.format_name?.startsWith('mov,') && even && packets[0].flags.includes('K'))) return 999
   const before = Math.max(0, -times[0]) // a file trimmed without encoding keeps pictures from before its start
   const shown = times.at(-1) + step - Math.max(0, times[0])
-  const [num, den] = tick.split('/').map(Number)
   return Math.abs(shown - length) <= step ? (Math.max(shown, length) + before) * num / den : 999
 }
 
@@ -2929,6 +2940,9 @@ function normalizedMasterCache(out, src, projectColorSpace, tonemapped, { untagg
 // each of them spawned the same encode, to the same file.
 const normalizeInflight = new Map()
 
+/** The clips whose conform failed: this export shows them as they are. */
+export const unconverted = new Set()
+
 /** How long the conform's temporary output may stay the same size before it is called stalled: the conform's own limit
  * (lib/normalize.py). Not less, because a finished file is written once more to put its index first (+faststart), and
  * for a long clip on a slow disk that takes minutes in which it does not grow. */
@@ -3045,6 +3059,7 @@ function runNormalize(src, projectColorSpace, out) {
         // Surface stderr to render's log so the user sees what went wrong.
         log(`normalize of ${basename(src)} failed (${killedFor ? killedFor : signal ? `killed by ${signal}` : `exit ${code}`}); rendering the unconformed source`)
         if (stderr.trim()) log(`normalize stderr: ${ffmpegErrorTail(stderr)}`)
+        unconverted.add(src)
         resolve(src)
         return
       }
@@ -3055,6 +3070,7 @@ function runNormalize(src, projectColorSpace, out) {
     proc.on('error', (err) => {
       clearInterval(timer)
       log(`normalize spawn error: ${err.message}`)
+      unconverted.add(src)
       resolve(src)
     })
   })

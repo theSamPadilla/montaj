@@ -291,7 +291,9 @@ def _one_keyframe_length(path):
     conversion: one that isn't MP4 or MOV (in a transport stream a seek finds no
     keyframe to start from), one whose pictures aren't a whole number of steps
     apart (an MP4 that was an MKV has its times in whole milliseconds, and at 30
-    a second every third picture would come too late to be shown), and one whose
+    a second every third picture would come too late to be shown; where the steps
+    differ, a shortest one under 1/250 s says nothing, as any times are whole
+    numbers of one tick), and one whose
     pictures and header tell different lengths (cut off, or it goes on after the
     window). Twin of render.js oneKeyframeLength."""
     r = subprocess.run([
@@ -308,8 +310,9 @@ def _one_keyframe_length(path):
         length, tick = stream["duration_ts"], Fraction(stream["time_base"])
     except (ValueError, LookupError):
         return 999
-    step = min((b - a for a, b in zip(times, times[1:])), default=0)
-    even = step > 0 and all((t - times[0]) % step == 0 for t in times)
+    steps = {b - a for a, b in zip(times, times[1:])}
+    step = min(steps, default=0)
+    even = step > 0 and (len(steps) == 1 or step * tick * 250 >= 1 and all(s % step == 0 for s in steps))
     if not (container.startswith("mov,") and key_first and even):
         return 999
     before = max(0, -times[0])      # a file trimmed without encoding keeps pictures from before its start
