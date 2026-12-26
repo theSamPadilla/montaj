@@ -267,12 +267,15 @@ async function renderMovie(job, { fps, width, height, designW, designH, projectD
       frameFrom: frameOffset,
       frameTo: frameOffset + frameCount,
       outputPath: join(scratch, 'capture.mkv'),
+      // Laid on whole: over a transparent canvas ffmpeg's `overlay` is not the same each time where its threads meet, and a part has
+      // them meet elsewhere.
+      findDrawn: false,
     }
     const [captured] = await renderAllSegments([segment], { workers, motionBlur })
 
     // The capture's frame 0 is the movie's frame 0.
     const duration = frameCount / fps
-    const ov = { webmPath: captured.webmPath, startSeconds: 0, drawn: captured.drawn }
+    const ov = { webmPath: captured.webmPath, startSeconds: 0 }
     overlayDescriptor(spec, ov)
 
     mkdirSync(dirname(outPath), { recursive: true })

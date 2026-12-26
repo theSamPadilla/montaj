@@ -157,6 +157,11 @@ test('captions captured many frames to a picture are drawn on in their rows', { 
   assert.ok(drawn.y1 - drawn.y0 < 240, `a strip: ${JSON.stringify(drawn)}`)
 })
 
+test('a caller that lays its captures on whole is told nothing', { timeout: 180_000 }, async () => {
+  const [got] = await renderAllSegments([{ ...await overlay('whole', WALKS), findDrawn: false }], { workers: 1 })
+  assert.equal('drawn' in got, false)
+})
+
 // Last: an ffmpeg that failed at it is not asked again for the rest of the process.
 test('an ffmpeg that cannot say where a chunk is drawn on: the chunk is captured again, and the same', { timeout: 180_000 }, async (t) => {
   const walks = await overlay('walks-again', WALKS), { spawn } = childProcess, write = process.stderr.write

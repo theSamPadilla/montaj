@@ -1106,10 +1106,11 @@ export async function renderChunk(worker, job, { onFrame, threads } = {}) {
 const ENCODE_FAILED = 'ffmpeg PNG→ffv1 failed'
 
 /**
- * Whether the chunk's ffmpeg finds out where its pictures are drawn on (drawn-area.js). Not when they have nothing transparent, and not
- * for 3D, whose chunks the segment cache keeps without it. Never again in this process once an ffmpeg failed at it.
+ * Whether the chunk's ffmpeg finds out where its pictures are drawn on (drawn-area.js). Not when they have nothing transparent, not for
+ * 3D, whose chunks the segment cache keeps without it, and not for a caller that lays them on whole (`findDrawn: false` on the segment).
+ * Never again in this process once an ffmpeg failed at it.
  */
-const findsDrawn = (job) => !cannotFindDrawn && captureOptionsFor(job).omitBackground && !isScene3dSegment(job)
+const findsDrawn = (job) => !cannotFindDrawn && job.findDrawn !== false && captureOptionsFor(job).omitBackground && !isScene3dSegment(job)
 let cannotFindDrawn = false
 
 /**

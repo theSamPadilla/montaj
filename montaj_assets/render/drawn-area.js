@@ -51,7 +51,7 @@ export function bothDrawn(a, b) {
 /** Kept around what is drawn: the colour of a pixel is made from others up to 8 away. */
 const MARGIN = 16
 
-/** A cut starts on a multiple of this: the pattern that spreads the rounding repeats every 8 pixels, and chroma has half as many. */
+/** A cut starts on a multiple of this: an even one, as chroma has half as many pixels, and one that leaves a dither's 8x8 pattern where it was. */
 const GRID = 16
 
 /** Past this share of the picture a cut saves nothing worth a longer graph. */
