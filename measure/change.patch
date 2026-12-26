@@ -1,0 +1,1375 @@
+diff --git a/docs/RENDER.md b/docs/RENDER.md
+index d65e7c4a..dbc87463 100644
+--- a/docs/RENDER.md
++++ b/docs/RENDER.md
+@@ -44,7 +44,7 @@ A pool of N Chromium browsers (default: `os.cpus().length`, cap at job count) re
+ **Per-job flow:**
+ 1. Open a new page, set viewport to design resolution (1080×1920).
+ 2. Navigate to the bundled HTML file.
+-3. For each frame: call `window.__setFrame(f)`, wait for `data-rendered-frame` attribute to confirm paint, double-rAF to ensure compositor flush, screenshot to PNG. `__setFrame` also draws each 3D canvas (`<Canvas frameloop="never">`) once r3f has rendered that frame. A 3D canvas that did not draw it (not rendered in time, a lost WebGL context, a resize after the draw, no `useThreeFrame()`) has the frame set and captured again, twice at most, then the render fails with `three_frame_blank` (`three-frame.js`).
++3. For each frame: call `window.__setFrame(f)`, wait for `data-rendered-frame` attribute to confirm paint, double-rAF to ensure compositor flush, screenshot to PNG. `__setFrame` also draws each 3D canvas (`<Canvas frameloop="never">`) once r3f has rendered that frame. A 3D canvas that did not draw it (not rendered in time, a lost WebGL context, a resize after the draw, no `useThreeFrame()`) has the frame set and captured again, twice at most, then the render fails with `three_frame_blank` (`three-frame.js`). The captions of a built-in style go many frames to a screenshot, which ffmpeg cuts apart; the log names each chunk that does not and why (`caption-sheet.js`). `MONTAJ_CAPTION_SHEETS=0` in the environment of `montaj render` or `montaj serve` turns that off: every caption frame is a screenshot of its own.
+ 4. Encode PNG sequence → FFV1 in a **MKV container** (see Container Choice below).
+ 5. If a segment exceeds `chunkSize` frames, it is split into chunks and concatenated after encoding.
+ 
+diff --git a/montaj_assets/render/caption-sheet.js b/montaj_assets/render/caption-sheet.js
+new file mode 100644
+index 00000000..489c02ff
+--- /dev/null
++++ b/montaj_assets/render/caption-sheet.js
+@@ -0,0 +1,401 @@
++/**
++ * Captions, many frames to a picture.
++ *
++ * A caption frame is a line or two of text on an empty canvas, and each was a screenshot of the whole canvas, sent to the
++ * chunk's ffmpeg as a PNG of its own. Here the page shows the captions of many frames at once, one under the other, each cut
++ * to the strip of the canvas this chunk's captions are drawn on. One screenshot takes them all; ffmpeg cuts it apart
++ * (untile) and puts each strip back in its place on the full canvas (pad). The chunk's file is the one a screenshot per
++ * frame makes, packet for packet (test/caption-sheet.integration.test.mjs).
++ *
++ * The page steps through the chunk's frames once, and a copy of what it shows at each is kept (copyFrames). Then:
++ *   1. The strip. The copies of a few hundred frames are shown over each other, where they are, and the rows with anything on
++ *      them are read from the picture: a shadow, an outline, a descender or an emoji is found, never guessed.
++ *   2. The pictures. Each copy goes on its own row (showCopies).
++ * Every picture is looked at before it counts (captureSheets): what the page shows must be on it, and nothing where two strips meet.
++ *
++ * Only when nothing is in doubt. whyNotSheets() says no before the page opens, or once it is open and before its first picture when
++ * the display is what rules it out. Anything found later (a strip higher than half the canvas, a picture without one of its words, a
++ * font that arrives late, a failure half-way) throws, and renderChunk captures the whole chunk again from a new page. Then the chunk
++ * goes one frame to a picture, as every other overlay.
++ */
++import { spawnSync } from 'child_process'
++import { basename } from 'path'
++import { inflateSync } from 'zlib'
++import { captionTemplatePath } from './caption-spec.js'
++import { hasUntile } from './encode-segment.js'
++
++/** Empty pixel rows kept above and below the captions in a strip: the chroma of a row is made from up to 4 rows around it. */
++const MARGIN_PX = 8
++
++/** How many frames are shown over each other at once to find the strip. */
++const MEASURE_FRAMES = 240
++
++/** The longest chunk, in frames: until its pictures are taken the page keeps a copy of what it shows at each. */
++const MAX_FRAMES = 9000
++
++/** The styles whose word pops in: its size follows a spring. */
++const POPS_IN = ['pop', 'word-by-word']
++
++/** The styles that change word by word beside words that stay. accent's hero words do too. */
++const WORD_BY_WORD = ['karaoke', 'highlight-box', 'outline', 'plate', 'phrase']
++
++/**
++ * Letters of more pixels than this may be drawn as shapes. Chrome does so from 256 on, and a style draws some a little larger than its
++ * font size: a serif accent (1.2 times), the spoken word on a box (1.08).
++ */
++const LARGE_PX = 200
++
++/**
++ * Whether a page bounces at its end. On a Mac it does, but for a hidden setting: `read` asks macOS for it, once for all chunks of an
++ * export, and never off a Mac. Never set is a yes; anything but a clear yes, or no answer, is a no.
++ */
++export function bouncing(read, platform = process.platform) {
++  let answer = platform === 'darwin' ? null : true
++  return () => {
++    if (answer === null) {
++      const { status, stdout, stderr } = read()
++      answer = status === 0 ? /^(1|yes|true)$/i.test(stdout.trim()) : status === 1 && /does not exist/.test(stderr)
++    }
++    return answer
++  }
++}
++const pagesBounce = bouncing(() => spawnSync('/usr/bin/defaults', ['read', '-g', 'NSScrollViewRubberbanding'], { encoding: 'utf8', timeout: 5000 }))
++
++/**
++ * Why the captions of `job` are captured one frame to a picture; null when they need not be. Asked before the chunk's page opens, and
++ * again with the scale of the `display`, which only the open page can tell (displayScale).
++ *
++ * Some captions can come out a little differently on a sheet, and are captured as they always were. Chrome only draws the part of
++ * a page that changed since the frame before, and a sheet has no frame before it:
++ *   - A caption with a scale of its own: its edges lie between two pixels.
++ *   - A word that pops in while another line is on the screen, a second caption or a translation. Once its steps are too small to
++ *     see, the word stays as it was last drawn, but for the part that lies where the other line changes.
++ *   - What is cut off where the changed part ends, when the pictures have the scale of the display (at any other, every picture makes
++ *     Chrome draw the whole page): a round corner of a moved box, between two pixels (subtitle's, plate's), on a Mac the shadow beside
++ *     a word that changes its colour (karaoke's, outline's), and most of all the edge of a large letter that the part ends inside.
++ * And when a layer lies between two pixels, how its edges come out depends on how far down the picture it is:
++ *   - Any caption at a scale that is not whole (1440p).
++ *   - The spoken word on a box one cannot see through, at 1080p: highlight-box's, and plate's when the plate is opaque. The word is
++ *     scaled, and Chrome gives it a layer of its own where it may draw letters in sub-pixel colours: not on a Mac, and not at 4K.
++ * And on a Mac where pages do not bounce (`bounces`), captions that are on together share a layer. A sheet gives each its own
++ * (showCopies), and the letters of a second caption can come out up to 194 of 255 differently.
++ * A Mac at 200 percent goes on sheets at 1080p too, but there each picture is taken until it comes out the same twice (captureSheets).
++ * MONTAJ_CAPTION_SHEETS=0 in the environment turns sheets off, for every caption.
++ */
++export function whyNotSheets(job, display = null, bounces = pagesBounce) {
++  const { componentPath = '', props, fps, frameStart, frameEnd, width, height, captureScale: scale = 2 } = job
++  const style = basename(componentPath, '.jsx')
++  if (process.env.MONTAJ_CAPTION_SHEETS === '0') return 'MONTAJ_CAPTION_SHEETS is 0'
++  if (componentPath !== captionTemplatePath(style)) return 'not a built-in style'
++  if (job.opaque || job.keyframes?.length || job.transitionTo) return 'an animated layer'
++  if ((job.subframes ?? 1) > 1) return 'motion blur'
++  if (!Number.isInteger(scale)) return 'a size between 1080p and 4K'
++  if (width * scale % 2 || height * scale % 2) return 'an uneven canvas'
++  if (frameEnd - frameStart > MAX_FRAMES) return `more than ${MAX_FRAMES} frames`
++  const shown = props?.segments?.filter((s) => s.end * fps > frameStart && s.start * fps < frameEnd)
++  if (!shown) return 'no list of its captions'
++  if (shown.some((s) => (s.scale ?? 1) !== 1)) return 'a caption with a scale of its own'
++  // Whether a frame of the chunk shows both, in the template's own arithmetic: captions that only touch are never on together.
++  const together = (a, b) => {
++    const from = Math.max(a.start, b.start)
++    let frame = Math.max(frameStart, Math.floor(from * fps))
++    while (frame / fps < from) frame++
++    return a !== b && frame < frameEnd && frame / fps < Math.min(a.end, b.end)
++  }
++  const two = () => shown.some((a) => shown.some((b) => together(a, b)))
++  if (POPS_IN.includes(style) && two()) return 'a word that pops in beside another line'
++  const moved = shown.some((s) => s.offsetX || s.offsetY)
++  const large = shown.some((s) => !((s.fontSize ?? props.fontSize ?? (style === 'accent' ? 168 : 0)) * Math.max(1, props.accentScale ?? 1) * scale <= LARGE_PX))
++  const inParts = (moved && ['subtitle', 'plate'].includes(style)) || (process.platform === 'darwin' && ['karaoke', 'outline'].includes(style))
++    || (large && (WORD_BY_WORD.includes(style) || (style === 'accent' && shown.some((s) => s.hero)) || two()))
++  if (display === scale && inParts) return 'drawn in parts, at the scale of the display'
++  const opaque = ({ plateOpacity, backgroundColor }) => plateOpacity >= 1 || (backgroundColor && !/^#[0-9a-f]{6}$/i.test(backgroundColor))
++  const boxed = style === 'highlight-box' || (style === 'plate' && [props, ...shown].some(opaque))
++  if (boxed && scale === 1 && process.platform !== 'darwin') return 'a spoken word on a box, between two pixels'
++  if (!bounces()) return 'scroll bouncing is off on this Mac, or cannot be told'
++  if (!hasUntile()) return 'ffmpeg cannot cut a picture apart, or did not say'
++  // On a PC set to 125 or 150 percent a strip of whole page units can start between two of the display's pixels.
++  if (display && display !== 1 && display !== 2) return 'a display set to neither 100 nor 200 percent'
++  return null
++}
++
++/**
++ * The strip of the canvas that holds pixel rows `y0` to `y1` and their margins, in page units, and how many fit one picture. It starts
++ * and ends on an even pixel row: chroma is one value for two rows.
++ */
++export function planStrip({ y0, y1, height, scale }) {
++  const step = scale % 2 ? 2 : 1
++  const top = Math.floor((y0 - MARGIN_PX) / scale / step) * step
++  const strip = Math.ceil((y1 + MARGIN_PX) / scale / step) * step - top
++  if (top < 0 || top + strip > height) throw new Error('the captions reach the edge of the canvas')
++  if (strip * 2 > height) throw new Error('the captions take more than half the canvas')
++  return { top, strip, rows: Math.floor(height / strip) }
++}
++
++/**
++ * What is drawn on a transparent screenshot: the `first` pixel row with anything on it and the `end`, the one after the last (`first` again
++ * when nothing is), and `ink(y0, y1, x0, x1)`, whether anything is on these rows, between these columns.
++ * Chrome writes these PNGs without row filters (optimizeForSpeed), so what is empty is zeros. A PNG written some other way counts as drawn
++ * all over, which captures the chunk one by one.
++ */
++export function readPicture(png, { width, height }) {
++  const w = png.readUInt32BE(16), h = png.readUInt32BE(20), rgba = png[24] === 8 && png[25] === 6
++  if (w !== width || h !== height) throw new Error(`the page came back as ${w}x${h}, not ${width}x${height}`)
++  if (!rgba) return { first: 0, end: h, ink: () => true }
++  const data = []
++  for (let at = 8; at < png.length;) {
++    const size = png.readUInt32BE(at)
++    if (png.toString('latin1', at + 4, at + 8) === 'IDAT') data.push(png.subarray(at + 8, at + 8 + size))
++    at += size + 12
++  }
++  const rows = inflateSync(Buffer.concat(data)), stride = w * 4 + 1, none = Buffer.alloc(stride)
++  // A row starts with the byte that names its filter: whole rows are read from there.
++  const ink = (y0, y1, x0 = -1, x1 = w) => {
++    const from = x0 < 0 ? 0 : 1 + 4 * Math.floor(x0), to = 1 + 4 * Math.min(w, Math.ceil(x1))
++    for (let y = Math.max(0, Math.floor(y0)); from < to && y < Math.min(h, Math.ceil(y1)); y++) {
++      if (rows.compare(none, 0, to - from, y * stride + from, y * stride + to)) return true
++    }
++    return false
++  }
++  let first = 0, end = h
++  while (first < h && !ink(first, first + 1)) first++
++  while (end > first && !ink(end - 1, end)) end--
++  return { first, end, ink }
++}
++
++/**
++ * In the page: steps through frames `from` to `to` and adds a copy of what the page shows at each to `copies`. Each frame is set
++ * once and in order, as in every capture: a plate, for one, measures its text when it first appears. Frames that show the same
++ * share a copy.
++ *
++ * What Chrome shows of a word that pops in depends on the frames before, so such a word carries three sizes, for showCopies:
++ *   - `placed`: its size when Chrome last worked out its place, which is when it appears and at its first fade after that. A box
++ *     that is scaled then goes on a whole pixel, one at its full size may lie between two, and there it stays while only its size
++ *     changes.
++ *   - `drawn`: its size when it was last drawn. Outside a fade a small step is not: one of 0.0001 or less that moves the word's
++ *     corner by 0.01 of a pixel or less. That is one of the display's pixels, `px` to a page unit, whatever the scale of the
++ *     pictures. When that is another scale, every picture makes Chrome work out the places again, so a word that lies between two
++ *     pixels is drawn when it gets to its full size, and when it leaves it.
++ *   - `size`: its size in this frame, in single precision, as Chrome has it.
++ * And whatever has faded is marked (`fades`).
++ */
++async function copyFrames(copies, { from, to, px }) {
++  const root = document.getElementById('root'), f = Math.fround
++  // Worked out as Chrome does, in single precision: at 600 pixels from the page's corner a hundredth is not told from 0.00994.
++  const isDrawn = (word, a, b) => {
++    if (Math.abs(a - b) > f(1e-4)) return true
++    const box = word.getBoundingClientRect(), caption = [...root.firstElementChild.children].find((c) => c.contains(word)).getBoundingClientRect()
++    const [x, y] = getComputedStyle(word).transformOrigin.split(' ').map((v) => Math.round(parseFloat(v) * px * 128) / 128)
++    // Across and down: where the caption starts, how far into it the word does, and how far into the word is the point that stays.
++    const axes = [[caption.left, box.left + box.width / 2, x], [caption.top, box.bottom, y]].map(([start, still, into]) => [start * px, (still - start) * px - into, into])
++    if (px !== devicePixelRatio && (a === 1) !== (b === 1) && axes.some(([, word]) => Math.abs(word - Math.round(word)) > 1 / 128)) return true
++    // Where the word's corner is at a size. Its place is a whole pixel of its caption.
++    const corner = ([start, word, into], size) => f(f(start + Math.round(word)) + f(into - f(into * size)))
++    return axes.some((axis) => Math.abs(corner(axis, a) - corner(axis, b)) > f(0.01))
++  }
++  const remember = () => {
++    for (const word of root.querySelectorAll('[style*="scale("]')) {
++      const { dataset, textContent: text, style: { opacity } } = word
++      const size = f(word.attributeStyleMap.get('transform').toMatrix().a), drawn = Number(dataset.drawn)
++      if (dataset.text !== text || (opacity !== '1' && !dataset.fades)) Object.assign(dataset, { text, placed: size, drawn: size, fades: '' })
++      else if (dataset.opacity !== opacity || (size !== drawn && isDrawn(word, drawn, size))) dataset.drawn = size
++      Object.assign(dataset, { size, opacity })
++    }
++    for (const { dataset, style } of root.querySelectorAll('[style*="opacity"]')) if (style.opacity !== '1') dataset.fades = 'yes'
++  }
++  if (!copies.length) remember() // the page opens at the video's first frame
++  for (let frame = from; frame < to; frame++) {
++    await window.__setFrame(frame)
++    if (document.fonts.status === 'loading') throw new Error('a font is still loading')
++    remember()
++    const copy = root.firstElementChild.cloneNode(true), before = copies.at(-1)
++    copies.push(before?.isEqualNode(copy) ? before : copy)
++  }
++}
++
++/**
++ * In the page: shows `copies` number `from` to `to` in place of the captions. With a `strip`, one under the other, each cut to the
++ * strip of the canvas that starts at `top`; without, over each other where they are. Returns, for each word one can see and what else is
++ * drawn by itself (phrase's rule), where something must be drawn: the lower half of its box, but for a quarter at each side, where the
++ * shadow of its neighbour may lie. What draws nothing is left out: blank text, a word that is not there yet (hidden, or no larger than 2
++ * pixels), and whatever has faded to less than a twentieth. Null when it shows no caption.
++ *
++ * A copy must come out as the page draws its frame, pixel for pixel. Chrome draws a page in layers and a layer in tiles, and how
++ * the edge of a box or a shadow comes out depends on where it lies in its layer. So a copy gets the layers the page has:
++ *   - A box stands for the page: as large as the canvas, cut at its edge, and what `position: fixed` is measured from.
++ *   - Only the captions are visible. A visible box counts to a layer even when it draws nothing.
++ *   - A caption that is not moved gets a transform that moves nothing, as Chrome gives a fixed box. It is not cut before that.
++ *   - On a Mac each caption gets a box (`apart`): a page bounces there, and a fixed box is a layer of its own. Not without a strip:
++ *     hundreds of layers can take more memory than Chrome has for a page, and it leaves out what does not fit.
++ *   - In a strip a box is moved by a transform that is not flat (1px of depth changes nothing else). By a flat one, the boxes of a
++ *     picture would share a layer.
++ *   - A word that pops in has the size it was placed at until Chrome has worked out its place (elementFromPoint() makes it do so),
++ *     then the size it was drawn at until it is drawn, then the size it has. Chrome skips that last step again, or draws it, as it
++ *     did on the page: past the edge of the canvas it draws some it skips elsewhere.
++ *   - What has faded (`fades`) is faded until then too. Chrome draws it as a group of its own, and does so at full opacity from then
++ *     on. In a group the place of a letter is worked out from another corner, so its last digit can come out differently, and with it
++ *     the quarter of a pixel the letter is drawn on. Not when the display's scale (`px`) is not the pictures': there every picture
++ *     makes Chrome work that out again, and what is at full opacity is no group any more.
++ */
++async function showCopies(copies, { from, to, width, height, top, strip, apart, px }) {
++  const box = (css, ...inside) => {
++    const el = document.createElement('div')
++    el.style.cssText = `position:absolute;left:0;top:0;width:${width}px;height:${height}px;${css}`
++    el.append(...inside)
++    return el
++  }
++  const place = strip ? `translate3d(0px, ${-top}px, 1px)` : 'translate(0px, 0px)'
++  const page = (...captions) => box(`overflow:clip;transform:${place}`, ...captions)
++  const sheet = document.createElement('div')
++  sheet.id = 'caption-sheet'
++  sheet.style.visibility = 'hidden'
++  let last = null
++  copies.slice(from, to).forEach((copy, i) => {
++    if (!copy.childElementCount || (!strip && copy === last)) return
++    last = copy
++    const captions = [...copy.cloneNode(true).children]
++    for (const { style } of captions) {
++      style.visibility = 'visible'
++      style.transform ||= 'translate(0px, 0px)'
++      if (!strip) style.position = 'absolute'
++    }
++    sheet.append(box(`top:${i * strip}px;height:${strip || height}px;overflow:hidden`, ...(apart ? captions.map((c) => page(c)) : [page(...captions)])))
++  })
++  const words = [...sheet.querySelectorAll('[style*="scale("]')]
++  const faded = px === devicePixelRatio ? [...sheet.querySelectorAll('[data-fades="yes"]')].filter(({ style }) => style.opacity === '1') : []
++  const resize = (size) => words.forEach(({ style, dataset }) => { style.transform = `scale(${dataset[size]})` })
++  const fade = (opacity) => faded.forEach(({ style }) => { style.opacity = opacity })
++  resize('placed')
++  fade(0.5)
++  document.getElementById('caption-sheet')?.remove()
++  document.getElementById('root').style.opacity = '0'
++  document.body.append(sheet)
++  if (words.length || faded.length) document.elementFromPoint(0, 0)
++  fade(1)
++  resize('drawn')
++  if (words.some(({ dataset }) => dataset.drawn !== dataset.size)) {
++    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
++    resize('size')
++  }
++  if (sheet.querySelector('canvas, video, img, svg, iframe, [style*="url("]') || document.getAnimations().length) throw new Error('the captions hold more than text')
++  const places = [], range = document.createRange(), nodes = document.createTreeWalker(sheet)
++  while (nodes.nextNode()) {
++    const node = nodes.currentNode
++    if (node.firstChild || node.data?.trim() === '') continue
++    let seen = 1
++    for (let el = node.data ? node.parentElement : node; el !== sheet; el = el.parentElement) seen *= el.style.visibility === 'hidden' ? 0 : el.style.opacity || 1
++    range.selectNode(node)
++    if (seen >= 0.05) for (const { left, top, width, height } of range.getClientRects()) if (width > 2 && height > 2) places.push([top + height / 2, top + height, left + width / 4, left + width * 3 / 4])
++  }
++  return sheet.childElementCount ? places : null
++}
++
++/** In the page: how many font faces are loaded. */
++function fontsLoaded() {
++  return [...document.fonts].filter((f) => f.status === 'loaded').length
++}
++
++/**
++ * In the page: how many of the display's pixels a page unit is. Chrome lays a page out in those, whatever the scale of its pictures
++ * (devicePixelRatio), and shrinks or enlarges that for a picture. A border is at least one of them wide.
++ */
++function displayScale() {
++  const line = document.createElement('div')
++  line.style.border = '0.01px solid'
++  document.body.append(line)
++  const width = parseFloat(getComputedStyle(line).borderTopWidth)
++  line.remove()
++  return 1 / width
++}
++
++/**
++ * Captures the chunk's captions, many frames to a picture, into the ffmpeg `sinkFor(sheet)` starts, with the `screenshot`
++ * options of every other capture. `frameDone(i)` hears of each frame once ffmpeg has it. Returns false, with nothing done yet, when
++ * the display rules it out, and throws when the captions turn out to.
++ */
++export async function captureSheets(page, job, { screenshot, sinkFor, frameDone, log }) {
++  const display = await page.evaluate(displayScale), why = whyNotSheets(job, display)
++  if (why) {
++    log(`one frame to a picture (${why})`)
++    return false
++  }
++  const { width, height, frameStart, frameEnd, captureScale: scale = 2 } = job
++  const px = (css) => css * scale
++  const total = frameEnd - frameStart
++  const copies = await page.evaluateHandle(() => [])
++  const here = { width, height, px: display, apart: process.platform === 'darwin' }
++  // Of a page that changed Chrome first draws what is in view. page.screenshot() brings the page to the front each time, which on a Mac
++  // shrinks its view to the window, and then makes the view as large as the page. If Chrome shows the changed page just then, the rest of it
++  // can be missing in the picture. So the page is not brought to the front (it is the only one at work here), and whatever else made its
++  // view smaller, it gets the page's size before each change.
++  page.bringToFront = async () => {}
++  const show = async (from, to, top, strip) => {
++    await page.setViewport(page.viewport())
++    return page.evaluate(showCopies, copies, { from, to, top, strip, ...here })
++  }
++  // The second frame after the change is on the screen, as in captureChunkFrames.
++  const shoot = async () => {
++    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
++    return page.screenshot(screenshot)
++  }
++
++  // A picture of copies `from` to `to`, and the rows with anything on it. `twice`: it counts once it has come out the same twice in a row, each
++  // time from copies put in anew. Something must be drawn at every place the page names, and nothing when it shows no caption.
++  let nothing = null, fonts = null // §392(c): a picture with nothing on it is taken once
++  const take = async (from, to, twice, { top = 0, strip = 0 } = {}) => {
++    const places = await show(from, to, top, strip)
++    if (!places && nothing) return nothing
++    let png = await shoot()
++    for (let same = !places || !twice, tries = 1; !same; tries++) {
++      if (tries > 5) throw new Error('a picture never came out the same twice')
++      await show(from, to, top, strip)
++      const again = await shoot()
++      same = Buffer.compare(again, png) === 0
++      png = again
++    }
++    if (fonts !== null && await page.evaluate(fontsLoaded) !== fonts) throw new Error('a font arrived late')
++    const { first, end, ink } = readPicture(png, { width: px(width), height: px(height) })
++    if (places ? places.some((place) => !ink(...place.map(px))) : first < end) throw new Error('a picture does not show what the page does')
++    // What reaches this near to a cut is more than was measured, and would be cut or leave its colour on the next strip.
++    for (let y = 0; strip && y + px(strip) <= px(height); y += px(strip)) {
++      if (ink(y, y + MARGIN_PX / 2) || ink(y + px(strip) - MARGIN_PX / 2, y + px(strip))) throw new Error('the captions reach past their strip')
++    }
++    const picture = { png, first, end }
++    if (!places) nothing = picture
++    return picture
++  }
++
++  let y0 = Infinity, y1 = -Infinity
++  for (let from = 0; from < total; from += MEASURE_FRAMES) {
++    const to = Math.min(from + MEASURE_FRAMES, total)
++    await page.evaluate(copyFrames, copies, { from: frameStart + from, to: frameStart + to, px: display })
++    const { first, end } = await take(from, to, true)
++    if (first < end) { y0 = Math.min(y0, first); y1 = Math.max(y1, end) }
++  }
++  fonts = await page.evaluate(fontsLoaded)
++  // Nothing drawn in the whole chunk: any strip will do.
++  if (y1 < y0) y0 = y1 = px(height) / 2
++  const { top, strip, rows } = planStrip({ y0, y1, height, scale })
++  log(`${rows} frames to a picture`)
++
++  const sink = sinkFor({ rows, strip: px(strip), top: px(top), width: px(width), height: px(height), frames: total })
++  // At 1080p on a Mac's display of 200 percent, Chrome now and then draws the same page a little differently, one frame to a picture or
++  // many: one column of pixels, by up to 5 of 255. There every picture is taken until it comes out the same twice.
++  const wavers = process.platform === 'darwin' && display > scale
++  for (let from = 0; from < total; from += rows) {
++    const { png } = await take(from, from + rows, wavers, { top, strip })
++    await sink.write(png)
++    for (let i = from; i < Math.min(from + rows, total); i++) frameDone(i)
++  }
++  return true
++}
++
++/**
++ * ffmpeg's half: each picture is cut into its `rows` strips, the rows the last picture has left over are dropped, and each strip
++ * goes back in its place on the empty canvas. The colours are converted once per picture; MARGIN_PX keeps that exact.
++ * pad's colour goes without its name: `color=black` in a command line is how the final encode is told from a chunk's
++ * (test/render-fail-line.test.mjs).
++ */
++export function sheetFilter({ rows, strip, top, width, height, frames }) {
++  return `format=yuva420p,crop=${width}:${rows * strip}:0:0,untile=1x${rows},select='lt(n,${frames})',pad=${width}:${height}:0:${top}:black@0`
++}
+diff --git a/montaj_assets/render/encode-segment.js b/montaj_assets/render/encode-segment.js
+index bf2833f7..4dad9fc2 100644
+--- a/montaj_assets/render/encode-segment.js
++++ b/montaj_assets/render/encode-segment.js
+@@ -421,16 +421,19 @@ export function culledClips(segment) {
+ }
+ 
+ // Cache the `ffmpeg -filters` listing across calls — a build's filter set can't
+-// change mid-process, and both probes below read the same listing so this costs
++// change mid-process, and the probes below read the same listing so this costs
+ // one spawn total, not one per filter. Mirrors the functools.lru_cache on
+-// lib/normalize.py's _has_zscale/_has_lut3d.
++// lib/normalize.py's _has_zscale/_has_lut3d. Only an answer is kept: when the
++// call fails, or takes too long on a busy machine, the next probe asks again,
++// so one late answer never costs every later HDR clip its grade.
+ let _filtersCache = null
+ function filterList() {
+   if (_filtersCache !== null) return _filtersCache
+   const result = spawnSync(FFMPEG, ['-hide_banner', '-filters'], {
+     encoding: 'utf8', timeout: 5000,
+   })
+-  _filtersCache = result.status === 0 ? (result.stdout || '') : ''
++  if (result.status !== 0) return ''
++  _filtersCache = result.stdout || ''
+   return _filtersCache
+ }
+ 
+@@ -444,6 +447,11 @@ export function hasLut3d() {
+   return /^[A-Z. ]+ lut3d\b/m.test(filterList())
+ }
+ 
++/** True when this ffmpeg build has untile (4.4 and later) — it cuts a picture of many caption frames apart (caption-sheet.js). */
++export function hasUntile() {
++  return /^[A-Z. ]+ untile\b/m.test(filterList())
++}
++
+ /**
+  * The Montaj Vivid HDR→SDR chain (SP6b decision 8a). VERBATIM — do not reorder.
+  *
+diff --git a/montaj_assets/render/renderer.js b/montaj_assets/render/renderer.js
+index c6c6d513..cee82e8b 100644
+--- a/montaj_assets/render/renderer.js
++++ b/montaj_assets/render/renderer.js
+@@ -36,6 +36,7 @@ import { externalizeFilterGraph } from './filter-script.js'
+ import { createBakeTally, addJob } from './bake-tally.js'
+ import { scene3dHost, CinematicUnavailableError, reportCinematicFrame, segmentFilterOf, usableExposure } from './scene3d-host.js'
+ import { keepingWrite } from './cinematic-stills.js'
++import { whyNotSheets, captureSheets, sheetFilter } from './caption-sheet.js'
+ 
+ // A stream copy of chunks already on disk cannot stall for long, and spawnSync
+ // cannot watch progress, so this is a generous wall clock (the callers are sync).
+@@ -1117,19 +1118,26 @@ async function renderPageChunk(worker, job, { onFrame, threads } = {}) {
+   const recorder = () => (isScene3dSegment(job) ? createReadRecorder({ skipDir: job.htmlPath ? dirname(job.htmlPath) : null }) : null)
+   // §377: a 3D page that averaged its chunk's first frame but cannot average a later one has the chunk
+   // captured again from the start, every sub-frame: its encode then reads n captures per frame.
++  // Captions go many frames to a picture (caption-sheet.js); when that fails, the chunk is captured again one by one.
++  const why = job.isCaption === true ? whyNotSheets(job) : null
++  const sheets = job.isCaption === true && why === null
++  if (why) noteOneByOne(job, why)
+   let reported = 0
+   try {
+-    return await renderChunkOnce(worker, job, { threads, onFrame: () => { reported++; onFrame?.() }, recorder: recorder() })
++    return await renderChunkOnce(worker, job, { threads, sheets, onFrame: () => { reported++; onFrame?.() }, recorder: recorder() })
+   } catch (err) {
+-    if (!isThreeBlurUnsupported(err) || !blursInPage(job)) throw err
+-    noteBlurFallback(job, err.reason)
++    const blurFailed = isThreeBlurUnsupported(err) && blursInPage(job)
++    // A page that lacks a library is no reason to leave the sheets: renderChunk takes them from the page with every one.
++    if (!blurFailed && (!sheets || isChildKilled(err) || worker.closing || err instanceof LacksLibraryError)) throw err
++    if (blurFailed) noteBlurFallback(job, err.reason)
++    else noteOneByOne(job, String(err?.message ?? err).split('\n')[0])
+     // The frames already reported are not reported twice.
+     let skip = reported
+-    return renderChunkOnce(worker, { ...job, scene3d: false, shutter: shutterOf(job) }, { threads, onFrame: () => { if (skip > 0) skip--; else onFrame?.() }, recorder: recorder() })
++    return renderChunkOnce(worker, blurFailed ? { ...job, scene3d: false, shutter: shutterOf(job) } : job, { threads, onFrame: () => { if (skip > 0) skip--; else onFrame?.() }, recorder: recorder() })
+   }
+ }
+ 
+-async function renderChunkOnce(worker, job, { onFrame, threads, recorder = null } = {}) {
++async function renderChunkOnce(worker, job, { onFrame, threads, sheets = false, recorder = null } = {}) {
+   const { id, chunkIndex, outputPath } = job
+   // Unique per slice of one overlay (§434): callers give each slice its own outputPath, and chunkIndex restarts per call.
+   const chunkMkv = outputPath.replace(/\.\w+$/, '') + `-chunk-${chunkIndex}.mkv`
+@@ -1142,17 +1150,18 @@ async function renderChunkOnce(worker, job, { onFrame, threads, recorder = null
+   // at its first frame; every other chunk starts it first, as before.
+   let sink = null
+   let sinkBlursInPage = null
+-  const sinkFor = (inPage) => {
++  const sinkFor = (inPage, sheet) => {
+     if (sink) {
+       if (inPage !== sinkBlursInPage) throw new Error(`segment ${id} chunk ${chunkIndex}: its encode reads ${sinkBlursInPage ? 'one capture' : 'every sub-frame'} per frame`)
+       return sink
+     }
+     sinkBlursInPage = inPage
+-    sink = frameSink(spawnAsync(FFMPEG, chunkEncodeArgs(job, chunkMkv, { blurInPage: inPage, threads }), what, 'overlay-encode'), what)
++    sink = frameSink(spawnAsync(FFMPEG, chunkEncodeArgs(job, chunkMkv, { blurInPage: inPage, threads, sheet }), what, 'overlay-encode'), what)
+     return sink
+   }
+   // 3D36: a cinematic chunk's host writes one frame per output frame, as a page that averages its own blur.
+-  if (!blursInPage(job) && job.cinematic !== true) {
++  // Captions captured many frames to a picture start it once their page has said where they are drawn.
++  if (!blursInPage(job) && job.cinematic !== true && !sheets) {
+     sinkFor(false)
+     if (job.scene3d === true && (job.subframes ?? 1) > 1) noteKeyframesMove(job)
+   }
+@@ -1160,7 +1169,7 @@ async function renderChunkOnce(worker, job, { onFrame, threads, recorder = null
+     // PL83: a Chrome the system kills mid-capture, or a page whose renderer
+     // dies, fails the chunk at once as child_killed, naming the phase.
+     const at = { phase: 'overlay-load' }
+-    const guard = await unlessChromeDies(worker, captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder),
++    const guard = await unlessChromeDies(worker, captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder, sheets),
+       () => at.phase, `segment ${id} chunk ${chunkIndex}`)
+     // A props image the page asked for and could not get fails the render,
+     // naming it, rather than exporting without it (page-guard.js).
+@@ -1355,14 +1364,16 @@ export function frameSink(encode, what) {
+  * fps with no blur graph: exactly the args of the same chunk unblurred. False
+  * for a 3D overlay whose page could not, which captures every sub-frame.
+  *
++ * `sheet` (caption-sheet.js): each picture holds `sheet.rows` frames, which a filter cuts apart.
++ *
+  * Exported for tests.
+  */
+-export function chunkEncodeArgs(job, chunkMkv, { blurInPage = blursInPage(job), threads } = {}) {
++export function chunkEncodeArgs(job, chunkMkv, { blurInPage = blursInPage(job), threads, sheet } = {}) {
+   const { fps, subframes = 1 } = job
+   const { pixFmt, omitBackground, format } = captureOptionsFor(job)
+   // Motion blur off: args are exactly as before (render goldens depend on it).
+   const blurVf = blurInPage ? null : motionBlurFilter(subframes, { alpha: omitBackground })
+-  const inputRate = blurVf ? String(fps * subframes) : String(fps)
++  const inputRate = sheet ? `${fps}/${sheet.rows}` : blurVf ? String(fps * subframes) : String(fps)
+   // Chrome writes a transparent capture's fully opaque frames as RGB PNG, the
+   // rest as RGBA. ffmpeg rebuilds the filter graph at each flip by default,
+   // and the blur graph is stateful: setpts=PTS-STARTPTS restarts at 0, so -r
+@@ -1386,6 +1397,7 @@ export function chunkEncodeArgs(job, chunkMkv, { blurInPage = blursInPage(job),
+     '-framerate',           inputRate,
+     '-i',                   'pipe:0',
+     ...(blurVf ? ['-vf', blurVf, '-r', String(fps)] : []),
++    ...(sheet ? ['-vf', sheetFilter(sheet)] : []),
+     ...(threads ? ['-threads', String(threads)] : []),
+     '-c:v',                 'ffv1',
+     '-g',                   '1',           // all-keyframe → MKV places cluster/cue at every frame
+@@ -1450,9 +1462,9 @@ async function measureExposure(worker, of) {
+  * Loads the chunk's page and streams its frames into the chunk's ffmpeg
+  * (`sinkFor(blurInPage)`, frameSink: renderChunk); returns its page guard.
+  * `recorder` (§737, a 3D chunk's: read-set.js) sees every request the guard
+- * lets through and every props URL it serves.
++ * lets through and every props URL it serves. `sheets`: many frames to a picture (caption-sheet.js).
+  */
+-async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = null) {
++async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = null, sheets = false) {
+   if (job.cinematic === true && job.exposureSpec && !job.exposureOnly) {
+     job = { ...job, exposure: await exposureOf(worker, job) }
+     if (!job.exposure) at.unmeasured = true
+@@ -1612,6 +1624,13 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder =
+     const totalFrames = frameEnd - frameStart
+     const reportEvery = Math.max(1, Math.floor(totalFrames / 20))
+     const renderStartMs = Date.now()
++    const frameDone = (localIdx) => {
++      onFrame?.()
++      if ((localIdx + 1) % reportEvery === 0 || localIdx + 1 === totalFrames) log(progressBar(id, localIdx + 1, totalFrames, renderStartMs))
++    }
++    if (sheets && await captureSheets(page, job, {
++      screenshot: screenshotOptionsFor(job), sinkFor: (sheet) => sinkFor(false, sheet), frameDone, log: (msg) => log(`${chunkLabel(job)}: ${msg}`),
++    })) return guard
+     // §392(c): a transparent capture of a frame where the overlay drew
+     // nothing (bundle.js stamps data-rendered-empty) is taken once per chunk
+     // and written for every later such frame: each screenshot of an empty
+@@ -1685,8 +1704,7 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder =
+       const hidden = hiddenAt?.(times) ?? false
+       if (hidden && blank) {
+         for (let k = 0; k < (inPage ? 1 : times.length); k++) await sinkFor(inPage).write(blank)
+-        onFrame?.()
+-        if ((localIdx + 1) % reportEvery === 0 || localIdx + 1 === totalFrames) log(progressBar(id, localIdx + 1, totalFrames, renderStartMs))
++        frameDone(localIdx)
+         continue
+       }
+       // A capture of this frame, written once per sub-frame (or once, in page).
+@@ -1731,10 +1749,7 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder =
+         }
+       }
+       if (hidden) blank = png
+-      onFrame?.()
+-      if ((localIdx + 1) % reportEvery === 0 || localIdx + 1 === totalFrames) {
+-        log(progressBar(id, localIdx + 1, totalFrames, renderStartMs))
+-      }
++      frameDone(localIdx)
+     }
+     return guard
+   } finally {
+@@ -1770,6 +1785,11 @@ function noteBlurFallback(job, reason) {
+   log(`${overlayName(job)}: its page cannot average motion blur (${reason}); capturing each sub-frame instead`)
+ }
+ 
++/** Why a chunk of captions is captured one frame to a picture (caption-sheet.js). */
++function noteOneByOne(job, why) {
++  log(`${chunkLabel(job)}: one frame to a picture (${why})`)
++}
++
+ const TTY = process.stderr.isTTY
+ const C = { cyan: TTY ? '\x1b[96m' : '', reset: TTY ? '\x1b[0m' : '' }
+ 
+diff --git a/montaj_assets/render/test/caption-sheet.integration.test.mjs b/montaj_assets/render/test/caption-sheet.integration.test.mjs
+new file mode 100644
+index 00000000..f28ef1be
+--- /dev/null
++++ b/montaj_assets/render/test/caption-sheet.integration.test.mjs
+@@ -0,0 +1,512 @@
++// Captions, many frames to a picture (caption-sheet.js), through the real path: a worker Chrome, the real bundle of each built-in
++// style, renderChunk and its ffmpeg. The same chunk captured one frame to a picture is what it is held to, by framemd5 over the
++// packets: each frame's bytes, size, timestamp and duration, so the frame count and the order too.
++//
++// One frame to a picture is asked for by naming the same style's file somewhere else: a style that is not built in is captured
++// as it always was, from the same page. For the styles that is done by a Chrome that draws whole tiles (wholeTiles): else it only
++// draws the part of a tile that changed, over what the tile held, and at the rim of that part a value can come out a little
++// different. A copy on a sheet has nothing before it.
++//
++// The canvas is half of 1080x1920 with fonts to match, and the captions are made up to hold what could tell the two apart:
++// captions moved aside, two at once, a translation under one, an emoji, right-to-left words, gaps.
++// The first is there at frame 0, where every page starts, whatever its chunk; and a font first used by the third loads while the
++// second is on screen. Both decide where a plate measures its text. The second lies a hair off the middle between two pixel
++// rows (112.50002 pixels up at scale 1, 224.50002 at scale 2): when its last digits are lost, it falls to the other side.
++import { test, before, after, mock } from 'node:test'
++import assert from 'node:assert/strict'
++import { spawnSync } from 'node:child_process'
++import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs'
++import { dirname, join } from 'node:path'
++import { tmpdir } from 'node:os'
++import { fileURLToPath } from 'node:url'
++import puppeteer from 'puppeteer'
++
++import { FFMPEG } from '../ffmpeg-bin.js'
++import { bundleComponent, cleanupBundle } from '../bundle.js'
++import { captionTemplatePath } from '../caption-spec.js'
++import { launchWorkerBrowser, renderAllSegments, renderChunk } from '../renderer.js'
++
++const FONTS = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fonts')
++const STYLES = ['word-by-word', 'pop', 'karaoke', 'subtitle', 'highlight-box', 'outline', 'clean', 'accent', 'plate', 'phrase']
++const [W, H, FPS] = [540, 960, 30]
++
++/** One caption whose words follow each other, spoken fast: a test pays for every frame. */
++function caption(id, start, text, extra = {}) {
++  let t = start
++  const words = text.split(' ').map((word, i) => {
++    const w = { word, start: +t.toFixed(3), end: +(t + 0.08 + 0.014 * word.length).toFixed(3), ...(i === 1 ? { accent: 'serif' } : {}) }
++    t = w.end
++    return w
++  })
++  return { id, start, end: words.at(-1).end, text, words, ...extra }
++}
++const captions = (captureScale) => [
++  caption('a', 0, 'the garden opens'),
++  caption('b', 0.57, 'moved to the side', { offsetX: 6.3, offsetY: captureScale === 2 ? -11.692709 : -11.718752 }),
++  caption('c', 0.73, 'two at once', { lane: 1, offsetX: -3.2, offsetY: 4.45, fontSize: 23, fontFamily: 'Oswald', fontWeight: 400 }),
++  caption('d', 1.2, 'a party \u{1F389} tonight', { color: '#7dd3fc' }),
++  { id: 'd2', start: 1.2, end: 1.6, lang: 'es', translationOf: ['d'], text: 'una fiesta esta noche' },
++  caption('e', 1.8, '\u05D4\u05D2\u05DF \u05E0\u05E4\u05EA\u05D7', { offsetY: -6.51 }),
++]
++const FRAMES = 66
++/**
++ * What goes one frame to a picture when that has the display's scale, which is 1 but where a test says so: the styles with a box, when
++ * it is moved, and on a Mac the two whose words change colour.
++ */
++const BOXES = ['subtitle', 'plate'], CHANGE = process.platform === 'darwin' ? ['karaoke', 'outline'] : []
++/** The styles whose word pops in, which go many frames to a picture only while one line is on the screen: the same captions, one after the other. */
++const POPS_IN = ['word-by-word', 'pop']
++const inTurn = (segments) => {
++  let end = 0
++  return segments.filter((s) => !s.translationOf).map((s) => {
++    const by = Math.max(0, end - s.start), later = (x) => ({ ...x, start: x.start + by, end: x.end + by })
++    end = s.end + by
++    return { ...later(s), words: s.words.map(later) }
++  })
++}
++
++/** A worker Chrome on a display set to `ratio` times 100 percent, with the flags `more`. */
++async function workerAt(ratio, ...more) {
++  const { launch } = puppeteer
++  const flagged = mock.method(puppeteer, 'launch', (o) => launch.call(puppeteer, { ...o, args: [...o.args, `--force-device-scale-factor=${ratio}`, ...more] }))
++  try { return await launchWorkerBrowser({ gpuCompositing: false }) } finally { flagged.mock.restore() }
++}
++
++let base, worker, wholeTiles
++before(async () => {
++  base = realpathSync(mkdtempSync(join(tmpdir(), 'montaj-caption-sheet-')))
++  mkdirSync(join(base, 'ws', 'proj'), { recursive: true })
++  process.env.MONTAJ_WORKSPACE_DIR = join(base, 'ws')
++  worker = await workerAt(1)
++  wholeTiles = await workerAt(1, '--disable-partial-raster')
++})
++after(async () => {
++  await worker?.close().catch(() => {})
++  await wholeTiles?.close().catch(() => {})
++  if (base) rmSync(base, { recursive: true, force: true })
++})
++
++let jobs = 0
++/** A caption track in `style`, bundled as the export bundles it, with offline fonts. */
++async function captionJob(t, style, { frames = FRAMES, captureScale = 1, segments, props = {}, ...extra } = {}) {
++  const componentPath = captionTemplatePath(style)
++  segments ??= captions(captureScale).map((s) => (BOXES.includes(style) && captureScale === 1 ? { ...s, offsetX: 0, offsetY: 0 } : s))
++  if (POPS_IN.includes(style)) segments = inTurn(segments)
++  props = { segments, fontFamily: '"Bebas Neue"', accentFontFamily: 'Oswald', scriptFontFamily: 'Oswald', fontSize: { accent: 74, pop: 40 }[style] ?? 32, ...props }
++  const b = await bundleComponent({
++    componentPath, props, fps: FPS, durationFrames: frames, width: W, height: H, projectDir: join(base, 'ws', 'proj'),
++    googleFonts: ['Bebas+Neue', 'Oswald'], fontsBaseDir: FONTS,
++  })
++  t.after(() => cleanupBundle(b.workDir))
++  const id = `captions-${++jobs}`
++  return {
++    id, isCaption: true, componentPath, props, htmlPath: b.htmlPath, boundary: b.boundary, needsGoogleFonts: b.needsGoogleFonts, propsCache: new Map(),
++    fps: FPS, width: W, height: H, captureScale, frameCount: frames, startSeconds: 0, endSeconds: frames / FPS,
++    outputPath: join(base, 'segs', `${id}.mkv`), opaque: false, subframes: 1, frameStart: 0, frameEnd: frames, chunkIndex: 0, totalChunks: 1, ...extra,
++  }
++}
++/**
++ * Runs `work` with the pages of `w` watched: how many opened, their screenshots, and what the render log said. `onShot(n, page)` runs
++ * before each.
++ */
++async function watched(w, work, onShot = () => {}) {
++  const seen = { pages: 0, shots: 0, log: '' }
++  const newPage = w.browser.newPage, write = process.stderr.write
++  w.browser.newPage = async (...a) => {
++    const page = await newPage.apply(w.browser, a), shot = page.screenshot.bind(page)
++    seen.pages++
++    page.screenshot = async (...b) => { seen.shots++; await onShot(seen.shots, page); return shot(...b) }
++    return page
++  }
++  process.stderr.write = function (s, ...a) { seen.log += s; return write.call(this, s, ...a) }
++  try { seen.result = await work() } catch (err) { seen.err = err } finally { w.browser.newPage = newPage; process.stderr.write = write }
++  return seen
++}
++async function chunk(w, job, onShot) {
++  let frames = 0
++  const seen = await watched(w, () => renderChunk(w, job, { onFrame: () => { frames++ } }), onShot)
++  return { ...seen, frames }
++}
++/** The chunk went many frames to a picture, to its end. When a check turns a picture away it is captured again, and that file is the same too. */
++function onSheets({ log }) {
++  assert.match(log, /: \d+ frames to a picture\n/)
++  assert.doesNotMatch(log, /: one frame to a picture/)
++}
++/** The same chunk, captured one frame to a picture. */
++const oneByOne = (job, w = worker) => chunk(w, { ...job, componentPath: join('/elsewhere', `${job.id}.jsx`), outputPath: job.outputPath.replace('.mkv', '-one.mkv') })
++
++function packets(mkv) {
++  const r = spawnSync(FFMPEG, ['-v', 'error', '-i', mkv, '-map', '0:v', '-c', 'copy', '-f', 'framemd5', '-'], { encoding: 'utf8', maxBuffer: 1 << 26 })
++  assert.equal(r.status, 0, r.stderr)
++  return r.stdout.split('\n').filter((l) => l && !l.startsWith('#software'))
++}
++/** Frame `n` of a chunk's file, as its bytes; with a `ground`, laid over that colour as an export lays it over its picture. */
++function pixels(mkv, n, ground) {
++  const over = ground ? `[f];color=${ground}:s=${W}x${H}[g];[g][f]overlay=shortest=1` : ''
++  const r = spawnSync(FFMPEG, ['-v', 'error', '-i', mkv, '-filter_complex', `select='eq(n,${n})',setpts=0${over}`, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', ground ? 'yuv420p' : 'yuva420p', '-'], { maxBuffer: 1 << 26 })
++  assert.equal(r.status, 0, String(r.stderr))
++  return r.stdout
++}
++/**
++ * Both files hold the same packets, or how far the frames that differ are apart. With a `waver` a frame may be off by that much as it is
++ * seen, over black and over white: where a caption has nearly faded out, what nobody sees can be a large step in the file's colours.
++ */
++function same(seen, reference, what, waver = 0) {
++  assert.ifError(seen.err)
++  assert.ifError(reference.err)
++  const files = [seen.result.webmPath, reference.result.webmPath], [a, b] = files.map((f) => packets(f).filter((l) => !l.startsWith('#')))
++  const apart = (n, ground) => {
++    const [x, y] = files.map((f) => pixels(f, n, ground))
++    let most = 0, values = 0
++    y.forEach((v, i) => { const d = Math.abs(v - x[i]); if (d) { values++; most = Math.max(most, d) } })
++    return { most, values }
++  }
++  const off = b.flatMap((l, n) => (l === a[n] ? [] : [n])).flatMap((n) => {
++    const { values, most } = apart(n), over = waver ? Math.max(apart(n, 'black').most, apart(n, 'white').most) : most
++    return most && over <= waver ? [] : [`frame ${n}: ${values} values by up to ${most} of 255, seen by up to ${over} (${a[n]} | ${b[n]})`]
++  })
++  assert.ok(!off.length && a.length === b.length, `${what}: ${off.length} of ${b.length} frames differ, ${a.length} came out\n${off.join('\n')}`)
++  assert.deepEqual(...files.map((f) => packets(f).filter((l) => l.startsWith('#'))))
++}
++
++for (const captureScale of [1, 2]) for (const style of STYLES) {
++  // Off a Mac highlight-box's word is a layer of its own at scale 1, and the chunk is captured one by one.
++  if (captureScale === 1 && (CHANGE.includes(style) || (style === 'highlight-box' && process.platform !== 'darwin'))) continue
++  test(`${style} at scale ${captureScale}: the file is the one a picture per frame makes`, { timeout: 120_000 }, async (t) => {
++    // At scale 2 the chunk starts and ends inside captions, and its last picture is not full.
++    const part = captureScale === 2 ? { frameStart: 7, frameEnd: 52, chunkIndex: 1, totalChunks: 3 } : {}
++    const job = await captionJob(t, style, { captureScale, ...part })
++    const count = job.frameEnd - job.frameStart
++    const sheets = await chunk(worker, job)
++    const single = await oneByOne(job, wholeTiles)
++    same(sheets, single, style)
++    onSheets(sheets)
++    assert.match(single.log, /: one frame to a picture \(not a built-in style\)\n/)
++    assert.deepEqual([sheets.pages, sheets.frames, single.frames], [1, count, count], 'one page, and every frame reported')
++    assert.ok(sheets.shots * 2 <= single.shots, `${sheets.shots} pictures instead of ${single.shots}`)
++  })
++}
++
++test('what Chrome draws in parts, when the pictures have the scale of the display: the chunk is captured one by one, from the page it opened', { timeout: 120_000 }, async (t) => {
++  for (const style of [...BOXES, ...CHANGE]) {
++    const seen = await chunk(worker, await captionJob(t, style, { segments: captions(1), frames: 30 }))
++    assert.ifError(seen.err)
++    assert.match(seen.log, /: one frame to a picture \(drawn in parts, at the scale of the display\)\n/)
++    assert.deepEqual([seen.pages, seen.frames], [1, 30])
++    assert.ok(seen.shots > 20, `${seen.shots} pictures`)
++  }
++})
++
++/** A caption whose words are each held for 1.2 s, 36 frames. A word that pops in is at its full size after 19 (pop) or 23 of them (word-by-word). */
++const held = (id, start, words, extra = {}) => ({
++  id, start, end: start + 1.2 * words.length, text: words.join(' '), words: words.map((word, i) => ({ word, start: start + 1.2 * i, end: start + 1.2 * (i + 1) })), ...extra,
++})
++
++// The last steps of a word that pops in are too small for Chrome to draw, so here the frames before a frame count, and each is held
++// to the page as it is, drawn as always. The words are ones where the last digit decides: whether a step is drawn, or on which quarter
++// of a pixel a letter is. The first chunk has every word from its start. The others start on a word at its full size, on one that
++// fades out (pop's), on one not yet at its full size, and on a caption that is moved.
++for (const [style, captureScale, fontSize, ...words] of [
++  ['pop', 1, 40, 'marble', 'tonight'], ['pop', 2, 40, 'departure', 'tonight'],
++  ['word-by-word', 1, 32, 'basket', 'gardener'], ['word-by-word', 2, 60, 'orchestra', 'ladder'],
++]) {
++  test(`${style} at scale ${captureScale}: words held until they are at their full size`, { timeout: 180_000 }, async (t) => {
++    const segments = [held('a', 0, words), held('b', 2.4, ['garden'], { offsetX: 4.7, offsetY: -9.1 })]
++    for (const [chunkIndex, [frameStart, frameEnd]] of [[0, 108], [24, 40], [32, 40], [44, 76], [97, 108]].entries()) {
++      const job = await captionJob(t, style, { segments, props: { fontSize }, frames: 108, captureScale, frameStart, frameEnd, chunkIndex, totalChunks: 5 })
++      const sheets = await chunk(worker, job)
++      same(sheets, await oneByOne(job), `frames ${frameStart} to ${frameEnd}`)
++      onSheets(sheets)
++    }
++  })
++}
++
++// A page opens at the video's first frame and goes from there to its chunk's. When a font has loaded by then it starts its captions
++// anew, so these use a font of the system.
++test('a word that is there when the page opens, in a chunk that starts once it is at its full size', { timeout: 120_000 }, async (t) => {
++  for (const style of POPS_IN) {
++    const job = await captionJob(t, style, { segments: [held('a', 0, ['garden'])], props: { fontFamily: 'sans-serif' }, frames: 36, frameStart: 24, chunkIndex: 1, totalChunks: 2 })
++    const sheets = await chunk(worker, job)
++    same(sheets, await oneByOne(job), style)
++    onSheets(sheets)
++  }
++})
++
++test('captions without an id go on sheets too, from the first page', { timeout: 120_000 }, async (t) => {
++  for (const style of POPS_IN) {
++    const job = await captionJob(t, style, { segments: [held(undefined, 0, ['garden'])], frames: 36 })
++    const sheets = await chunk(worker, job)
++    same(sheets, await oneByOne(job), style)
++    onSheets(sheets)
++    assert.deepEqual([sheets.pages, sheets.frames], [1, 36])
++  }
++})
++
++// The strip is found 240 frames at a time, from two pictures each. The caption that lies lowest is over long before the 240th, the word is
++// still on its way to its full size at it, and the caption that lies highest comes after it. The many frames with nothing on them are
++// taken once. While the strip is looked for no box is fixed: on a Mac each would be a layer of its own, and Chrome leaves out what does not
++// fit the memory it has for a page.
++test('a chunk of more than 240 frames, with captions at one height before the 240th and at others after it', { timeout: 180_000 }, async (t) => {
++  const segments = [caption('a', 0.1, 'further down', { offsetY: 8.4 }), held('b', 7.8, ['garden']), caption('c', 9.1, 'higher up', { offsetY: -12.3 })]
++  const job = await captionJob(t, 'pop', { segments, frames: 290 })
++  const fixed = () => [...document.querySelectorAll('#caption-sheet *')].some((el) => getComputedStyle(el).position === 'fixed')
++  let seen = ''
++  const sheets = await chunk(worker, job, async (n, page) => { seen += Number(await page.evaluate(fixed)) })
++  same(sheets, await oneByOne(job), 'long')
++  assert.match(seen, /^0{4,}1/)
++  onSheets(sheets)
++  assert.deepEqual([sheets.pages, sheets.frames], [1, 290])
++})
++
++// On a Mac each picture shrinks the page's view to the window. Here that happens everywhere. Of a page that changes Chrome first draws what
++// is in view, and the rest could be missing in the next picture.
++test('in a window smaller than the page: no picture shrinks the view, and it has the page\'s size again when the page changes', { timeout: 120_000 }, async (t) => {
++  const job = await captionJob(t, 'clean'), sizes = []
++  let view, toFront
++  const sheets = await chunk(worker, job, async (n, page) => {
++    if (n === 1) {
++      toFront = t.mock.method(Object.getPrototypeOf(page), 'bringToFront')
++      view = await page.createCDPSession() // its pictures are of the view as it is
++      const evaluate = page.evaluate.bind(page)
++      page.evaluate = async (f, ...a) => {
++        if (f.name === 'showCopies') {
++          const png = Buffer.from((await view.send('Page.captureScreenshot')).data, 'base64')
++          sizes.push([png.readUInt32BE(16), png.readUInt32BE(20)])
++        }
++        return evaluate(f, ...a)
++      }
++    }
++    await view.send('Emulation.setVisibleSize', { width: 300, height: 200 })
++  })
++  const brought = toFront.mock.callCount(), reference = await oneByOne(job, wholeTiles)
++  same(sheets, reference, 'in a small window')
++  onSheets(sheets)
++  assert.ok(sizes.length > 1, `${sizes.length} changes`)
++  assert.deepEqual(sizes, sizes.map(() => [W, H]))
++  // A page brought to the front has a view as small as the window on a Mac. One frame to a picture does that each time.
++  assert.deepEqual([brought, toFront.mock.callCount()], [0, reference.shots])
++})
++
++// accent's hero block has all its words from the first frame, each hidden until it is spoken, and a script word on a line of its own.
++test('hero words of accent: the file is the one a picture per frame makes', { timeout: 120_000 }, async (t) => {
++  const hero = (seg, ...accents) => ({ ...seg, hero: true, words: seg.words.map(({ accent, ...w }, i) => (accents[i] ? { ...w, accent: accents[i] } : w)) })
++  const segments = [
++    hero(caption('a', 0, 'we really love slow mornings'), '', 'script', 'serif', '', 'sans'),
++    hero(caption('b', 1.1, 'the very best garden', { offsetX: 6.3, offsetY: -11.7 }), '', 'script', 'script', 'sans'),
++    { id: 'b2', start: 1.1, end: 1.7, lang: 'es', translationOf: ['b'], text: 'el mejor de los jardines' },
++  ]
++  for (const captureScale of [1, 2]) {
++    const job = await captionJob(t, 'accent', { segments, props: { fontSize: 52 }, captureScale, frames: 54 })
++    const sheets = await chunk(worker, job)
++    same(sheets, await oneByOne(job, wholeTiles), `at scale ${captureScale}`)
++    onSheets(sheets)
++  }
++})
++
++// Letters over 256 pixels are shapes to Chrome. When a word appears it draws the part around it anew, and how the edge of a shape comes
++// out depends on where that part ends. When the pictures have another scale than the display, it draws the whole page.
++test('large letters, a phrase and a hero block: on sheets, but not when the pictures have the scale of the display', { timeout: 180_000 }, async (t) => {
++  const retina = await workerAt(2)
++  t.after(() => retina.close().catch(() => {}))
++  for (const [style, hero] of [['phrase'], ['accent', true]]) {
++    const job = await captionJob(t, style, { segments: [{ ...caption('a', 0, 'yellow fjord'), hero }], props: { fontSize: 140 }, captureScale: 2, frames: 18 })
++    for (const [w, way] of [[worker, /: \d+ frames to a picture\n/], [retina, /\(drawn in parts, at the scale of the display\)\n/]]) {
++      const seen = await chunk(w, job)
++      same(seen, await oneByOne(job, w), style)
++      assert.match(seen.log, way)
++      assert.deepEqual([seen.pages, seen.frames], [1, 18])
++    }
++  }
++})
++
++test('a word wider than the canvas: the file is the one a picture per frame makes', { timeout: 120_000 }, async (t) => {
++  const job = await captionJob(t, 'accent', { segments: [held('a', 0, ['misunderstandings'])], props: { fontSize: 134 }, captureScale: 2, frames: 12 })
++  const sheets = await chunk(worker, job)
++  same(sheets, await oneByOne(job, wholeTiles), 'wide')
++  onSheets(sheets)
++})
++
++// Chrome lays a page out in the display's own pixels, whatever the scale of its pictures: a PC's is often set to 125 or 150 percent, and
++// a Retina display has two pixels to a page unit. The shadow of the long word reaches past the canvas, and there Chrome draws a step it
++// skips in any other word: from just above its full size to just below. At 1080p a Mac does not always draw the same page the same way
++// there, one frame to a picture either: now and then a column of pixels is off, by up to `WAVER` of 255 as it is seen.
++const WAVER = process.platform === 'darwin' ? 5 : 0
++for (const [ratio, captureScale, way, ...chunks] of [
++  [1.25, 1, /: one frame to a picture \(a display set to neither 100 nor 200 percent\)\n/, ['karaoke']],
++  [2, 1, /: \d+ frames to a picture\n/, ['karaoke'], ['pop', [held('a', 0, ['garden'])]], ['pop', [held('a', 0, ['determination'])], 100],
++    ['subtitle', [held('a', 0, ['garden'], { offsetX: 4.7, offsetY: -9.1 })]]],
++  [2, 2, /: \d+ frames to a picture\n/, ['clean'], ['pop', [held('a', 0, ['garden'])]]],
++]) {
++  test(`on a display set to ${ratio * 100} percent the file is the one a picture per frame makes there, at scale ${captureScale}`, { timeout: 120_000 }, async (t) => {
++    const w = await workerAt(ratio)
++    t.after(() => w.close().catch(() => {}))
++    for (const [style, segments, fontSize] of chunks) {
++      const job = await captionJob(t, style, { frames: 36, segments, captureScale, props: fontSize && { fontSize } })
++      const sheets = await chunk(w, job)
++      same(sheets, await oneByOne(job, w), `${style} at ${ratio}`, ratio > captureScale ? WAVER : 0)
++      assert.match(sheets.log, way)
++      assert.deepEqual([sheets.pages, sheets.frames], [1, 36], 'one page, and every frame reported')
++    }
++  })
++}
++
++/**
++ * Takes away, before a picture is taken, what is then not on it, as if Chrome had not drawn it: the `parts` of the sheet, or all that lies
++ * `above` a line through its highest text, or `below` one through its lowest, at that share of the text's height. With `more`, puts
++ * something where there is no caption.
++ */
++const lose = (page, what) => page.evaluate(async ({ parts, faded = 0, above, below, more }) => {
++  const sheet = document.getElementById('caption-sheet'), place = (el) => el.getBoundingClientRect()
++  if (!sheet) return // a page that takes one frame to a picture
++  if (parts) for (const { style } of sheet.querySelectorAll(parts)) style.opacity = faded
++  if (above || below) {
++    const texts = [...sheet.querySelectorAll('*')].filter((el) => el.firstChild?.data?.trim()).map(place).sort((a, b) => a.top - b.top)
++    const from = above ? texts[0].top + above * texts[0].height : 0, to = below ? texts.at(-1).top + below * texts.at(-1).height : Infinity
++    for (const box of sheet.children) box.style.clipPath = `inset(${Math.max(0, from - place(box).top)}px 0 ${Math.max(0, place(box).bottom - to)}px 0)`
++  }
++  if (more && !sheet.childElementCount) document.body.append(Object.assign(document.createElement('div'), { textContent: 'what is that', style: 'position:fixed;left:0;top:0' }))
++  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
++}, what)
++
++// The first pictures find the strip that every frame of the chunk is cut to, until two are the same; then come the sheets. The first caption
++// has a rule over it. The second, a translation by itself, has none and lies higher. Between the two there is nothing for a while.
++test('a picture that lacks something: the chunk is captured one by one, unless the next picture of the strip has it', { timeout: 300_000 }, async (t) => {
++  const segments = [caption('a', 0, 'the garden opens'), { id: 'b', start: 1, end: 1.3, lang: 'es', translationOf: ['z'], text: 'arriba', offsetY: -12.3 }]
++  const job = await captionJob(t, 'phrase', { segments, frames: 40 }), today = await oneByOne(job), anew = await oneByOne(job, wholeTiles)
++  const all = { parts: '*' }, wrong = /: one frame to a picture \(a picture does not show what the page does\)\n/, past = /: one frame to a picture \(the captions reach past their strip\)\n/
++  for (const [what, lost, way] of [
++    ['the first picture of the strip is empty', ({ n }) => n === 1 && all],
++    ['all pictures of the strip are', ({ strip }) => strip && all, wrong],
++    ['they lack the second caption', ({ strip }) => strip && { parts: '[data-caption-id="b"]' }, wrong],
++    ['they lack the rule', ({ strip }) => strip && { parts: 'div:empty' }, wrong],
++    ['they lack the upper part of the highest letters', ({ strip }) => strip && { above: 0.4 }, past],
++    ['they lack the lower part of the lowest letters', ({ strip }) => strip && { below: 0.65 }, past],
++    ['no two of them are the same', ({ n }) => ({ parts: '[data-caption-id]', faded: 1 - n / 50 }), /: one frame to a picture \(a picture never came out the same twice\)\n/],
++    ['a sheet ends just above the middle of its last line', ({ sheet }) => sheet === 2 && { below: 0.4 }, wrong],
++    ['a sheet lacks one word of a line', ({ sheet }) => sheet === 2 && { parts: 'span:nth-of-type(2)' }, wrong],
++    ['a sheet of frames without a caption has something on it', () => ({ more: true }), wrong],
++  ]) await t.test(what, async () => {
++    let sheet = 0
++    const sheets = await chunk(worker, job, async (n, page) => {
++      const strip = await page.evaluate((h) => document.querySelector('#caption-sheet > div')?.style.height === `${h}px`, H)
++      if (!strip) sheet++
++      const it = lost({ n, strip, sheet })
++      if (it) await lose(page, it)
++    })
++    same(sheets, way ? today : anew, what)
++    if (way) assert.match(sheets.log, way)
++    else onSheets(sheets)
++    assert.deepEqual([sheets.pages, sheets.frames], [way ? 2 : 1, 40])
++  })
++})
++
++// A caption is at opacity 0 in its first frame, and so are the words of a phrase before they are spoken. What rightly draws nothing is no
++// fault of a picture: such a chunk stays on sheets.
++test('captions that draw nothing: blank ones, and a chunk of blank ones only', { timeout: 180_000 }, async (t) => {
++  const blank = { id: 'z', start: 0, end: 0.4, text: ' ', words: [{ word: ' ', start: 0, end: 0.2 }, { word: '', start: 0.2, end: 0.4 }] }
++  for (const style of STYLES) for (const frames of style === 'clean' ? [8, 24] : [24]) {
++    const job = await captionJob(t, style, { segments: [blank, caption('a', 0.4, 'the garden')], frames, captureScale: 2 })
++    const sheets = await chunk(worker, job)
++    same(sheets, await oneByOne(job, wholeTiles), `${style}, ${frames} frames`)
++    onSheets(sheets)
++  }
++})
++
++test('a Mac at 200 percent, 1080p: every picture is taken until it comes out the same twice', { skip: process.platform !== 'darwin' && 'other systems draw a page the same way each time', timeout: 180_000 }, async (t) => {
++  const w = await workerAt(2)
++  t.after(() => w.close().catch(() => {}))
++  // A caption that is on in every frame: a picture with nothing on it is taken once.
++  const job = await captionJob(t, 'clean', { segments: [held('a', 0, ['garden'])], frames: 24 }), reference = await oneByOne(job, w)
++  // Two pictures find the strip. The fourth is the first sheet's second, and here an odd one: so there are four of that sheet.
++  const sheets = await chunk(w, job, async (n, page) => { if (n === 4) await lose(page, { parts: '[data-caption-id]', faded: 0.5 }) })
++  same(sheets, reference, 'one odd picture', WAVER)
++  const pictures = Math.ceil(24 / Number(/: (\d+) frames to a picture\n/.exec(sheets.log)[1]))
++  assert.ok(sheets.shots >= 4 + 2 * pictures, `${sheets.shots} for ${pictures} pictures`)
++  assert.deepEqual([sheets.pages, sheets.frames], [1, 24])
++})
++
++test('a chunk with no caption on screen is one picture', { timeout: 120_000 }, async (t) => {
++  const job = await captionJob(t, 'clean', { segments: [caption('z', 9, 'much later')], frames: 90 })
++  const sheets = await chunk(worker, job)
++  same(sheets, await oneByOne(job), 'empty')
++  assert.equal(sheets.shots, 1)
++})
++
++test('captions over more than half the canvas are captured one by one, from a new page', { timeout: 120_000 }, async (t) => {
++  const segments = [caption('a', 0.05, 'at the top', { offsetY: -55 }), caption('b', 0.1, 'at the bottom')]
++  const job = await captionJob(t, 'clean', { segments, frames: 12 })
++  const sheets = await chunk(worker, job)
++  same(sheets, await oneByOne(job), 'far apart')
++  assert.match(sheets.log, /: one frame to a picture \(the captions take more than half the canvas\)\n/)
++  assert.deepEqual([sheets.pages, sheets.frames], [2, 12])
++})
++
++test('a capture that fails half-way: the whole chunk again, one by one, and no frame reported twice', { timeout: 120_000 }, async (t) => {
++  const job = await captionJob(t, 'clean')
++  // Two pictures find the strip; the fourth is the second with frames for the file.
++  const sheets = await chunk(worker, job, (n) => { if (n === 4) throw new Error('no picture today') })
++  same(sheets, await oneByOne(job), 'after a failure')
++  assert.match(sheets.log, /\d+ frames to a picture\n[^]*: one frame to a picture \(no picture today\)\n/)
++  assert.deepEqual([sheets.pages, sheets.frames], [2, FRAMES])
++})
++
++// A page is built with the libraries its files name (overlay-page.js). No built-in style uses one, so here the page is asked for one while
++// its pictures are taken.
++test('a page that turns out to lack a library: the chunk again from the page with every one, on sheets there too', { timeout: 120_000 }, async (t) => {
++  const job = await captionJob(t, 'clean')
++  const three = []
++  const sheets = await chunk(worker, job, async (n, page) => { three.push(await page.evaluate(() => typeof window.THREE.Scene)) })
++  same(sheets, await oneByOne(job, wholeTiles), 'from the page with every library')
++  assert.match(sheets.log, /: \d+ frames to a picture\n[^]*captured again from a page with every library\n[^]*: \d+ frames to a picture\n/)
++  assert.doesNotMatch(sheets.log, /: one frame to a picture/)
++  assert.deepEqual([sheets.pages, sheets.frames, three[0], three.at(-1)], [2, FRAMES, 'undefined', 'function'])
++})
++
++test('a font that arrives while the chunk is captured: the whole chunk again, one by one', { timeout: 120_000 }, async (t) => {
++  // The captions ask for a face that is not there, and are measured in the next one of the list. Then it loads.
++  const late = `data:font/woff2;base64,${readFileSync(join(FONTS, 'oswald-400-latin.woff2')).toString('base64')}`
++  const job = await captionJob(t, 'clean', { props: { fontFamily: 'Late, "Bebas Neue"' }, segments: [caption('a', 0.1, 'the garden opens at seven tonight')], frames: 20 })
++  const sheets = await chunk(worker, job, async (n, page) => {
++    if (n === 3) await page.evaluate(async (src) => { document.fonts.add(await new FontFace('Late', `url(${src})`).load()) }, late)
++  })
++  same(sheets, await oneByOne(job), 'late font')
++  assert.match(sheets.log, /: one frame to a picture \(a font arrived late\)\n/)
++})
++
++/** This process's chunk encoders still running. */
++const encoders = () => (process.platform === 'win32' ? '' : spawnSync('pgrep', ['-P', String(process.pid), '-f', 'image2pipe'], { encoding: 'utf8' }).stdout.trim())
++const left = (job) => readdirSync(dirname(job.outputPath)).filter((f) => f.startsWith(`${job.id}-chunk`))
++
++for (const [how, stop, check] of [
++  ['the engine closing its browser', (w) => { w.close() }, (err) => assert.notEqual(err.code, 'child_killed')],
++  ['the system killing Chrome', (w) => { w.browser.process().kill('SIGKILL') }, (err) => assert.deepEqual([err.code, err.child, err.phase], ['child_killed', 'chrome', 'overlay-capture'])],
++]) {
++  test(`${how} half-way stops the chunk at once: no second try, no ffmpeg and no file left`, { timeout: 120_000 }, async (t) => {
++    const w = await launchWorkerBrowser({ gpuCompositing: false })
++    t.after(() => w.close().catch(() => {}))
++    const job = await captionJob(t, 'pop')
++    const from = Date.now()
++    const seen = await chunk(w, job, (n) => { if (n === 4) stop(w) })
++    assert.ok(seen.err, 'the chunk fails')
++    check(seen.err)
++    assert.equal(seen.pages, 1)
++    assert.doesNotMatch(seen.log, /one frame to a picture/)
++    assert.ok(Date.now() - from < 20_000, 'at once')
++    assert.deepEqual([encoders(), left(job)], ['', []])
++  })
++}
++
++test('an export\'s captions: the lines the log had are still there, and every frame is counted', { timeout: 120_000 }, async (t) => {
++  const job = { ...await captionJob(t, 'word-by-word'), id: 'captions' }
++  let counted = 0
++  const seen = await watched(worker, () => renderAllSegments([job], { workers: 1, chunkSize: 40, bakeProgress: () => { counted++ }, launchWorker: async () => ({ browser: worker.browser, watchPage: worker.watchPage, onDeath: worker.onDeath, deathWithin: worker.deathWithin, gpuCompositing: false, close: async () => {} }) }))
++  assert.ifError(seen.err)
++  for (const line of ['rendering captions chunk 1/2 (40 frames)...', 'rendering captions chunk 2/2 (26 frames)...', 'encoded captions chunk 2/2 (2/2 done)', '40/40 [', '26/26 [']) {
++    assert.ok(seen.log.includes(line), `${line} in:\n${seen.log}`)
++  }
++  assert.equal(seen.log.match(/captions chunk \d\/2: \d+ frames to a picture\n/g)?.length, 2)
++  onSheets(seen)
++  assert.equal(counted, FRAMES)
++  assert.ok(existsSync(seen.result[0].webmPath))
++  assert.equal(packets(seen.result[0].webmPath).filter((l) => !l.startsWith('#')).length, FRAMES)
++})
+diff --git a/montaj_assets/render/test/caption-sheet.test.mjs b/montaj_assets/render/test/caption-sheet.test.mjs
+new file mode 100644
+index 00000000..3d00fd6f
+--- /dev/null
++++ b/montaj_assets/render/test/caption-sheet.test.mjs
+@@ -0,0 +1,230 @@
++// Captions, many frames to a picture (caption-sheet.js): the parts that need no browser. Which chunks may be captured that way,
++// where the strip lies, what is read from a screenshot, and what the chunk's ffmpeg is told.
++// Run: node --test montaj_assets/render/test/caption-sheet.test.mjs
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++import { spawnSync } from 'node:child_process'
++import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { deflateSync } from 'node:zlib'
++
++import { captionTemplatePath } from '../caption-spec.js'
++import { bouncing, whyNotSheets, planStrip, readPicture, sheetFilter } from '../caption-sheet.js'
++import { chunkEncodeArgs } from '../renderer.js'
++
++const STYLES = ['word-by-word', 'pop', 'karaoke', 'subtitle', 'highlight-box', 'outline', 'clean', 'accent', 'plate', 'phrase']
++const job = (extra = {}) => ({
++  id: 'captions', isCaption: true, componentPath: captionTemplatePath('pop'), width: 1080, height: 1920, captureScale: 1, fps: 30,
++  props: { segments: [] }, opaque: false, subframes: 1, frameStart: 0, frameEnd: 300, ...extra,
++})
++
++/** Below 4K a scaled word on an opaque box is captured one by one, but on a Mac. */
++const onABox = (why, what) => (process.platform === 'darwin' ? assert.equal(why, null, what) : assert.match(why, /on a box/, what))
++
++test('every built-in style may go many frames to a picture, at 1080p and 4K; highlight-box off a Mac only at 4K', () => {
++  for (const style of STYLES) {
++    for (const captureScale of [1, 2]) {
++      const why = whyNotSheets(job({ componentPath: captionTemplatePath(style), captureScale }))
++      if (style === 'highlight-box' && captureScale < 2) onABox(why, `at ${captureScale}`)
++      else assert.equal(why, null, `${style} at ${captureScale}`)
++    }
++  }
++  assert.equal(whyNotSheets(job({ width: 1920, height: 1080 })), null, 'landscape')
++})
++
++test('anything else is known before the page opens', () => {
++  const no = (extra) => assert.equal(typeof whyNotSheets(job(extra)), 'string', JSON.stringify(extra))
++  no({ componentPath: '/project/captions/pop.jsx' })
++  no({ componentPath: undefined })
++  no({ props: {} })
++  no({ subframes: 4 })
++  no({ keyframes: [{ t: 0 }] })
++  no({ transitionTo: true })
++  no({ opaque: true })
++  no({ width: 1081 })
++  for (const captureScale of [1.0601, 4 / 3, 1.5, 5 / 3]) no({ captureScale })
++  no({ frameStart: 100, frameEnd: 9101 })
++  assert.equal(whyNotSheets(job({ frameStart: 100, frameEnd: 9100 })), null, 'half of ten minutes at 30 fps')
++})
++
++test('MONTAJ_CAPTION_SHEETS=0 turns it off, for every chunk', (t) => {
++  const was = process.env.MONTAJ_CAPTION_SHEETS
++  t.after(() => { if (was === undefined) delete process.env.MONTAJ_CAPTION_SHEETS; else process.env.MONTAJ_CAPTION_SHEETS = was })
++  for (const [value, why] of [['0', 'MONTAJ_CAPTION_SHEETS is 0'], ['1', null], ['', null]]) {
++    process.env.MONTAJ_CAPTION_SHEETS = value
++    assert.equal(whyNotSheets(job()), why, `set to '${value}'`)
++  }
++})
++
++test('a Mac where pages do not bounce, or that does not say: captured one by one, and asked once', () => {
++  const said = (stdout) => ({ status: 0, stdout, stderr: '' }), failed = (status, stderr) => ({ status, stdout: '', stderr })
++  const unset = failed(1, 'The domain/default pair of (kCFPreferencesAnyApplication, NSScrollViewRubberbanding) does not exist\n')
++  const why = (answer) => whyNotSheets(job(), null, bouncing(() => answer, 'darwin'))
++  for (const answer of [said('0\n'), said('NO\n'), said('(\n)\n'), said(''), failed(1, 'Could not read\n'), failed(2, ''), { status: null, stdout: null, stderr: null }]) {
++    assert.match(String(why(answer)), /bouncing is off/, JSON.stringify(answer))
++  }
++  for (const answer of [unset, said('1\n'), said('YES\n')]) assert.equal(why(answer), null, JSON.stringify(answer))
++  for (const [platform, times] of [['darwin', 1], ['linux', 0], ['win32', 0]]) {
++    let asked = 0
++    const bounces = bouncing(() => { asked++; return unset }, platform)
++    for (let chunk = 0; chunk < 3; chunk++) assert.equal(whyNotSheets(job(), null, bounces), null, platform)
++    assert.equal(asked, times, platform)
++  }
++})
++
++// In a Node of its own, with a stand-in for ffmpeg that is asked twice at most: ffmpeg-bin.js reads MONTAJ_FFMPEG once, at import.
++test('ffmpeg says too late what it can do: one by one for that chunk, and the next question is asked again', { skip: process.platform === 'win32' && 'the stand-in is a shell script' }, (t) => {
++  const dir = mkdtempSync(join(tmpdir(), 'montaj-late-ffmpeg-')), ffmpeg = join(dir, 'ffmpeg'), calls = join(dir, 'calls')
++  t.after(() => rmSync(dir, { recursive: true, force: true }))
++  writeFileSync(ffmpeg, `#!/bin/sh
++echo "$@" >> '${calls}'
++[ $(wc -l < '${calls}') -gt 1 ] || exec sleep 60
++echo ' TSC lut3d             V->V       stand-in'
++echo ' ... untile            V->V       stand-in'
++echo ' T.C zscale            V->V       stand-in'
++`, { mode: 0o755 })
++  const from = (name) => JSON.stringify(new URL(`../${name}`, import.meta.url).href)
++  const code = `import { whyNotSheets } from ${from('caption-sheet.js')}
++    import { hasLut3d, hasZscale } from ${from('encode-segment.js')}
++    const why = () => whyNotSheets(${JSON.stringify(job())}, null, () => true)
++    console.log(JSON.stringify([why(), hasZscale(), hasLut3d(), why()]))`
++  const { stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env: { ...process.env, MONTAJ_FFMPEG: ffmpeg } })
++  assert.deepEqual(JSON.parse(stdout || 'null'), ['ffmpeg cannot cut a picture apart, or did not say', true, true, null], stderr)
++  assert.equal(readFileSync(calls, 'utf8'), '-hide_banner -filters\n'.repeat(2), 'an answer is kept')
++})
++
++test('a caption with a scale of its own: only the chunks it is shown in are captured one by one', () => {
++  const props = { segments: [{ start: 0, end: 4, scale: 1 }, { start: 4, end: 5.02, scale: 1.2 }, { start: 5.02, end: 30 }] }
++  const chunk = (frameStart, frameEnd) => whyNotSheets(job({ props, frameStart, frameEnd }))
++  assert.equal(chunk(0, 120), null)
++  assert.match(chunk(0, 121), /scale/)
++  assert.match(chunk(130, 140), /scale/)
++  assert.match(chunk(150, 300), /scale/, 'frame 150 is at 5.0 s')
++  assert.equal(chunk(151, 300), null)
++})
++
++test('a word that pops in beside another line: captured one by one when a frame shows both', () => {
++  const why = (style, ...segments) => whyNotSheets(job({ componentPath: captionTemplatePath(style), captureScale: 2, props: { segments } }))
++  const one = { id: 'a', start: 0, end: 2 }, second = { id: 'b', start: 1.9, end: 3, lane: 1 }, translation = { id: 'c', start: 0, end: 2, lang: 'es', translationOf: ['a'] }
++  for (const style of STYLES) {
++    const pops = ['word-by-word', 'pop'].includes(style)
++    for (const other of [second, translation]) assert.equal(why(style, one, other), pops ? 'a word that pops in beside another line' : null, style)
++    // One after the other, a hair into each other, and between two frames (59.4 and 59.7 of 30 a second).
++    for (const start of [2, 1.9999999999999998]) assert.equal(why(style, one, { ...second, start }), null, style)
++    assert.equal(why(style, { ...one, end: 1.99 }, { ...second, start: 1.98 }), null, style)
++  }
++  assert.equal(whyNotSheets(job({ frameStart: 60, props: { segments: [one, translation, { ...second, start: 2 }] } })), null, 'not shown in this chunk')
++  const both = { segments: [one, { ...second, start: 1 }] }
++  assert.equal(whyNotSheets(job({ frameEnd: 30, props: both })), null, 'together from frame 30 on')
++  assert.match(whyNotSheets(job({ frameEnd: 31, props: both })), /beside another line/)
++  // Captions of 4/3 of a second, each starting where the one before it ends: no frame shows two, at any rate.
++  const track = Array.from({ length: 200 }, (_, n) => ({ id: `c${n}`, start: n * 4 / 3, end: (n + 1) * 4 / 3 }))
++  for (const fps of [24, 25, 30000 / 1001, 30, 50, 60]) assert.equal(whyNotSheets(job({ fps, frameEnd: 9000, props: { segments: track } })), null, `${fps} a second`)
++})
++
++test('plate too, when the plate may be opaque: the track\'s, or one caption\'s', () => {
++  const why = (style, theme, own = {}, captureScale = 1) => whyNotSheets(job({ componentPath: captionTemplatePath(style), captureScale, props: { ...theme, segments: [{ start: 0, end: 2, ...own }] } }))
++  for (const [theme, own] of [[{ plateOpacity: 1 }], [{ backgroundColor: 'black' }], [{ backgroundColor: 'rgba(0, 0, 0, 1)' }], [{}, { plateOpacity: 1 }], [{}, { backgroundColor: '#000' }]]) {
++    onABox(why('plate', theme, own), JSON.stringify([theme, own]))
++    assert.equal(why('plate', theme, own, 2), null, 'at 4K')
++    assert.equal(why('subtitle', theme, own), null, 'no word of a subtitle is scaled')
++  }
++  for (const [theme, own] of [[{}], [{ plateOpacity: 0.9, backgroundColor: '#1a2B3c' }], [{}, { plateOpacity: 0 }]]) assert.equal(why('plate', theme, own), null)
++})
++
++test('what the display rules out is known once the page is open: what Chrome draws in parts, in pictures of its scale, and any scale but 100 and 200 percent', () => {
++  const why = (display, style, extra, offsetX = 7.3) => whyNotSheets(job({ componentPath: captionTemplatePath(style), props: { segments: [{ start: 1, end: 2, offsetX }] }, ...extra }), display)
++  for (const style of STYLES.filter((s) => s !== 'highlight-box')) {
++    const box = ['subtitle', 'plate'].includes(style), changes = process.platform === 'darwin' && ['karaoke', 'outline'].includes(style)
++    for (const captureScale of [1, 2]) for (const display of [1, 2]) {
++      const is = (reason, parts, what) => (parts && captureScale === display ? assert.match(reason, /in parts/, what) : assert.equal(reason, null, what))
++      const what = `${style} at ${captureScale} on a display at ${display}`
++      is(why(display, style, { captureScale }), box || changes, `${what}, moved`)
++      is(why(display, style, { captureScale }, 0), changes, `${what}, in its place`)
++      is(why(display, style, { captureScale, frameStart: 60 }), changes, `${what}, a chunk without the moved caption`)
++    }
++    for (const display of [1.25, 1.5, 3]) assert.match(why(display, style), /display set to neither/)
++  }
++})
++
++// Chrome draws letters over 256 pixels as shapes, and some of a caption's are a little larger than its font size.
++test('letters over 200 pixels beside others that change: one by one when the pictures have the scale of the display', () => {
++  const why = (display, style, theme, ...segments) => whyNotSheets(job({ componentPath: captionTemplatePath(style), captureScale: 2, props: { ...theme, segments: segments.length ? segments : [one] } }), display)
++  const one = { id: 'a', start: 0, end: 2 }, second = { id: 'b', start: 1, end: 3, lane: 1 }, translation = { id: 'c', start: 0, end: 2, lang: 'es', translationOf: ['a'] }
++  for (const style of STYLES) {
++    const parts = ['karaoke', 'highlight-box', 'outline', 'plate', 'phrase'].includes(style), changes = process.platform === 'darwin' && ['karaoke', 'outline'].includes(style)
++    const is = (yes, reason, what) => (yes ? assert.match(reason ?? 'on sheets', /in parts/, `${style}, ${what}`) : assert.equal(reason, null, `${style}, ${what}`))
++    is(changes, why(2, style, { fontSize: 100 }), '200 pixels')
++    is(changes || parts, why(2, style, { fontSize: 101 }), '202 pixels')
++    is(changes || parts, why(2, style, { fontSize: 60 }, one, { ...second, start: 2, fontSize: 101 }), 'one caption of the chunk')
++    is(false, why(1, style, { fontSize: 101 }), 'another scale than the display\'s')
++    if (!['word-by-word', 'pop'].includes(style)) for (const other of [second, translation]) is(true, why(2, style, { fontSize: 101 }, one, other), 'two lines at once')
++  }
++  assert.match(why(2, 'phrase', { fontSize: 72, accentScale: 1.4 }), /in parts/, 'an accent drawn larger')
++  assert.match(why(2, 'phrase', { fontSize: '60px' }), /in parts/, 'a size that is no number')
++  // accent is that large by itself at 4K. A caption of it changes as a whole, a hero block word by word.
++  assert.equal(why(2, 'accent'), null)
++  assert.match(why(2, 'accent', {}, { ...one, hero: true }), /in parts/)
++  assert.equal(why(2, 'accent', { fontSize: 100 }, { ...one, hero: true }), null)
++})
++
++test('the strip holds the drawn rows and 8 empty rows on both sides, and starts and ends on even pixel rows', () => {
++  for (const scale of [1, 2]) {
++    for (let y0 = 1301; y0 < 1312; y0++) {
++      const y1 = y0 + 143
++      const { top, strip, rows } = planStrip({ y0, y1, height: 1920, scale })
++      const [a, h] = [top * scale, strip * scale]
++      assert.deepEqual([a % 2, h % 2], [0, 0], `rows ${a} to ${a + h} at ${scale}`)
++      assert.ok(a <= y0 - 8 && a + h >= y1 + 8, `rows ${y0} to ${y1} in ${a} to ${a + h}`)
++      assert.ok(h <= y1 - y0 + 16 + 2, `no higher than it must be: ${h}`)
++      assert.equal(rows, Math.floor(1920 / strip))
++    }
++  }
++})
++
++test('captions at the edge of the canvas, or over more than half of it, are not cut into strips', () => {
++  const plan = (y0, y1) => planStrip({ y0, y1, height: 1920, scale: 1 })
++  assert.throws(() => plan(5, 200), /edge/)
++  assert.throws(() => plan(1700, 1915), /edge/)
++  assert.throws(() => plan(300, 1300), /half/)
++  assert.equal(plan(300, 1240).rows, 2)
++})
++
++/** A PNG as Chrome writes one for speed: no row filters. `ink` lists [x, y] of the pixels that are not empty. */
++function png(w, h, ink, { colour = 6, filter = 0 } = {}) {
++  const stride = w * 4 + 1, rows = Buffer.alloc(stride * h)
++  for (let y = 0; y < h; y++) rows[y * stride] = filter
++  for (const [x, y] of ink) rows[y * stride + 1 + x * 4 + 3] = 1
++  const chunk = (type, data) => { const b = Buffer.alloc(12 + data.length); b.writeUInt32BE(data.length, 0); b.write(type, 4, 'latin1'); data.copy(b, 8); return b }
++  const head = Buffer.alloc(13)
++  head.writeUInt32BE(w, 0); head.writeUInt32BE(h, 4); head[8] = 8; head[9] = colour
++  const data = deflateSync(rows)
++  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', data.subarray(0, 9)), chunk('IDAT', data.subarray(9)), chunk('IEND', Buffer.alloc(0))])
++}
++
++test('what is drawn on a screenshot: the first row with anything on it and the one after the last, and whether anything is in a place', () => {
++  const size = { width: 20, height: 40 }
++  const rows = (...a) => { const { first, end } = readPicture(png(20, 40, ...a), size); return [first, end] }
++  assert.deepEqual(rows([[3, 7], [19, 12], [0, 31]]), [7, 32])
++  assert.deepEqual(rows([[0, 0], [19, 39]]), [0, 40])
++  assert.deepEqual(rows([]), [40, 40])
++  const { ink } = readPicture(png(20, 40, [[3, 7], [19, 12]]), size)
++  for (const place of [[7, 8], [0, 40], [7, 8, 3, 4], [-5, 7.1, 3.9, 4], [12.9, 99, 18.5, 99], [12, 13, -9, 20]]) assert.equal(ink(...place), true, String(place))
++  for (const place of [[0, 7], [8, 12], [13, 40], [7, 8, 0, 3], [7, 8, 4, 20], [12, 13, -9, 19], [0, 40, 20, 30], [40, 50], [-9, 0]]) assert.equal(ink(...place), false, String(place))
++  // A picture that cannot be read this way counts as drawn all over, which captures the chunk one by one.
++  assert.deepEqual(rows([], { filter: 1 }), [0, 40])
++  assert.deepEqual(rows([], { colour: 2 }), [0, 40])
++  assert.throws(() => readPicture(png(20, 40, []), { width: 40, height: 80 }), /20x40, not 40x80/)
++})
++
++test('a sheet only changes how the chunk\'s ffmpeg reads its pictures: the output side stays as it was', () => {
++  const sheet = { rows: 12, strip: 152, top: 1328, width: 1080, height: 1920, frames: 300 }
++  const before = chunkEncodeArgs(job(), '/c.mkv', { threads: 2 })
++  const after = chunkEncodeArgs(job(), '/c.mkv', { threads: 2, sheet })
++  const input = before.indexOf('pipe:0') + 1
++  assert.deepEqual(after.slice(0, input), before.slice(0, input).map((a, i) => (before[i - 1] === '-framerate' ? '30/12' : a)))
++  assert.deepEqual(after.slice(input, input + 2), ['-vf', sheetFilter(sheet)])
++  assert.deepEqual(after.slice(input + 2), before.slice(input))
++  assert.equal(sheetFilter(sheet), "format=yuva420p,crop=1080:1824:0:0,untile=1x12,select='lt(n,300)',pad=1080:1920:0:1328:black@0")
++})
