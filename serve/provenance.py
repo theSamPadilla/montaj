@@ -233,11 +233,18 @@ def merged(project_dir) -> dict:
     return {**legacy, **read(project_dir)}
 
 
+def _file_of(project_dir, key: str) -> Path:
+    """The file a key names. Off a Mac a disk keeps the two spellings of a name apart,
+    and a file that came from one may have the decomposed."""
+    file = Path(project_dir, key)
+    return file if file.exists() else Path(project_dir, unicodedata.normalize("NFD", key))
+
+
 def _is_stale(project_dir, key: str, entry: dict) -> bool:
     """The file is gone, or it is not the size `bytes` says it was when recorded.
     An entry with no `bytes` (the file did not exist yet, or the older record) is
     stale only when the file is gone."""
-    file = Path(project_dir) / key
+    file = _file_of(project_dir, key)
     try:
         if not file.exists():
             return True
@@ -315,7 +322,7 @@ def _serialise(pdir: Path, data: dict) -> str:
     text = json.dumps(data, indent=2)
     if len(text.encode()) <= _RECORD_MAX_BYTES:
         return text
-    for key in [k for k in data if not (pdir / k).exists()]:
+    for key in [k for k in data if not _file_of(pdir, k).exists()]:
         del data[key]
     text = json.dumps(data, indent=2)
     if len(text.encode()) > _RECORD_MAX_BYTES:
@@ -373,7 +380,7 @@ def record_many(project_dir, items) -> tuple[dict, list]:
         target = assets / RECORD_NAME
         data = _read_for_write(target)
         for path, key, clean in prepared:
-            file = pdir / key
+            file = _file_of(pdir, key)
             if not file.exists():
                 refused.append((path, ProvenanceError("file_not_found", f"'{key}' does not exist in the project")))
                 continue
