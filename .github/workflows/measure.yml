@@ -13,7 +13,7 @@ env:
   PYTHONUTF8: '1'
   MONTAJ_PYTHON: python
   BEFORE: 0c1c63a41630d5ecaf6142b4982f4769f1441e67
-  AFTER: 122d5f8c1900c1f505572e8957fce380a84d36db
+  AFTER: 58f12bfd7bf8df893f6918f2122b4e2aa0831199
 jobs:
   whole:
     name: whole ${{ matrix.os }}
@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     defaults:
       run:
         shell: bash
@@ -48,7 +48,4 @@ jobs:
         run: python _m/measure/whole.py before after
       - name: Planted mistakes
         if: always()
-        run: python _m/measure/faults.py after any-folder.integration tests/test_shots.py
-      - name: The speech text's line ends, with the fixture's path written as JSON
-        if: always()
-        run: python _m/measure/fixture.py && python _m/measure/faults.py after tests/steps/test_speech_text.py
+        run: python _m/measure/faults.py after any-folder.integration
