@@ -13,10 +13,10 @@ index d65e7c4a..dbc87463 100644
  
 diff --git a/montaj_assets/render/caption-sheet.js b/montaj_assets/render/caption-sheet.js
 new file mode 100644
-index 00000000..0564726c
+index 00000000..5dd32ee0
 --- /dev/null
 +++ b/montaj_assets/render/caption-sheet.js
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,414 @@
 +/**
 + * Captions, many frames to a picture.
 + *
@@ -307,13 +307,14 @@ index 00000000..0564726c
 +    for (let el = node.data ? node.parentElement : node; el !== sheet; el = el.parentElement) seen *= el.style.visibility === 'hidden' ? 0 : el.style.opacity || 1
 +    if (seen < 0.05) continue
 +    range.selectNode(node)
-+    // A line written in two directions has a box for each part, and one can be a space.
++    // A line written in two directions has a box for each part, and one can be a space. Beside the canvas nothing is drawn.
 +    for (const line of Object.values(Object.groupBy(range.getClientRects(), ({ top }) => top))) {
-+      const left = Math.min(...line.map((part) => part.left)), width = Math.max(...line.map((part) => part.right)) - left, { top, height } = line[0]
-+      if (width <= 2 || height <= 2) continue
-+      const size = node.data ? height : width, rim = Math.min(width, size) / 4, pieces = Math.max(1, Math.floor((width - 2 * rim) / size))
-+      const at = (i) => left + rim + (width - 2 * rim) * i / pieces
-+      for (let i = 0; i < pieces; i++) places.push([seen, top + height / 2, top + height * 3 / 4, at(i), at(i + 1)])
++      const left = Math.max(0, Math.min(...line.map((part) => part.left))), wide = Math.min(width, Math.max(...line.map((part) => part.right))) - left
++      const { top, height: high } = line[0]
++      if (wide <= 2 || high <= 2) continue
++      const size = node.data ? high : wide, rim = Math.min(wide, size) / 4, pieces = Math.max(1, Math.floor((wide - 2 * rim) / size))
++      const at = (i) => left + rim + (wide - 2 * rim) * i / pieces
++      for (let i = 0; i < pieces; i++) places.push([seen, top + high / 2, top + high * 3 / 4, at(i), at(i + 1)])
 +    }
 +  }
 +  return sheet.childElementCount ? places : null
