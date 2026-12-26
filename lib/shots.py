@@ -11,6 +11,9 @@ agent's labels in a sidecar beside the file, and draw one sheet with a tile per 
   label?}]}. It belongs to that version of the file: a different size or mtime means it is detected again. Written
   atomically. Labels are kept when shots are detected again, on every shot whose span is still there (within
   KEEP_LABEL_S); `label` sets them by number and an empty string removes one.
+- A clip in another color space is converted behind the project, and serve moves the clip onto the converted file when
+  that is done, which can be minutes after it was labelled (lib/converted.py). It is the same recording with the same
+  times, so both files have ONE list, beside the source, stamped with the source.
 - `project_shots`: every source and timeline video of a project whose file has a sidecar, by its id.
 """
 import json
@@ -19,6 +22,7 @@ import re
 import tempfile
 
 from lib.common import ff_input, ffmpeg_bin, get_duration, run
+from lib.converted import is_as_long, original_of, source_stem
 
 VERSION = 2          # 2: shot edges at the file's own frame times (1: on the 10 fps scan's grid); labels carry over
 CUT_SCORE = 0.15
@@ -119,17 +123,29 @@ def sidecar_path(path):
     return os.path.splitext(path)[0] + ".shots.json"
 
 
+def sidecar_paths(path):
+    """The sidecars the shots of the file at `path` can come from (see `read_sidecar`), whether they are there or not."""
+    stem = source_stem(path)
+    return [sidecar_path(path)] + ([stem + ".shots.json"] if stem else [])
+
+
 def _stamp(path):
     st = os.stat(path)
     return st.st_size, round(st.st_mtime, 3)
 
 
-def read_sidecar(path, any_version=False):
-    """The sidecar's shots when it belongs to this version of the file (and of this module's detection, unless
-    `any_version`: an older detection's labels carry over), else None."""
+def _source_of(path):
+    """The file whose list the one at `path` shares: the source of a converted clip. Any other file is its own."""
+    source = original_of(path)
+    return source if is_as_long(path, source) else path
+
+
+def _read(path, any_version):
+    """(when it was written, its shots) of the sidecar beside `path`; None when there is none for this version of the
+    file (and of this module's detection, unless `any_version`)."""
     try:
         with open(sidecar_path(path), encoding="utf-8") as f:
-            doc = json.load(f)
+            doc, written = json.load(f), os.fstat(f.fileno()).st_mtime
         size, mtime = _stamp(path)
     except (OSError, ValueError):
         return None
@@ -138,10 +154,27 @@ def read_sidecar(path, any_version=False):
     if not any_version and doc.get("version") != VERSION:
         return None
     shots = doc.get("shots")
-    return shots if isinstance(shots, list) else None
+    return (written, shots) if isinstance(shots, list) else None
+
+
+def read_sidecar(path, any_version=False):
+    """The file's shots when their sidecar belongs to this version of it (and of this module's detection, unless
+    `any_version`: an older detection's labels carry over), else None.
+
+    A converted clip's shots are its source's. An earlier version gave it a list under its own name when it was looked at
+    again: that one counts while it is the later of the two, and a shot with no label there has the source's."""
+    own, shared = _read(path, any_version), None
+    stem = source_stem(path)
+    if stem and os.path.isfile(stem + ".shots.json"):       # most clips have no list, and then nothing is probed
+        source = _source_of(path)
+        shared = _read(source, any_version) if source != path else None
+    if own and shared:
+        return _carry_labels(shared[1], own[1]) if own[0] > shared[0] else shared[1]
+    return (own or shared or (0, None))[1]
 
 
 def write_sidecar(path, shots):
+    path = _source_of(path)
     size, mtime = _stamp(path)
     doc = {"version": VERSION, "source": os.path.basename(path), "size": size, "mtime": mtime, "shots": shots}
     target = sidecar_path(path)
@@ -159,12 +192,13 @@ def write_sidecar(path, shots):
 
 
 def _carry_labels(old, new):
-    """Each new shot takes the label of an old shot with the same span (within KEEP_LABEL_S)."""
+    """Each new shot without a label takes the one of an old shot with the same span (within KEEP_LABEL_S)."""
     for s in new:
         for o in old or []:
+            if s.get("label"):
+                break
             if o.get("label") and abs(o["start"] - s["start"]) <= KEEP_LABEL_S and abs(o["end"] - s["end"]) <= KEEP_LABEL_S:
                 s["label"] = o["label"]
-                break
     return new
 
 
@@ -174,11 +208,10 @@ def shots_for(path, redetect=False, scan_path=None):
     stored = read_sidecar(path)
     if stored is not None and not redetect:
         return {"shots": stored, "detected": False}
-    old = stored
-    if old is None:   # an older detection's labels of this same file carry over; another file's never do
-        old = read_sidecar(path, any_version=True) or []
-    found = _carry_labels(old, detect(scan_path or path, get_duration(path)))
-    write_sidecar(path, found)
+    found = detect(scan_path or path, get_duration(path))
+    # Read after the scan, which takes a while: what was labelled meanwhile counts too. An older detection's labels of
+    # this same file carry over; another file's never do.
+    write_sidecar(path, _carry_labels(read_sidecar(path) or read_sidecar(path, any_version=True), found))
     return {"shots": found, "detected": True}
 
 
