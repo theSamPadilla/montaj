@@ -279,6 +279,19 @@ def test_labels_given_after_a_conversion_outlive_its_source(clip, converted, mon
     assert _labels(converted) == [None, "box", "end"]
 
 
+def test_labels_of_a_clip_dated_in_the_future_stay_when_it_is_converted(clip, converted):
+    """A camera's clock can run ahead: its file is then newer than what is made from it, for hours or for years."""
+    ahead = os.path.getmtime(converted) + 5 * 3600
+    os.utime(clip, (ahead, ahead))
+    sh.shots_for(str(clip))
+    sh.label(str(clip), {"2": "box"})
+    assert _labels(converted) == [], "found after the conversion: the file could have been replaced in between"
+    _written(str(clip), 60)
+    assert _labels(converted) == [None, "box", None]
+    sh.label(converted, {"3": "end"})
+    assert _labels(converted) == [None, "box", "end"]
+
+
 def test_a_retake_as_long_as_the_recording_it_replaces_shares_nothing_with_it(clip, converted):
     sh.shots_for(converted)
     sh.label(converted, {"2": "the old take"})

@@ -25,6 +25,11 @@ def _step_of(job_id: str) -> str | None:
     return (_STEP_JOBS.get(job_id) or {}).get("step")
 
 
+def set_note(job_id: str, note: str | None) -> None:
+    """What a running job is waiting for, in a sentence for whoever polls it; None once it goes on."""
+    _STEP_JOBS[job_id] = {"status": "running", "step": _step_of(job_id), **({"note": note} if note else {})}
+
+
 def set_done(job_id: str, result) -> None:
     """Mark a job done with its wrap_output result payload (its step kept)."""
     _STEP_JOBS[job_id] = {"status": "done", "step": _step_of(job_id), "result": result}
