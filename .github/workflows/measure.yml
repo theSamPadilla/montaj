@@ -1,0 +1,76 @@
+# Throwaway: exports, fonts, line ends and shot lists in folders of any name, before and after, with the real server. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  MONTAJ_HEADLESS: '1'
+  MONTAJ_PYTHON: python
+  MONTAJ_RENDER_SOFTWARE_3D: '1'
+  BEFORE: 0c1c63a41630d5ecaf6142b4982f4769f1441e67
+  AFTER: 6572703f099318abe743e3f529cab2d19a282839
+jobs:
+  journey:
+    name: journey ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      KEEP: ${{ github.workspace }}/_keep
+    steps:
+      - run: git config --global core.autocrlf false && git config --global user.name t && git config --global user.email t@local
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: before, ref: '${{ env.BEFORE }}' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: after, ref: '${{ env.AFTER }}' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '24' }
+      - name: Speech program
+        run: |
+          curl -fsSL -o whisper.tar.gz https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.4.tar.gz
+          echo "57e280cee375ab02425b806ad5146b99f6eb9357e3c2b31357c8a6af2e2e44ae  whisper.tar.gz" | sha256sum -c
+          mkdir -p _b _w && tar xzf whisper.tar.gz -C _b
+          if [ "$RUNNER_OS" = Windows ]; then flags="-DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=ON"; else flags="-DBUILD_SHARED_LIBS=OFF"; fi
+          cmake -S _b/whisper.cpp-1.9.4 -B _b/build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_LLAMAFILE=ON $flags -DWHISPER_BUILD_TESTS=OFF > _b/configure.txt 2>&1 || { tail -40 _b/configure.txt; exit 1; }
+          cmake --build _b/build --config Release -j 4 > _b/build.txt 2>&1 || { tail -40 _b/build.txt; exit 1; }
+          if [ "$RUNNER_OS" = Windows ]; then cp _b/build/bin/Release/whisper-cli.exe _b/build/bin/Release/whisper.dll _b/build/bin/Release/ggml*.dll _w/; else cp _b/build/bin/whisper-cli _w/; fi
+          cp -R _w _wu
+          if [ "$RUNNER_OS" = Windows ]; then python _m/measure/utf8.py _wu; fi
+          ls -la _wu
+      - name: Dependencies
+        run: |
+          pip install -q -e "after[test]" "numpy>=1.24"
+          pip uninstall -q -y montaj
+          python _m/measure/tools.py after
+          for t in before after; do for d in overlay-runtime render; do (cd $t/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done; done
+          (cd after && python -m cli.main models download base.en)
+          (cd after/montaj_assets/editor && npm install --no-audit --no-fund --loglevel=error --no-save)
+          (cd after/montaj_assets/ui && npm ci --no-audit --no-fund --loglevel=error && npx vite build | tail -3)
+      - name: The tools on the path
+        run: python -c "import os; open(os.environ['GITHUB_PATH'], 'a').write(os.path.dirname(os.environ['MONTAJ_FFMPEG']) + chr(10))"
+      - name: The journey
+        run: python _m/measure/journey.py before after "$PWD/_w" "$PWD/_wu"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: keep-${{ matrix.os }}
+          path: _keep
+          if-no-files-found: ignore
+          retention-days: 5
