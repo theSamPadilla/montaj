@@ -16,7 +16,7 @@ STEPS_DIR   = os.path.join(MONTAJ_ROOT, "steps")
 PYTHON      = sys.executable
 
 sys.path.insert(0, os.path.join(MONTAJ_ROOT, "lib"))
-from common import ffmpeg_bin, ff_path
+from common import ffmpeg_bin, ffmpeg_filter_path, ff_path
 
 
 def _step(category, name):
@@ -93,7 +93,7 @@ def count_cuts(video_path: str) -> int:
     try:
         subprocess.run(
             [ffmpeg_bin(), "-y", "-i", ff_path(video_path),
-             "-vf", f"select=gt(scene\\,0.3),metadata=mode=print:file={tmp_stats.name}",
+             "-vf", f"select=gt(scene\\,0.3),metadata=mode=print:file={ffmpeg_filter_path(tmp_stats.name)}",
              "-vsync", "vfr", "-f", "null", "-"],
             capture_output=True, timeout=120,
         )

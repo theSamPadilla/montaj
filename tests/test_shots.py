@@ -60,6 +60,9 @@ def test_a_temp_folder_whose_name_a_filter_would_read_is_no_matter(clip, tmp_pat
     odd.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(odd))
     assert sh.detect(str(clip)) == usual
+    monkeypatch.setattr(sys, "path", sys.path[:])   # profiles/analyze.py puts lib/ in front
+    from profiles.analyze import count_cuts   # a profile's cuts per minute
+    assert count_cuts(str(clip)) == 2
 
 
 def test_too_many_shots_merge_down_to_the_cap_shortest_first():
