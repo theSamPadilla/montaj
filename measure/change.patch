@@ -13,10 +13,10 @@ index d65e7c4a..dbc87463 100644
  
 diff --git a/montaj_assets/render/caption-sheet.js b/montaj_assets/render/caption-sheet.js
 new file mode 100644
-index 00000000..489c02ff
+index 00000000..e643b9f9
 --- /dev/null
 +++ b/montaj_assets/render/caption-sheet.js
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,403 @@
 +/**
 + * Captions, many frames to a picture.
 + *
@@ -167,7 +167,8 @@ index 00000000..489c02ff
 +    if (png.toString('latin1', at + 4, at + 8) === 'IDAT') data.push(png.subarray(at + 8, at + 8 + size))
 +    at += size + 12
 +  }
-+  const rows = inflateSync(Buffer.concat(data)), stride = w * 4 + 1, none = Buffer.alloc(stride)
++  const stride = w * 4 + 1, none = Buffer.alloc(stride)
++  const rows = inflateSync(Buffer.concat(data), { chunkSize: stride * h + 1 }) // in one piece, not in thousands of 16 KB
 +  // A row starts with the byte that names its filter: whole rows are read from there.
 +  const ink = (y0, y1, x0 = -1, x1 = w) => {
 +    const from = x0 < 0 ? 0 : 1 + 4 * Math.floor(x0), to = 1 + 4 * Math.min(w, Math.ceil(x1))
@@ -360,7 +361,8 @@ index 00000000..489c02ff
 +
 +  // A picture of copies `from` to `to`, and the rows with anything on it. `twice`: it counts once it has come out the same twice in a row, each
 +  // time from copies put in anew. Something must be drawn at every place the page names, and nothing when it shows no caption.
-+  let nothing = null, fonts = null // §392(c): a picture with nothing on it is taken once
++  let nothing = null // §392(c): a picture with nothing on it is taken once
++  let fonts = null // how many were loaded when the strip was found
 +  const take = async (from, to, twice, { top = 0, strip = 0 } = {}) => {
 +    const places = await show(from, to, top, strip)
 +    if (!places && nothing) return nothing
