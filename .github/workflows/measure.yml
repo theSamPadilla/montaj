@@ -1,5 +1,5 @@
 # Throwaway: the branch's tests with its newest files, faults planted in them, the ten caption styles, and what the checks of each picture cost. Never merged.
-name: the branch caption-sheets, last files, tests
+name: the branch caption-sheets, last files, planted faults
 on:
   push:
     branches: ['measure/**']
@@ -18,7 +18,7 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - { os: ubuntu-latest, name: 'tests, and older ones', parts: 'tests; neighbours' }
+          - { os: ubuntu-latest, name: 'planted faults', parts: 'faults 0:200 only' }
     defaults:
       run:
         shell: bash
