@@ -6290,7 +6290,8 @@ def _with_speech_set(script_args: list[str], project_dir: Path, project_json: Pa
         doc = json.loads(Path(project_json).read_text())
         if not isinstance(doc, dict):
             return args
-        name = "speech-set-export.json"
+        # Its own name: the export this one takes the place of removes its file when it ends, after this one is written.
+        name = f"speech-set-export-{uuid.uuid4().hex[:12]}.json"
         return [*args, "--speech-set", str(write_speech_set(doc, project_dir, name))]
     except (OSError, ValueError):
         return args
