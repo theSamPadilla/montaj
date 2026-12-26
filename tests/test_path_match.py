@@ -64,6 +64,7 @@ def echo_step(tmp_path, monkeypatch):
               "params": [{"name": "ref", "type": "path"}, {"name": "out", "type": "path", "outKind": "write"}],
               "output": {"type": "text"}}
     monkeypatch.setattr(steps_mod, "scan_steps", lambda: {"echo_paths": (schema, py)})
+    monkeypatch.setenv("MONTAJ_WORKSPACE_DIR", str(tmp_path))     # the step runs there
     return py
 
 

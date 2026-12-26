@@ -1575,9 +1575,11 @@ UNTAGGED_PROXY_VF = "setparams=colorspace=bt709:color_trc=bt709:color_primaries=
 
 def _last_ffmpeg_vf(log: Path) -> str:
     """Parse an ffmpeg-spy log (see _make_ffmpeg_spy) and return the -vf
-    value of the LAST logged invocation."""
-    blocks = [b for b in log.read_text().split("---\n") if b.strip()]
-    args = blocks[-1].strip("\n").split("\n")
+    value of the LAST logged invocation that has one: the check for a silent
+    sound track (lib/audio_level.py) starts as init ends, in a process of its
+    own, and may be logged after the encodes or not yet."""
+    calls = [b.strip("\n").split("\n") for b in log.read_text().split("---\n")]
+    args = [c for c in calls if "-vf" in c][-1]
     return args[args.index("-vf") + 1]
 
 
