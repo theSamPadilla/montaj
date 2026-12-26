@@ -49,3 +49,6 @@ jobs:
       - name: Planted mistakes
         if: always()
         run: python _m/measure/faults.py after any-folder.integration tests/test_shots.py
+      - name: The speech text's line ends, with the fixture's path written as JSON
+        if: always()
+        run: python _m/measure/fixture.py && python _m/measure/faults.py after tests/steps/test_speech_text.py
