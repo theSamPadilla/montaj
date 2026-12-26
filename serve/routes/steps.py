@@ -974,6 +974,12 @@ def _behind_the_steps(cmd: list[str]) -> tuple[list[str], dict]:
     return _low_priority(cmd, 19)
 
 
+def _as_the_steps(cmd: list[str]) -> tuple[list[str], dict]:
+    """The priority of a conversion that a step waits for. It is a part of the step's work, so the preview's playback
+    goes before it, and preview copies and an export get their share beside it."""
+    return low_priority(cmd), {}
+
+
 # A clip can be used at once, while its conversion to the project's color space is still to come or running. What these
 # steps make of its picture stays in the film and says nothing of its colors, so they read the converted file. The
 # params that name clips:
@@ -1085,7 +1091,7 @@ async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, o
 
     An export may be making the same file (lib/normalize.py `_only_conversion`):
     then this waits for it, here and not in the thread, so that serve can stop.
-    One that somebody waits for (`wanted`) isn't put behind the steps.
+    One that a step waits for (`wanted`) runs as the steps do, any other behind them.
     """
     from lib.normalize import as_new_as, being_converted
     try:
@@ -1095,8 +1101,9 @@ async def run_normalize_job(job_id: str, input_path: str, color_space: str, *, o
             set_done(job_id, {"path": out, "skipped": False})
             return
         async with heavy_slot("normalize"):  # §683: a background re-encode waits out playback
-            result = await asyncio.to_thread(_normalize_sync, input_path, color_space, out,
-                                             None if wanted else _behind_the_steps)
+            # Windows runs the steps as they are, and an encode without a priority of its own too.
+            priority = _behind_the_steps if not wanted else None if sys.platform == "win32" else _as_the_steps
+            result = await asyncio.to_thread(_normalize_sync, input_path, color_space, out, priority)
         set_done(job_id, result)
     except HTTPException as e:
         set_error(job_id, e.detail)

@@ -3000,7 +3000,6 @@ def shown_in_recorded_colors(project_json: str) -> list[str]:
     shows them in the colors they were recorded in. Asks about the clips that are marked, and those that were asked
     about before (a failed conversion clears its mark); `_conversion_owed` keeps its answers, so a file is probed once."""
     from lib.normalize import normalized_output_path
-    from lib.types.colorspace import is_hdr
     try:
         project = json.loads(Path(project_json).read_text(encoding="utf-8"))
         space = _color_space_of(project)
@@ -3008,7 +3007,7 @@ def shown_in_recorded_colors(project_json: str) -> list[str]:
         marked = {item["src"] for item in _owed_clips(project)}
         srcs = dict.fromkeys(item["src"] for items in track_items(project) for item in items or []
                              if isinstance(item, dict) and item.get("type") == "video" and isinstance(item.get("src"), str))
-        return [] if is_hdr(space) else [
+        return [
             os.path.basename(src) for src in srcs
             if (every or src in marked or (src, space) in _owed_answers)
             and (_conversion_owed(src, space) or [None])[0] == normalized_output_path(src, space, tonemapped=True)]

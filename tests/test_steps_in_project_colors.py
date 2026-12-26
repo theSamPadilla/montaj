@@ -92,6 +92,12 @@ def _run(name: str, body: dict, meanwhile=None) -> tuple[dict, list[str]]:
     return _in_time(_polled(name, body, meanwhile))
 
 
+def _runs(priority) -> str:
+    """How a conversion runs. On Windows the steps run as they are, and so does what has no priority of its own."""
+    as_a_step = priority is None if sys.platform == "win32" else priority and priority(["x"]) == (steps_mod.low_priority(["x"]), {})
+    return "as the steps" if as_a_step else "behind them"
+
+
 @pytest.fixture
 def held(encodes, monkeypatch):  # noqa: F811
     """The conversions stand still until `held.go` is set; `held.begun` says which began, and at which priority."""
@@ -99,7 +105,7 @@ def held(encodes, monkeypatch):  # noqa: F811
         go, begun = threading.Event(), []
 
     def encode(cmd, tmp, out, *, priority=None, **kw):
-        Held.begun.append((Path(out).name.partition("_normalized_")[0], "before the steps" if priority is None else "behind them"))
+        Held.begun.append((Path(out).name.partition("_normalized_")[0], _runs(priority)))
         assert Held.go.wait(100)       # longer than `_in_time`: no step gets on because this gave up
         encodes(cmd, tmp, out, **kw)
 
@@ -126,12 +132,12 @@ def test_a_cut_out_is_made_from_the_file_that_is_there(project, encodes):  # noq
 
 
 def test_a_clip_nobody_converts_yet_is_converted_first(project, encodes, monkeypatch):  # noqa: F811
-    """At the priority of an export's conversion, not of one nobody waits for."""
+    """At the priority of the steps, not of a conversion nobody waits for."""
     src, out = _clip(project)
     asked = []
     monkeypatch.setattr(nm, "_run_atomic_encode", lambda *a, priority, **kw: asked.append(priority) or encodes(*a, **kw))
     job, notes = _run("remove_bg", {"input": src})
-    assert job["result"]["read"] == [out] and encodes.ran == [Path(out).name] and asked == [None]
+    assert job["result"]["read"] == [out] and encodes.ran == [Path(out).name] and [*map(_runs, asked)] == ["as the steps"]
     assert notes == ["phone.mov is converted to the project's colors first."] and "note" not in job
 
 
@@ -288,7 +294,7 @@ def test_many_cut_outs_are_converted_one_by_one_and_their_wait_holds_no_thread(p
         return await asyncio.gather(*steps)
 
     assert [job["result"]["read"] for job, _ in _in_time(run())] == [[out] for _, out in clips]
-    assert encodes.most == 1 and sorted(held.begun) == sorted((f"take-{i}", "before the steps") for i in range(14))
+    assert encodes.most == 1 and sorted(held.begun) == sorted((f"take-{i}", "as the steps") for i in range(14))
 
 
 def test_the_clip_a_step_waits_for_is_the_next_one(project, held, monkeypatch):
@@ -319,7 +325,7 @@ def test_the_clip_a_step_waits_for_is_the_next_one(project, held, monkeypatch):
 
     assert _in_time(run()) == ["c.mov is converted to the project's colors first.",
                                "d.mov is converted to the project's colors first, as soon as c.mov is."]
-    assert held.begun == [("c", "before the steps"), ("d", "before the steps"), ("a", "behind them"), ("b", "behind them")]
+    assert held.begun == [("c", "as the steps"), ("d", "as the steps"), ("a", "behind them"), ("b", "behind them")]
 
 
 def test_previews_are_made_one_at_a_time(project, monkeypatch):
