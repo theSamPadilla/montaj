@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false, fetch-depth: 0, ref: ee7c6460a4b3c73ecaa691dc71ef17a26b3e6e81 }
-      - run: git -c user.name=measure -c user.email=measure@example.invalid merge -q --no-edit f8bbad2e076509fc1d6fa23e167ce86f0f4f9121
+      - run: git -c user.name=measure -c user.email=measure@example.invalid merge -q --no-edit 0e5cd770c4487cc3b5af1c18e348fb37b178d314
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -73,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: ['', 'tests/test_s*.py tests/test_[t-z]*.py']
+        what: ['']
     env:
       PYTHONUTF8: '1'
       # Else serve starts its web dev server with `npm`, which Windows knows only as npm.cmd.
@@ -81,7 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false, fetch-depth: 0, ref: ee7c6460a4b3c73ecaa691dc71ef17a26b3e6e81 }
-      - run: git -c user.name=measure -c user.email=measure@example.invalid merge -q --no-edit f8bbad2e076509fc1d6fa23e167ce86f0f4f9121
+      - run: git -c user.name=measure -c user.email=measure@example.invalid merge -q --no-edit 0e5cd770c4487cc3b5af1c18e348fb37b178d314
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
