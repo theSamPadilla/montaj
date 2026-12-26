@@ -635,7 +635,7 @@ index c6c6d513..cee82e8b 100644
  
 diff --git a/montaj_assets/render/test/caption-sheet.integration.test.mjs b/montaj_assets/render/test/caption-sheet.integration.test.mjs
 new file mode 100644
-index 00000000..c740b5f0
+index 00000000..437d29fe
 --- /dev/null
 +++ b/montaj_assets/render/test/caption-sheet.integration.test.mjs
 @@ -0,0 +1,526 @@
@@ -681,8 +681,8 @@ index 00000000..c740b5f0
 +  })
 +  return { id, start, end: words.at(-1).end, text, words, ...extra }
 +}
-+/** A caption with nothing to draw but what a style puts behind it. */
-+const blank = (start, end) => ({ id: 'z', start, end, text: ' ', words: [{ word: ' ', start, end: (start + end) / 2 }, { word: '', start: (start + end) / 2, end }] })
++/** A caption with nothing to draw but what a style puts behind it: a space, no text, and a space without a width. */
++const blank = (start, end) => ({ id: 'z', start, end, text: ' ', words: [' ', '', '\u200B'].map((word, i) => ({ word, start: start + i * (end - start) / 3, end: start + (i + 1) * (end - start) / 3 })) })
 +const captions = (captureScale) => [
 +  caption('a', 0, 'the garden opens'),
 +  caption('b', 0.57, 'moved to the side', { offsetX: 6.3, offsetY: captureScale === 2 ? -11.692709 : -11.718752 }),
@@ -1021,7 +1021,7 @@ index 00000000..c740b5f0
 +// of `clean` is one text, and its shadow reaches far into the line above it.
 +test('a picture that lacks something: the chunk is captured one by one, unless the next picture of the strip has it', { timeout: 300_000 }, async (t) => {
 +  const first = caption('a', 0, 'the garden opens'), second = { id: 'b', start: 1, end: 1.3, lang: 'es', translationOf: ['z'], text: 'arriba', offsetY: -12.3 }
-+  const translated = { id: 'b', start: 0, end: 1, lang: 'es', translationOf: ['a'], text: 'el jardin abre' }
++  const close = { lineHeight: 0.8 }, translated = { id: 'b', start: 0, end: 1, lang: 'es', translationOf: ['a'], text: 'el jardin abre a las siete', ...close }
 +  const all = { parts: '*' }, wrong = /: one frame to a picture \(a picture does not show what the page does\)\n/, past = /: one frame to a picture \(the captions reach past their strip\)\n/
 +  for (const [style, segments, frames, cases] of [
 +    ['phrase', [first, second], 40, [
@@ -1038,7 +1038,7 @@ index 00000000..c740b5f0
 +      ['the pictures of the strip lack the rule', ({ strip }) => strip && { parts: 'div:empty' }, wrong],
 +      ['a sheet lacks one word of a line', ({ sheet }) => sheet === 2 && { parts: 'span:nth-of-type(2)' }, wrong],
 +    ]],
-+    ['clean', [first, translated], 16, [
++    ['clean', [{ ...first, ...close }, translated], 16, [
 +      ['a sheet lacks the end of a line', ({ sheet }) => sheet === 2 && { beside: 0.7 }, wrong],
 +      ['a sheet lacks a line, but the shadow of the next one lies there', ({ sheet }) => sheet === 2 && { parts: 'div:has(+ [data-caption-id="b"])' }, wrong],
 +    ]],

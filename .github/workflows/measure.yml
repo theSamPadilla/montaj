@@ -1,5 +1,5 @@
 # Throwaway: the branch's tests with its newest files, faults planted in them, the ten caption styles, and what the checks of each picture cost. Never merged.
-name: the branch caption-sheets, pop at 200 percent
+name: the branch caption-sheets, beside the canvas
 on:
   push:
     branches: ['measure/**']
@@ -9,16 +9,18 @@ concurrency:
   group: '${{ github.workflow }}-${{ github.ref }}'
   cancel-in-progress: true
 jobs:
-  mac:
+  pc:
     name: ${{ matrix.name }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 5
       matrix:
         include:
-          - { os: macos-15, name: 'what the checks cost, and what is left of the gain, 1080p at 200 percent', parts: 'cost200 chunk=1:3:pop,clean; bench200 chunk=1:3:pop,clean' }
+          - { os: ubuntu-latest, name: 'tests', parts: 'tests' }
+          - { os: windows-latest, name: 'tests', parts: 'tests' }
+          - { os: ubuntu-latest, name: 'planted faults', parts: 'faults 0:200 only' }
     defaults:
       run:
         shell: bash

@@ -88,7 +88,7 @@ FAULTS = {
     "what has faded away is looked for": [("    if (seen < 0.05) continue\n", "")],
     "each part of a line in two directions is looked for by itself": [("Object.groupBy(range.getClientRects(), ({ top }) => top)", "[...range.getClientRects()].map((part) => [part])")],
     "what is hidden is looked for": [("el.style.visibility === 'hidden' ? 0 : ", "")],
-    "a word that is not there yet is looked for": [("      if (wide <= 2 || high <= 2) continue\n", "")],
+    "a text without a width is looked for": [("      if (wide <= 2 || high <= 2) continue\n", "")],
     "nothing turns it off": [("  if (process.env.MONTAJ_CAPTION_SHEETS === '0') return 'MONTAJ_CAPTION_SHEETS is 0'\n", "")],
 }
 # With "only" as the third argument each fault runs the tests that are meant to notice it.
@@ -97,8 +97,8 @@ ONLY = {
     "what the page shows is not looked for": "lacks something", "a word is looked for anywhere on its line": "lacks something", "a word is looked for on the whole height of its line": "lacks something",
     "a picture of frames without a caption is not looked at": "lacks something", "the rows at a cut are not looked at": "lacks something", "only a strip's upper rows are looked at": "lacks something", "only a strip's lower rows are looked at": "lacks something",
     "a line is looked for as a whole": "lacks something", "a line is looked for beside the canvas too": "wider than the canvas", "any trace of colour counts as the word": "lacks something", "a word that fades in has to be as strong as any": "clean at scale", "what is drawn by itself is looked for up to its ends": "phrase at scale",
-    "only words are looked for, not what is drawn by itself": "lacks something", "a blank text is looked for": "phrase at scale", "what has faded away is looked for": "clean at scale",
-    "what is hidden is looked for": "hero words", "each part of a line in two directions is looked for by itself": "accent at scale 1", "a word that is not there yet is looked for": "(pop|word-by-word) at scale", "nothing turns it off": "turns it off",
+    "only words are looked for, not what is drawn by itself": "lacks something", "a blank text is looked for": "phrase at scale", "what has faded away is looked for": "phrase at scale",
+    "what is hidden is looked for": "hero words", "each part of a line in two directions is looked for by itself": "accent at scale 1", "a text without a width is looked for": "phrase at scale", "nothing turns it off": "turns it off",
     "a font that arrives late goes unnoticed": "a font that arrives", "the strip is found from the first frame only": "at scale", "the frames are stepped through twice": "at scale",
     "a Mac at 200 percent takes each picture once": "same twice", "a Mac at 200 percent takes each picture twice, whatever comes out": "same twice|lacks something", "a Mac at 200 percent never gives up on a picture": "lacks something",
 }
