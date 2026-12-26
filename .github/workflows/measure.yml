@@ -1,0 +1,58 @@
+# Throwaway: every render test file that names a changed module, before and after. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  MONTAJ_HEADLESS: '1'
+  MONTAJ_PYTHON: python
+  MONTAJ_RENDER_SOFTWARE_3D: '1'
+  BEFORE: 085ff8139496a2e8aab4675cd6f46d896d87e4f9
+  AFTER: e38d50d5b32d11e87fa35cb3c24996c0225d2042
+jobs:
+  tests:
+    name: 'part ${{ matrix.part }} ${{ matrix.os }}'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        part: ['0', '1', '2']
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false && git config --global user.name t && git config --global user.email t@local
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: before, ref: '${{ env.BEFORE }}' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: after, ref: '${{ env.AFTER }}' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '24' }
+      - name: Dependencies
+        run: |
+          pip install -q -e "after[test]" "numpy>=1.24" pytest-timeout
+          pip uninstall -q -y montaj
+          python _m/measure/tools.py after
+          for t in before after; do (cd $t && git log -1 --format="RESULT $t | %H"); for d in overlay-runtime render; do (cd $t/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done; done
+      - name: The tools on the path
+        run: python -c "import os; open(os.environ['GITHUB_PATH'], 'a').write(os.path.dirname(os.environ['MONTAJ_FFMPEG']) + chr(10))"
+      - name: Tests, old and new
+        env: { PART: '${{ matrix.part }}' }
+        run: |
+          files=$(python _m/measure/files.py after "$PART")
+          echo "$files"
+          python _m/measure/node.py before after $files
