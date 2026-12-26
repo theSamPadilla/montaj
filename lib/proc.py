@@ -22,6 +22,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 _IS_WINDOWS = sys.platform == "win32"
 
@@ -126,6 +127,57 @@ def kill_tree(proc) -> None:
             proc.kill()
         except Exception:
             pass
+
+
+def _group_alive(pgid: int) -> bool:
+    """Whether the process group still has a member. A dead one nobody has collected yet counts as gone (EPERM on macOS)."""
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _descendants(pid: int) -> "list[int]":
+    """Every process under `pid`, by parent: a render's Chrome leads a group of its own, so the group's kill misses it."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    children: "dict[int, list[int]]" = {}
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) == 2 and cols[0].isdigit() and cols[1].isdigit():
+            children.setdefault(int(cols[1]), []).append(int(cols[0]))
+    found, todo = [], [pid]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in found:
+                found.append(child)
+                todo.append(child)
+    return found
+
+
+def finish_kill(proc, grace_s: float, poll_s: float = 0.1) -> bool:
+    """After `kill_tree`: wait up to `grace_s` for `proc`'s group to be gone, then SIGKILL what is left of it, the processes
+    its leader started in groups of their own included. True when something had to be. Blocks: call it off the event loop.
+    `proc` must lead its own group (`detached_kwargs`). Nothing to do on Windows, where `kill_tree` forces the whole tree."""
+    pgid = proc.pid
+    if _IS_WINDOWS or pgid == os.getpgrp():
+        return False
+    deadline = time.monotonic() + grace_s
+    # Looked at until it is gone, never signalled after: a pid can be given out again.
+    while _group_alive(pgid):
+        if time.monotonic() >= deadline:
+            below = _descendants(pgid)
+            for kill, target in [(os.killpg, pgid), *((os.kill, p) for p in below)]:
+                try:
+                    kill(target, signal.SIGKILL)
+                except OSError:
+                    pass
+            return True
+        time.sleep(poll_s)
+    return False
 
 
 def detached_kwargs() -> dict:
