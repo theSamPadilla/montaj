@@ -32,8 +32,8 @@
  *   export function estimateKey(job): string | null   (optional, §845)
  *       What changes how long the host takes to draw a frame of this shot, and not which of its frames are drawn: the
  *       scene, its bake, the samples, the renderer and this computer. The 2-frame test remembers the frames it timed
- *       under every cinematic shot's key and, while they all match, answers at once from them times the frames the
- *       project has now. Without it, or with no key for a shot, the test runs every time.
+ *       under the key of the shot it drew them from and, while that matches, answers at once from them times the frames
+ *       the project has now. Without it, or with no key for that shot, the test runs every time.
  *   export function segmentFilter(job): string | null   (optional)
  *       An ffmpeg video filter for a cinematic segment's 3D layer once its chunks are joined (renderer.js assemble):
  *       a temporal denoise, say, which has to see across chunk seams. It runs on each shot between the scene's camera
