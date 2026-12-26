@@ -6,7 +6,7 @@
  * Frame chunking: segments longer than CHUNK_SIZE frames are split, rendered in parallel,
  * then reassembled via ffmpeg concat.
  */
-import puppeteer from 'puppeteer'
+import puppeteer from './puppeteer.js'
 import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs'
 import { join, dirname, basename } from 'path'
 import { spawnSync, spawn } from 'child_process'
@@ -860,7 +860,7 @@ export function stopSignal() { return stopSignalSeen }
  * launched or still launching, outlived the process (MEASURED 2026-10-14: a
  * second worker's 6 processes, reparented to launchd, after render.js exited).
  * Waits for every launch to settle, so a sibling still starting is closed too
- * (puppeteer itself kills a launch that times out).
+ * (a launch that times out ends its own: puppeteer.js).
  *
  * @template W
  * @param {number} count
