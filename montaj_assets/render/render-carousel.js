@@ -20,7 +20,7 @@
  * exit 0 on success, exit 1 on failure
  */
 import esbuild        from 'esbuild'
-import puppeteer      from 'puppeteer'
+import puppeteer      from './puppeteer.js'
 import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync, unlinkSync, existsSync, renameSync } from 'fs'
 import { resolve, join, dirname }                         from 'path'
 import { fileURLToPath }                                  from 'url'
