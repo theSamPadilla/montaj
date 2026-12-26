@@ -4,14 +4,16 @@
 // (the longest cinematic shot's first and middle, in that shot's window), what it multiplies out (only the cinematic
 // frames, at the mean of the timed frames, with the faster and slower as the range), and the host's per-frame report
 // reaching a listener without ever failing a render. §845: the key its timed frames are remembered under, the file
-// that keeps them, and the host's estimateKey reaching it.
+// that keeps them, the host's estimateKey reaching it, and which edits of a film draw the test again.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import {
-  planCinematicTest, cinematicEstimate, cinematicMemory, CINEMATIC_MEMORY_BANDS,
+  planCinematicTest, cinematicEstimate, cinematicMemory, CINEMATIC_MEMORY_BANDS, prepareCinematicStills,
   cinematicEstimateKey, rememberedEstimate, rememberEstimate, CINEMATIC_ESTIMATES_FILE,
 } from '../render.js'
 import { onCinematicFrame, reportCinematicFrame, estimateKeysOf, SCENE3D_NATIVE_ENV } from '../scene3d-host.js'
@@ -24,6 +26,7 @@ test('the test renders the longest cinematic shot, its first and middle frame', 
   assert.equal(p.frames, 480)
   assert.equal(p.shots, 3)
   assert.deepEqual(p.testFrames, [0, 180])
+  assert.equal(planCinematicTest([spec('a', 90), spec('b', 360), spec('c', 360)]).spec.id, 'b', 'of two equal shots the first')
 })
 
 test('a shot cut to a window (a time slice) is counted and tested within it', () => {
@@ -89,22 +92,20 @@ test("the test's memory verdict in three bands: fits, slow (Export stays on), to
 const scratch = () => mkdtempSync(join(tmpdir(), 'montaj-845-'))
 const SIZE = { width: 1920, height: 1080, captureScale: 1, fps: 30, motionBlur: null }
 
-test("§845: the remembered key is every shot's host key (any order) and the export's size, scale, rate and motion blur", () => {
-  const k = cinematicEstimateKey(['a', 'b'], SIZE)
+test("§845: the remembered key is the tested shot's host key and the export's size, scale, rate and motion blur", () => {
+  const k = cinematicEstimateKey('a', SIZE)
   assert.match(k, /^[0-9a-f]{32}$/)
-  assert.equal(cinematicEstimateKey(['b', 'a'], SIZE), k, 'the shots in another order')
+  assert.equal(cinematicEstimateKey('a', { ...SIZE }), k)
   for (const [what, other] of [
-    ['another shot key', cinematicEstimateKey(['a', 'c'], SIZE)],
-    ['a shot more', cinematicEstimateKey(['a', 'b', 'c'], SIZE)],
-    ['the width', cinematicEstimateKey(['a', 'b'], { ...SIZE, width: 3840 })],
-    ['the height', cinematicEstimateKey(['a', 'b'], { ...SIZE, height: 1920 })],
-    ['the capture scale', cinematicEstimateKey(['a', 'b'], { ...SIZE, captureScale: 2 })],
-    ['the rate', cinematicEstimateKey(['a', 'b'], { ...SIZE, fps: 60 })],
-    ['motion blur', cinematicEstimateKey(['a', 'b'], { ...SIZE, motionBlur: { shutter: 180 } })],
+    ['another shot key', cinematicEstimateKey('b', SIZE)],
+    ['the width', cinematicEstimateKey('a', { ...SIZE, width: 3840 })],
+    ['the height', cinematicEstimateKey('a', { ...SIZE, height: 1920 })],
+    ['the capture scale', cinematicEstimateKey('a', { ...SIZE, captureScale: 2 })],
+    ['the rate', cinematicEstimateKey('a', { ...SIZE, fps: 60 })],
+    ['motion blur', cinematicEstimateKey('a', { ...SIZE, motionBlur: { shutter: 180 } })],
   ]) assert.notEqual(other, k, what)
-  // no host key for some shot: nothing is remembered
-  assert.equal(cinematicEstimateKey(null, SIZE), null)
-  assert.equal(cinematicEstimateKey([], SIZE), null)
+  // no host key: nothing is remembered
+  for (const none of [null, undefined, '']) assert.equal(cinematicEstimateKey(none, SIZE), null)
 })
 
 test('§845: timed frames are remembered by key and read back; a frame-range change answers from them times its frames', () => {
@@ -165,4 +166,95 @@ test("§845: the host's estimateKey for every cinematic shot, or null when any s
     assert.equal(await estimateKeysOf(specs, {}), null, 'no host configured')
     assert.equal(await estimateKeysOf(specs, { [SCENE3D_NATIVE_ENV]: join(dir, 'missing.mjs') }), null, 'a host that fails to load')
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+// A film of full-frame 3D shots one after another (`[id, seconds, scene]`), and a host that keys each shot by its scene. The
+// stage does not compile, so a test that has to draw stops right after it said which frames: no browser starts.
+const RENDER_JS = join(dirname(fileURLToPath(import.meta.url)), '..', 'render.js')
+const KEYED = "export function estimateKey(job) { return 'key-' + job.props.scene }"
+function film(hostBody = KEYED) {
+  const dir = scratch()
+  const stage = join(dir, 'stage.jsx'), host = join(dir, 'host.mjs'), project = join(dir, 'project.json')
+  writeFileSync(stage, 'export default function Stage() { return')
+  writeFileSync(host, `export const version = 'h1'\nexport function cacheKey() { return 'c' }\nexport async function captureChunk() {}\n${hostBody}`)
+  const env = { MONTAJ_SCENE3D_STAGE: stage, [SCENE3D_NATIVE_ENV]: host }
+  const write = (shots) => {
+    let at = 0
+    const items = shots.map(([id, seconds, scene]) => ({ id, type: 'overlay', src: stage, start: at, end: (at += seconds), opaque: true, props: { scene } }))
+    writeFileSync(project, JSON.stringify({
+      version: '0.2', id: 'film', name: 'film', projectType: 'editing', settings: { resolution: [1920, 1080], fps: 30, look3d: 'cinematic' },
+      tracks: [{ id: 't', type: 'overlay', items }],
+    }))
+  }
+  /** What the command does with these shots: { draws: <the shot whose frames it draws> }, or the remembered answer. */
+  const ask = (shots) => {
+    write(shots)
+    const r = spawnSync(process.execPath, [RENDER_JS, project, '--cinematic-test'], { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60_000 })
+    const draws = /cinematic test: .*; rendering frames [\d, ]+ of (\S+)\.\.\./.exec(r.stderr)
+    if (draws) return { draws: draws[1] }
+    assert.equal(r.status, 0, r.stderr)
+    return JSON.parse(r.stdout.trim().split('\n').pop()).cinematic
+  }
+  /** The key the stills of these shots remember the test's own frames under (render.js prepareCinematicStills). */
+  const keyOf = async (shots) => {
+    write(shots)
+    const was = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]))
+    Object.assign(process.env, env)
+    try { return (await prepareCinematicStills(project)).estimateKey } finally { for (const [k, v] of Object.entries(was)) { if (v === undefined) delete process.env[k]; else process.env[k] = v } }
+  }
+  const remember = async (shots, ms) => rememberEstimate(join(dir, 'render', CINEMATIC_ESTIMATES_FILE), await keyOf(shots), ms.map((v, i) => ({ frame: i, ms: v })))
+  return { dir, ask, keyOf, remember }
+}
+const FILM = [['a', 3, 'A'], ['long', 12, 'L'], ['c', 5, 'C']]
+
+test('an edit in a shot the test does not draw keeps the answer, times the frames the film has now', async () => {
+  const f = film()
+  try {
+    assert.deepEqual(f.ask(FILM), { draws: 'overlay-0--long' }, 'nothing remembered yet')
+    await f.remember(FILM, [18000, 22000])
+    for (const [what, shots, seconds] of [
+      ['as it was', FILM, 20],
+      ["the first shot's scene", [['a', 3, 'A2'], FILM[1], FILM[2]], 20],
+      ["the last shot's scene and length", [FILM[0], FILM[1], ['c', 2, 'C2']], 17],
+      ['a shot more', [...FILM, ['d', 4, 'D']], 24],
+      ['a shot less', [FILM[1], FILM[2]], 17],
+      ['the tested shot cut shorter, still the longest', [FILM[0], ['long', 6, 'L'], FILM[2]], 14],
+    ]) {
+      const r = f.ask(shots)
+      assert.equal(r.remembered, true, what)
+      assert.deepEqual([r.shots, r.frames, r.seconds, r.lowerSeconds, r.upperSeconds, r.testSeconds],
+        [shots.length, seconds * 30, seconds * 30 * 20, seconds * 30 * 18, seconds * 30 * 22, 0], what)
+    }
+  } finally { rmSync(f.dir, { recursive: true, force: true }) }
+})
+
+test('an edit in the shot it draws, or another shot now the longest, draws again; that shot back, its answer is still there', async () => {
+  const f = film()
+  try {
+    await f.remember(FILM, [18000, 22000])
+    assert.deepEqual(f.ask([FILM[0], ['long', 12, 'L2'], FILM[2]]), { draws: 'overlay-0--long' })
+    const longer = [FILM[0], FILM[1], ['c', 15, 'C']]
+    assert.deepEqual(f.ask(longer), { draws: 'overlay-0--c' })
+    await f.remember(longer, [9000, 11000])
+    assert.equal(f.ask(longer).secondsPerFrame, 10)
+    assert.equal(f.ask(FILM).secondsPerFrame, 20)
+  } finally { rmSync(f.dir, { recursive: true, force: true }) }
+})
+
+test('with no key for the tested shot nothing is remembered; a shot the test does not draw needs none', async () => {
+  for (const [what, body, remembers] of [
+    ['a host without estimateKey', '', false],
+    ['no key for the tested shot', "export function estimateKey(job) { return job.props.scene === 'L' ? '' : 'x' }", false],
+    ['a throw for the tested shot', "export function estimateKey(job) { if (job.props.scene === 'L') throw new Error('no'); return 'x' }", false],
+    ['no key for another shot', "export function estimateKey(job) { return job.props.scene === 'A' ? '' : 'x' }", true],
+  ]) {
+    const f = film(body)
+    try {
+      assert.equal(typeof await f.keyOf(FILM) === 'string', remembers, what)
+      await f.remember(FILM, [18000, 22000])
+      const r = f.ask(FILM)
+      if (remembers) assert.equal(r.remembered, true, what)
+      else assert.deepEqual(r, { draws: 'overlay-0--long' }, what)
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  }
 })
