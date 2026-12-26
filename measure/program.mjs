@@ -68,9 +68,16 @@ const status = execFileSync('pwsh.exe', ['-NoProfile', '-File', path.join(work, 
 want('signed afterwards the signature is valid', status === 'Valid', status)
 const signed = Object.fromEntries(NAMES.map((n) => [n, reads(one, n) ?? 'works']))
 want('signed it works in every folder', Object.values(signed).every((x) => x === 'works'), signed)
-// The other way round: a setting put in after the signing breaks the signature.
-setUtf8(exe(one))
-const after = execFileSync('pwsh.exe', ['-NoProfile', '-Command', `(Get-AuthenticodeSignature -FilePath '${exe(one)}').Status.ToString()`], { encoding: 'utf8' }).trim()
-want('a setting put in after the signing would break it', after !== 'Valid', after)
+// The other way round: a setting put in after the signing.
+const late = copy('late')
+fs.writeFileSync(path.join(work, 'sign2.ps1'), `$ErrorActionPreference = 'Stop'
+$c = Get-ChildItem Cert:\\CurrentUser\\My | Where-Object Subject -eq 'CN=Throwaway' | Select-Object -First 1
+Set-AuthenticodeSignature -FilePath '${exe(late)}' -Certificate $c -HashAlgorithm SHA256 | Out-Null
+(Get-AuthenticodeSignature -FilePath '${exe(late)}').Status.ToString()
+`)
+const first = execFileSync('pwsh.exe', ['-NoProfile', '-File', path.join(work, 'sign2.ps1')], { encoding: 'utf8' }).trim()
+let after
+try { setUtf8(exe(late)); after = execFileSync('pwsh.exe', ['-NoProfile', '-Command', `(Get-AuthenticodeSignature -FilePath '${exe(late)}').Status.ToString()`], { encoding: 'utf8' }).trim() } catch (e) { after = `the tool refuses: ${String(e.message).slice(0, 200)}` }
+want('put in after the signing, the signature is broken', first === 'Valid' && after !== 'Valid', { first, after })
 say(bad, 'not as they should be')
 process.exit(bad ? 1 : 0)
