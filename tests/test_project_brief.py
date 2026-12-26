@@ -158,6 +158,16 @@ def test_a_second_read_is_cached_and_a_change_reads_again(proj):
     assert changed["stamp"] != first["stamp"] and len(f.silences) == 1
 
 
+def test_a_label_given_after_the_clip_was_converted_reaches_the_brief(proj):
+    """serve moves a clip onto its converted file; its shots stay in its source's list (lib/shots.py)."""
+    p, d = proj
+    f = Fns()
+    p["sources"][1]["src"] = str(d / "demo_normalized_sdr_bt709_natural1.mp4")
+    before = pb.brief(p, str(d), str(ROOT), **f.kw())["stamp"]
+    (d / "demo.shots.json").write_text("{}")
+    assert pb.brief(p, str(d), str(ROOT), **f.kw())["stamp"] != before
+
+
 def test_the_route_answers_the_brief(proj, monkeypatch):
     from starlette.testclient import TestClient
     from serve.server import app
