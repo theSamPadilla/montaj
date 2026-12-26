@@ -15,7 +15,10 @@ ChromeLauncher.prototype.closeBrowser = async function (chrome, connection) {
   if (connection) return closeBrowser.call(this, chrome, connection)
   const { exitCode, signalCode } = chrome.nodeProcess
   try {
-    if (exitCode === null && signalCode === null) chrome.kill()
+    if (exitCode === null && signalCode === null) {
+      chrome.kill()
+      await chrome.hasClosed() // on a very busy PC Windows takes a minute to end it, and its files are in use until then
+    }
     await chrome.close() // deletes the profile folder
   } catch {
     // It could not be ended (access denied, say). Nobody waits for this, so nobody could be told.
