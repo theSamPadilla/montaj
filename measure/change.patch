@@ -13,10 +13,10 @@ index d65e7c4a..dbc87463 100644
  
 diff --git a/montaj_assets/render/caption-sheet.js b/montaj_assets/render/caption-sheet.js
 new file mode 100644
-index 00000000..43dafee0
+index 00000000..a1b15af1
 --- /dev/null
 +++ b/montaj_assets/render/caption-sheet.js
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,416 @@
 +/**
 + * Captions, many frames to a picture.
 + *
@@ -235,11 +235,11 @@ index 00000000..43dafee0
 +/**
 + * In the page: shows `copies` number `from` to `to` in place of the captions. With a `strip`, one under the other, each cut to the
 + * strip of the canvas that starts at `top`; without, over each other where they are. Returns where something must be drawn, or null when
-+ * it shows no caption. Each line of a text is looked for in pieces, one to two times as wide as the line is high, and whatever else is drawn by
-+ * itself (phrase's rule) in its middle: how much of it has faded in (`seen`), and the rows and columns. The rows are those from the middle of
-+ * a line to three quarters of its height, where every letter has a part, and its rim is left out: the shadow of what is beside it can lie there.
-+ * What draws nothing is left out: text of spaces and signs that say how to write, a word that is not there yet (hidden, or no larger than 2
-+ * pixels), and whatever has faded to less than a twentieth.
++ * it shows no caption: how much of it has faded in (`seen`), its rows and its columns. A line of text is looked for in pieces, each one to two
++ * times as wide as the line is high, from its middle to three quarters of its height, where every letter has a part. Whatever else is drawn by
++ * itself (phrase's rule) is looked for in its middle. The rim is left out, for the shadow of what is beside it can lie there. So is what draws
++ * nothing: blank text (spaces, a mark for the direction), a word that is not there yet (hidden, or no larger than 2 pixels), and whatever has
++ * faded to less than a twentieth.
 + *
 + * A copy must come out as the page draws its frame, pixel for pixel. Chrome draws a page in layers and a layer in tiles, and how
 + * the edge of a box or a shadow comes out depends on where it lies in its layer. So a copy gets the layers the page has:
@@ -252,8 +252,8 @@ index 00000000..43dafee0
 + *     picture would share a layer.
 + *   - A word that pops in has the size it was placed at until Chrome has worked out its place (elementFromPoint() makes it do so),
 + *     then the size it was drawn at until it is drawn, then the size it has. Chrome skips that last step again, or draws it, as it
-+ *     did on the page: past the edge of the canvas it draws some it skips elsewhere. Without a strip it has that size at once: which rows
-+ *     are drawn does not hang on it, and each step draws all the copies once more.
++ *     did on the page: past the edge of the canvas it draws some it skips elsewhere. Without a strip it has that size at once: the
++ *     rows it is on do not depend on it, and each step draws all the copies once more.
 + *   - What has faded (`fades`) is faded until then too. Chrome draws it as a group of its own, and does so at full opacity from then
 + *     on. In a group the place of a letter is worked out from another corner, so its last digit can come out differently, and with it
 + *     the quarter of a pixel the letter is drawn on. Not when the display's scale (`px`) is not the pictures': there every picture
@@ -355,13 +355,17 @@ index 00000000..43dafee0
 +  const total = frameEnd - frameStart
 +  const copies = await page.evaluateHandle(() => [])
 +  const here = { width, height, px: display, apart: process.platform === 'darwin' }
++  // At 1080p on a Mac's display of 200 percent, Chrome now and then draws the same page a little differently, one frame to a picture or
++  // many: one column of pixels, by up to 5 of 255. There every picture is taken until it comes out the same twice.
++  const wavers = process.platform === 'darwin' && display > scale
 +  // Of a page that changed Chrome first draws what is in view. page.screenshot() brings the page to the front each time, which on a Mac
 +  // shrinks its view to the window, and then makes the view as large as the page. If Chrome shows the changed page just then, the rest of it
 +  // can be missing in the picture. So the page is not brought to the front (it is the only one at work here), and whatever else made its
-+  // view smaller, it gets the page's size before each change.
-+  page.bringToFront = async () => {}
++  // view smaller, it gets the page's size before each change. Not where every picture has to come out the same twice: there Chrome
++  // would first draw all that is in view at the display's scale, which takes about as long as the rest.
++  if (!wavers) page.bringToFront = async () => {}
 +  const show = async (from, to, top, strip) => {
-+    await page.setViewport(page.viewport())
++    if (!wavers) await page.setViewport(page.viewport())
 +    return page.evaluate(showCopies, copies, { from, to, top, strip, ...here })
 +  }
 +  // The second frame after the change is on the screen, as in captureChunkFrames.
@@ -412,9 +416,6 @@ index 00000000..43dafee0
 +  log(`${rows} frames to a picture`)
 +
 +  const sink = sinkFor({ rows, strip: px(strip), top: px(top), width: px(width), height: px(height), frames: total })
-+  // At 1080p on a Mac's display of 200 percent, Chrome now and then draws the same page a little differently, one frame to a picture or
-+  // many: one column of pixels, by up to 5 of 255. There every picture is taken until it comes out the same twice.
-+  const wavers = process.platform === 'darwin' && display > scale
 +  for (let from = 0; from < total; from += rows) {
 +    const { png } = await take(from, from + rows, wavers, { top, strip })
 +    await sink.write(png)

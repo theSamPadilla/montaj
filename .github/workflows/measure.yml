@@ -1,5 +1,5 @@
 # Throwaway: the branch's tests with its newest files, faults planted in them, the ten caption styles, and what the checks of each picture cost. Never merged.
-name: the branch caption-sheets, beside the canvas
+name: the branch caption-sheets, last files, pictures and speed
 on:
   push:
     branches: ['measure/**']
@@ -9,181 +9,18 @@ concurrency:
   group: '${{ github.workflow }}-${{ github.ref }}'
   cancel-in-progress: true
 jobs:
-  mac:
-    name: ${{ matrix.name }} ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - { os: macos-15, name: 'speed of the ten styles and of an export, 1080p at 200 percent', parts: 'bench200 chunk=1:3:word-by-word,pop,karaoke,subtitle,highlight-box,outline,clean,accent,plate,phrase export=3' }
-    defaults:
-      run:
-        shell: bash
-    env:
-      PYTHONUNBUFFERED: '1'
-      MONTAJ_RENDER_SOFTWARE_3D: '1'
-      AROUND: test/stream-*.test.mjs test/empty-frames*.test.mjs test/renderer-*.test.mjs test/encode-*.test.mjs test/caption-[a-r]*.test.mjs test/caption-s[eh]o*.test.mjs test/caption-segment*.test.mjs test/caption-[t-z]*.test.mjs test/captions-*.test.mjs test/capture-*.test.mjs test/font-remount.test.mjs test/child-killed*.test.mjs test/page-guard.test.mjs test/overlay-page.test.mjs test/stage-warnings.test.mjs
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with: { persist-credentials: false, path: before, ref: c2b8386e01e4efd6c744f227dcf111d203c4c21a }
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with: { python-version: '3.12' }
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with: { node-version: '22' }
-      - name: What a render needs
-        run: |
-          python _m/measure/tools.py before
-          for d in overlay-runtime render; do (cd before/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done
-          cp -R before after && git -C after update-index -q --refresh || true
-          git -C after apply --index "$PWD/_m/measure/change.patch"
-          git -C after -c user.name=x -c user.email=x@example.com commit -q -m change
-          echo "RESULT the tree of the files that are tested: $(git -C after rev-parse 'HEAD^{tree}')"
-          git -C after diff --stat c2b8386e01e4efd6c744f227dcf111d203c4c21a HEAD
-      - name: The sheets without the checks of each picture
-        if: contains(matrix.parts, 'cost') || contains(matrix.parts, 'oldcode')
-        run: |
-          cp -R before sheets && git -C sheets update-index -q --refresh || true
-          git -C sheets apply --index "$PWD/_m/measure/sheets.patch"
-          git -C sheets -c user.name=x -c user.email=x@example.com commit -q -m sheets
-          git -C sheets diff --stat c2b8386e01e4efd6c744f227dcf111d203c4c21a HEAD
-      - name: A place to count each program (Linux)
-        if: runner.os == 'Linux' && (contains(matrix.parts, 'bench') || contains(matrix.parts, 'cost'))
-        run: |
-          sudo mkdir -p /sys/fs/cgroup/meas/main
-          echo "+cpu +memory" | sudo tee /sys/fs/cgroup/cgroup.subtree_control
-          echo "+cpu +memory" | sudo tee /sys/fs/cgroup/meas/cgroup.subtree_control
-          sudo chown -R "$USER" /sys/fs/cgroup/meas
-      - name: ${{ matrix.parts }}
-        run: |
-          M="$PWD/_m/measure"; failed=0
-          new_tests() { (cd after/montaj_assets/render && node --test --test-reporter=spec test/caption-sheet.test.mjs test/caption-sheet.integration.test.mjs); }
-          # The tests around captions, captures, chunks and encodes, with the change and without.
-          neighbours() {
-            for t in after before; do
-              (cd $t/montaj_assets/render && node --test --test-reporter=tap $AROUND > $RUNNER_TEMP/$t.tap 2>&1) || true
-              echo "RESULT $t: $(grep -E '^# (tests|pass|fail|skipped) ' $RUNNER_TEMP/$t.tap | tr '\n' ' ')"
-              grep -E '^ *not ok ' $RUNNER_TEMP/$t.tap | grep -v '\.mjs$' | sed -E 's/^ *not ok [0-9]+ - //' | sort > $RUNNER_TEMP/$t.failed || true
-              sed "s/^/RESULT $t fails: /" $RUNNER_TEMP/$t.failed
-            done
-            echo "RESULT only with the change: $(comm -13 $RUNNER_TEMP/before.failed $RUNNER_TEMP/after.failed)"
-          }
-          # Every older test file that names a function or a module the change touches.
-          older() {
-            pip install -q -e "after[test]" "numpy>=1.24" pytest-timeout && pip uninstall -q -y montaj
-            PYTHONUTF8=1 MONTAJ_HEADLESS=1 PYTEST_ADDOPTS=--timeout=240 python "$M/older.py" before after "$@"
-          }
-          # The new tests on top of a neighbour's branch: the change as a patch, without the changelog, which both add a line to.
-          merged() {
-            git -C after diff --binary c2b8386e01e4efd6c744f227dcf111d203c4c21a HEAD -- . ':!CHANGELOG.md' > $RUNNER_TEMP/change.patch
-            git -C after fetch -q --depth=1 origin $1 && git -C after checkout -q FETCH_HEAD && git -C after log --oneline -1
-            git -C after update-index -q --refresh || true
-            git -C after apply --verbose --3way $RUNNER_TEMP/change.patch && new_tests
-          }
-          bench() {
-            if [ "$RUNNER_OS" = Windows ]; then pip install -q psutil; fi
-            if [ "$RUNNER_OS" = Linux ]; then echo $$ | sudo tee /sys/fs/cgroup/meas/main/cgroup.procs; fi
-            python "$M/bench.py" before after "$@"
-          }
-          # What the checks of each picture cost: the sheets without them ("before") against the sheets with them ("after").
-          cost() {
-            if [ "$RUNNER_OS" = Windows ]; then pip install -q psutil; fi
-            if [ "$RUNNER_OS" = Linux ]; then echo $$ | sudo tee /sys/fs/cgroup/meas/main/cgroup.procs; fi
-            echo "RESULT cost of the checks: before = sheets without them, after = sheets with them"
-            python "$M/bench.py" sheets after "$@"
-          }
-          # The same on a display of 200 percent.
-          cost200() { more_flags; export MORE_ARGS=--force-device-scale-factor=2; cost "$@"; local r=$?; unset MORE_ARGS; return $r; }
-          # The new tests on the sheets without the checks: which fail there, and why.
-          oldcode() {
-            cp after/montaj_assets/render/test/caption-sheet*.test.mjs sheets/montaj_assets/render/test/
-            echo "export const readPicture = () => { throw new Error('there is no readPicture') }" >> sheets/montaj_assets/render/caption-sheet.js
-            (cd sheets/montaj_assets/render && node --test --test-reporter=spec test/caption-sheet.test.mjs test/caption-sheet.integration.test.mjs) | sed 's/^/RESULT oldcode: /'
-            return 0
-          }
-          # Where a picture is turned away: what was looked for on it, and the picture.
-          why() { python "$M/why.py" after "$@"; }
-          # How often the picture that finds a chunk's strip is taken, on a display of 200 percent: measured200 <minutes>
-          measured200() { more_flags; MORE_ARGS=--force-device-scale-factor=2 node "$M/measured.mjs" after "$@"; }
-          # Words of one sign: which of them send their chunk the old way.
-          marks() { node "$M/marks.mjs" after; }
-          # Random captions: how often a check turns away what is right. alarms <minutes> <seed>
-          alarms() { node "$M/alarms.mjs" after "$@"; }
-          # The switch, through what starts a render: what serve gives the render process, and an export with `montaj render`.
-          switch() { pip install -q "numpy>=1.24" -e after && python "$M/switch.py" after; }
-          # The same on a display of 200 percent.
-          bench200() { more_flags; export MORE_ARGS=--force-device-scale-factor=2; bench "$@"; local r=$?; unset MORE_ARGS; return $r; }
-          # Browsers that take one more flag: the display's pixels to a point.
-          more_flags() { for t in before after $(ls -d sheets 2>/dev/null); do grep -q MORE_ARGS $t/montaj_assets/render/page-guard.js || sed -i.bak "s|'--no-sandbox',|'--no-sandbox', ...(process.env.MORE_ARGS ? process.env.MORE_ARGS.split(' ') : []),|" $t/montaj_assets/render/page-guard.js; done; }
-          # One frame to a picture twice and sheets once, in turns, on a display of 200 percent.
-          turns200() { more_flags; MORE_ARGS=--force-device-scale-factor=2 node "$M/turns.mjs" before after "$@"; }
-          # The same with words held until they fade out: held <rounds> <display, 1 or 2>
-          held() { more_flags; echo "RESULT held, a display of ${2}00 percent"; TURNS=held MORE_ARGS=--force-device-scale-factor=$2 node "$M/turns.mjs" before after $1; }
-          # What the comparisons left out so far: hero words, dark ink, capitals, other alignments, no ids, one long chunk.
-          more() { more_flags; node "$M/compare.mjs" before after $1 60 more; }
-          more200() { more_flags; echo "RESULT a display of 200 percent:"; MORE_ARGS=--force-device-scale-factor=2 node "$M/compare.mjs" before after $1 60 more; }
-          # accent's hero words: other words, places and sizes. hero <scale> [<from> <to>], hero200 <scale> [<from> <to>]
-          hero() { more_flags; node "$M/compare.mjs" before after $1 60 hero 16 $2 $3; }
-          hero200() { more_flags; echo "RESULT a display of 200 percent:"; MORE_ARGS=--force-device-scale-factor=2 node "$M/compare.mjs" before after $1 60 hero 16 $2 $3; }
-          # Every style in script fonts whose letters reach past their box, and in large letters. fonts <scale> [name], fonts200 <scale> [name]
-          fonts() { more_flags; node "$M/compare.mjs" before after $1 60 fonts $2; }
-          fonts200() { more_flags; echo "RESULT a display of 200 percent:"; MORE_ARGS=--force-device-scale-factor=2 node "$M/compare.mjs" before after $1 60 fonts $2; }
-          # Whether a picture can come before Chrome has drawn all of it, and what the size of the page's view has to do with it:
-          # view <scale> <minutes> <busy programs> <ways>, view200 for a display of 200 percent
-          view() { more_flags; MORE_ARGS=--enable-logging=stderr node "$M/view.mjs" after "$@"; }
-          strips() { STRIPS=1 view "$@"; }
-          phrases() { ONLY='phrase|clean' STRIPS=1 view "$@"; }
-          phrases200() { ONLY='phrase|clean' STRIPS=1 view200 "$@"; }
-          # When the view of a page changes its size.
-          when() { more_flags; MORE_ARGS=--force-device-scale-factor=2 node "$M/when.mjs" after; }
-          strips200() { STRIPS=1 view200 "$@"; }
-          view200() { more_flags; MORE_ARGS="--force-device-scale-factor=2 --enable-logging=stderr" node "$M/view.mjs" after "$@"; }
-          # Pictures taken on a busy machine: unfinished <scale> <minutes> <busy programs>, unfinished200 for a display of 200 percent
-          unfinished() { more_flags; MORE_ARGS=--enable-logging=stderr node "$M/unfinished.mjs" before after "$@"; }
-          unfinished200() { more_flags; MORE_ARGS="--force-device-scale-factor=2 --enable-logging=stderr" node "$M/unfinished.mjs" before after "$@"; }
-          # The same, and every second round the page's size is set once more before its content changes.
-          sized200() { more_flags; VIEW=1 MORE_ARGS="--force-device-scale-factor=2 --enable-logging=stderr" node "$M/unfinished.mjs" before after "$@"; }
-          sized() { more_flags; VIEW=1 MORE_ARGS=--enable-logging=stderr node "$M/unfinished.mjs" before after "$@"; }
-          # The same with little memory for the parts of a page: shows what a picture with parts missing looks like in Chrome's own trace.
-          little200() { more_flags; MORE_ARGS="--force-device-scale-factor=2 --enable-logging=stderr --force-gpu-mem-available-mb=32" node "$M/unfinished.mjs" before after "$@"; }
-          display() { more_flags; node "$M/display.mjs" before after "$@"; }
-          # Random places on a display with two pixels to a point.
-          place200() { more_flags; echo "RESULT a display of 200 percent:"; MORE_ARGS=--force-device-scale-factor=2 node "$M/place.mjs" before after "$@"; }
-          # Two settings of macOS that have no switch: a page that does not bounce at its end, and thicker letters.
-          bounce() { more_flags; defaults write -g NSScrollViewRubberbanding -bool NO; echo "RESULT pages do not bounce: $(defaults read -g NSScrollViewRubberbanding)"; node "$M/compare.mjs" before after 1 30 two; local r=$?; defaults delete -g NSScrollViewRubberbanding; return $r; }
-          smooth() { defaults write -g CGFontRenderingFontSmoothingDisabled -bool NO; defaults write -g AppleFontSmoothing -int 3; node "$M/place.mjs" before after 1 clean,highlight-box 25; }
-          IFS=';' read -ra parts <<< "${{ matrix.parts }}"
-          for p in "${parts[@]}"; do
-            set -- $p
-            what=$1; shift
-            echo "---- $p"
-            case $what in
-              tests) new_tests ;;
-              faults) python "$M/faults.py" after "$@" ;;
-              place) node "$M/place.mjs" before after "$@" ;;
-              compare) node "$M/compare.mjs" before after "$@" ;;
-              *) $what "$@" ;;
-            esac || { echo "RESULT FAILED: $p"; failed=1; }
-          done
-          exit $failed
   pc:
     name: ${{ matrix.name }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 3
       matrix:
         include:
-          - { os: ubuntu-latest, name: 'tests', parts: 'tests' }
-          - { os: windows-latest, name: 'tests', parts: 'tests' }
-          - { os: ubuntu-latest, name: 'planted faults', parts: 'faults 0:200 only' }
-          - { os: windows-latest, name: 'random captions, and words of one sign', parts: 'alarms 8 1; marks' }
+          - { os: ubuntu-latest, name: 'ten styles, 1080p', parts: 'compare 1 60' }
+          - { os: windows-latest, name: 'ten styles, 4K', parts: 'compare 2 60' }
+          - { os: ubuntu-latest, name: 'what the checks cost, and the speed', parts: 'cost chunk=1:8:word-by-word chunk=2:3:word-by-word; bench chunk=1:3:word-by-word,highlight-box,clean chunk=2:3:word-by-word,highlight-box,clean export=3' }
     defaults:
       run:
         shell: bash
