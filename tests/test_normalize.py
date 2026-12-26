@@ -651,6 +651,24 @@ def test_run_atomic_encode_is_stopped_when_it_stands_still(tmp_path, monkeypatch
     assert os.listdir(out.parent) == []
 
 
+def test_an_encode_behind_everything_else_may_stand_still_for_hours(tmp_path, monkeypatch):
+    """On Windows it gets no processor at all while an export keeps them busy. Stopped after ten minutes, it was final:
+    the clip was never converted."""
+    limits = []
+    out = tmp_path / "cache.mp4"
+    tmp = _tmp_for(str(out))
+
+    def fake_run(cmd, *, timeout, **kw):
+        limits.append(timeout)
+        Path(tmp).write_bytes(b"x")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(nm, "run", fake_run)
+    _run_atomic_encode(["ffmpeg"], tmp, str(out), label="x")
+    _run_atomic_encode(["ffmpeg"], tmp, str(out), label="x", priority=lambda cmd: (cmd, {}))
+    assert limits == [600, 4 * 3600]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="the app ends serve's whole tree on Windows")
 @pytest.mark.parametrize("behind", [False, True])
 def test_an_encode_ends_with_the_process_that_runs_it(tmp_path, behind):

@@ -790,6 +790,9 @@ def as_new_as(out_path: str, input_path: str) -> bool:
         return False
 
 
+BEHIND_STILL_S = 4 * 3600    # as long as a render lets one conversion take (render.js normalizeCapMs)
+
+
 def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout: float = 600, priority=None) -> None:
     """Run an ffmpeg encode that writes ``tmp_path`` then atomically renames it
     onto ``out_path``.
@@ -810,8 +813,13 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
     gone: nobody would rename its temp, and the next serve starts it anew.
 
     ``priority``: called with ``cmd``, returns the command and the subprocess
-    arguments that run it at another priority.
+    arguments that run it at another priority. Behind everything else an encode
+    gets what the others leave, on Windows nothing at all while an export keeps
+    every processor busy (measured: not one picture in 11 minutes). It is not
+    stuck, so it may stand still for ``BEHIND_STILL_S``.
     """
+    if priority:
+        timeout = max(timeout, BEHIND_STILL_S)
     folder = os.path.dirname(os.path.abspath(tmp_path))
 
     def written():
