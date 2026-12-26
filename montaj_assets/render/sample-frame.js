@@ -28,7 +28,7 @@
  * stderr: progress lines prefixed [montaj sample]
  * exit 0 success, exit 1 failure
  */
-import puppeteer from 'puppeteer'
+import puppeteer from './puppeteer.js'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, copyFileSync, rmSync, renameSync } from 'fs'
 import { resolve, join, dirname, basename, extname } from 'path'
 import { fileURLToPath } from 'url'

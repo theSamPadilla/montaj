@@ -17,7 +17,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import puppeteer from 'puppeteer'
+import puppeteer from './puppeteer.js'
 import { NO_KEYCHAIN_ARGS } from './page-guard.js'
 
 const MAX_LOGO_BYTES = 5 * 1024 * 1024

@@ -52,11 +52,12 @@ test('launchPool, real Chrome: a timed-out launch leaves the other worker\'s Chr
   let pid = null
   try {
     await assert.rejects(launchPool(2, async i => {
-      if (i === 1) return puppeteer.launch({ ...overlayPageLaunchOptions({}), timeout: 150 })
+      // No browser answers within 1 ms. Within 150 one could: then nothing timed out, and nobody closed it.
+      if (i === 1) return puppeteer.launch({ ...overlayPageLaunchOptions({}), timeout: 1 })
       const worker = await launchWorkerBrowser({})
       pid = worker.browser.process().pid
       return worker
-    }), /Timed out after 150 ms/)
+    }), /Timed out after 1 ms/)
     assert.ok(pid, 'the real worker launched')
     for (let t = 0; t < 50 && alive(pid); t++) await new Promise(r => setTimeout(r, 100))
     assert.equal(alive(pid), false, `worker Chrome ${pid} still running after launchPool rejected`)

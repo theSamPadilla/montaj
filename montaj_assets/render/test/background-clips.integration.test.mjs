@@ -22,18 +22,27 @@ const skip = hasZscale() && hasLut3d() ? false : 'this ffmpeg has no zscale or l
 const HLG = 'setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv'
 let made = 0
 /** A second of video in a folder of its own, HLG unless `tags` says otherwise. */
-function clip(name, { size = '64x48', pix = 'yuv420p10le', tags = HLG, keyint = 30, seconds = 1, sound = [], last = '' } = {}) {
+function clip(name, { size = '64x48', pix = 'yuv420p10le', tags = HLG, keyint = 30, seconds = 1, videos = 1, sound = [], last = '' } = {}) {
   const dir = join(WORK, `clip-${++made}`)
   mkdirSync(dir)
   const path = join(dir, name)
   const inputs = sound.flatMap((s, i) => ['-f', 'lavfi', '-i', `sine=frequency=${440 + 220 * i}:duration=${seconds}`])
-  const maps = ['-map', '0:v', ...sound.flatMap((s, i) => ['-map', `${i + 1}:a`, `-ac:a:${i}`, String(s.channels ?? 2), `-disposition:a:${i}`, s.default ? 'default' : '0'])]
+  const maps = [...Array(videos).fill(['-map', '0:v']).flat(), ...sound.flatMap((s, i) => ['-map', `${i + 1}:a`, `-ac:a:${i}`, String(s.channels ?? 2), `-disposition:a:${i}`, s.default ? 'default' : '0'])]
   const r = spawnSync(FFMPEG, ['-y', '-v', 'error', '-f', 'lavfi', '-i', `testsrc2=size=${size}:rate=30:duration=${seconds}`, ...inputs, ...maps,
     '-vf', [`format=${pix}`, tags, last].filter(Boolean).join(','), '-c:v', 'libx265', '-preset', 'ultrafast',
     '-x265-params', `log-level=error:keyint=${keyint}:min-keyint=${keyint}:scenecut=0${last.includes('range=pc') ? ':range=full' : ''}`, '-c:a', 'aac', path], { encoding: 'utf8' })
   assert.equal(r.status, 0, r.stderr)
   const tag = spawnSync(FFPROBE, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=color_transfer', '-of', 'csv=p=0', path], { encoding: 'utf8' })
   if (tags === HLG) assert.equal(tag.stdout.trim(), 'arib-std-b67', 'the clip is what it says')
+  return path
+}
+
+/** That clip with a cover picture, as a download can have one. */
+function withCover(src) {
+  const path = join(src, '..', 'cover.mp4')
+  const r = spawnSync(FFMPEG, ['-y', '-v', 'error', '-i', src, '-f', 'lavfi', '-i', 'color=red:size=64x64:duration=0.03', '-map', '0:v', '-map', '1:v', '-c:v:0', 'copy',
+    '-c:v:1', 'mjpeg', '-pix_fmt:v:1', 'yuvj420p', '-disposition:v:1', 'attached_pic', path], { encoding: 'utf8' })
+  assert.equal(r.status, 0, r.stderr)
   return path
 }
 
@@ -93,9 +102,29 @@ test('one whose conversion would not hold what the encoder reads from it is conv
   assert.deepEqual(sdr(ten({ last: 'scale=out_range=pc' })), [], 'full range')
   assert.deepEqual(sdr(ten({ pix: 'yuv444p', last: 'crop=63:48:exact=1' })), [], 'an odd side')
   assert.deepEqual(sdr(ten({ pix: 'yuv420p', seconds: 12, keyint: 400 })), [], 'keyframes too far apart to seek in')
+  assert.deepEqual(direct([item(clip('a.mov', { videos: 2 }))]), [], 'a second video: which one ffmpeg takes is its own choice')
+  assert.deepEqual(direct([item(withCover(clip('a.mov')))]), ['cover.mp4'], 'a cover picture is never taken for the video')
   assert.deepEqual(direct([item(clip('a.mov', { sound: [{}, {}] }))]), ['a.mov'], 'two streams of sound, the first as good as the second')
   assert.deepEqual(direct([item(clip('a.mov', { sound: [{}, { default: true }] }))]), [], 'ffmpeg takes the default one')
   assert.deepEqual(direct([item(clip('a.mov', { sound: [{ channels: 1, default: true }, { channels: 2, default: true }] }))]), [], 'of two such, the one with more channels')
+})
+
+test('with an ffmpeg that lacks a filter the conversion is made of, every clip is converted first', { skip: skip || (process.platform === 'win32' && 'needs a shell script for a program') }, () => {
+  const src = clip('phone.mov')
+  const script = `const [render, src, dir] = process.argv.slice(1)
+    const { backgroundClips, clipsReadDirectly } = await import(render)
+    const background = backgroundClips({ settings: { normalizeInBackground: true }, tracks: [] }, dir, dir)
+    const item = { type: 'video', src, colorTransfer: 'arib-std-b67', start: 0, end: 0.5 }
+    console.log(clipsReadDirectly([item], () => 'sdr_bt709', { settings: {}, background }).size)`
+  const readDirectly = (without) => {
+    const program = join(WORK, `ffmpeg-without-${without}`)
+    writeFileSync(program, `#!/bin/sh\n"${FFMPEG}" "$@" | grep -v " ${without} "\n`, { mode: 0o755 })
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', script, new URL('../render.js', import.meta.url).href, src, WORK],
+      { encoding: 'utf8', timeout: 60_000, env: { ...process.env, MONTAJ_FFMPEG: program } })
+    assert.equal(r.status, 0, r.stderr)
+    return r.stdout.trim()
+  }
+  assert.deepEqual(['nothing', 'zscale', 'lut3d'].map(readDirectly), ['1', '0', '0'])
 })
 
 test('one whose pictures come so unevenly that its conversion moves or drops some is converted first', { skip }, () => {

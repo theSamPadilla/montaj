@@ -4,6 +4,7 @@ serve converts an added clip in the background, and an export pressed meanwhile 
 encodes are mocked; the lock is the real one, between threads and between processes.
 """
 import asyncio
+import os
 import subprocess
 import sys
 import tempfile
@@ -169,9 +170,13 @@ def test_serves_conversion_waits_for_an_exports(tmp_path, encodes, made):
     assert encodes.ran == ([] if made else ["phone_converted.mp4"])
 
 
-def test_serve_does_not_convert_a_clip_an_export_has_converted(tmp_path, encodes):
+@pytest.mark.parametrize("newer", ["the file", "the clip"])
+def test_serve_does_not_convert_a_clip_an_export_has_converted(tmp_path, encodes, newer):
     src, out = _clip(tmp_path)
     Path(out).write_bytes(b"the export's")
+    later = time.time() + 60        # a file older than its clip was made from what was there under that name before
+    os.utime(out if newer == "the file" else src, (later, later))
     job = create_job("normalize")
     asyncio.run(steps_mod.run_normalize_job(job, src, "sdr_bt709", out=out))
-    assert get_job(job)["status"] == "done" and get_job(job)["result"]["path"] == out and encodes.ran == []
+    assert get_job(job)["status"] == "done" and get_job(job)["result"]["path"] == out
+    assert encodes.ran == ([] if newer == "the file" else ["phone_converted.mp4"])
