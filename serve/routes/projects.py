@@ -18,6 +18,7 @@ import subprocess
 import threading
 import sys
 import time
+import weakref
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -52,7 +53,7 @@ from lib.project_versions import GIT_SAFE_FLAGS, commit_version
 from lib.fs_remove import rmtree_force
 from lib import project_lock as _project_lock_mod
 from lib.project_lock import ProjectLockTimeout, ProjectReadOnly, project_lock, project_lock_async, write_json_atomic
-from lib.proc import kill_tree as _kill_tree, detached_kwargs as _detached_kwargs
+from lib.proc import kill_tree as _kill_tree, finish_kill as _finish_kill, detached_kwargs as _detached_kwargs
 from lib.parallelism import total_memory_bytes
 from lib.overlay_validation import overlay_item_errors
 from lib.audio_validation import audio_track_check
@@ -111,9 +112,38 @@ _active_renders: set[str] = set()
 _render_procs: dict[str, "asyncio.subprocess.Process"] = {}
 
 
+# A stopped render ends by itself within 5 s (render/stop-signal.js); what is left after this long is killed for good.
+RENDER_STOP_GRACE_S = 8.0
+# The stops still being seen through. The next render waits for them, so it never meets the lock of one that is ending.
+_render_stops: "set[asyncio.Task]" = set()
+# The renders stopped from here: one that had to be forced (-9) is told as the stop it was, not as the system killing it.
+_stopped_renders: "weakref.WeakSet" = weakref.WeakSet()
+
+
+# The renders waiting for those stops, not started yet: a cancel reaches them here (_drop_waiting_render).
+_waiting_renders: "dict[str, _RenderJob]" = {}
+
+
+def _drop_waiting_render(project_id: str) -> bool:
+    """Stop a render that has not started yet, if there is one: it ends as a stopped one and never runs."""
+    job = _waiting_renders.pop(project_id, None)
+    if job is None:
+        return False
+    job.status, job.result = "error", "Render failed (exit -15)"
+    return True
+
+
 def _kill_render_proc(proc: "asyncio.subprocess.Process") -> None:
-    """Kill a render's whole process group so orphaned ffmpeg/browser children die too."""
+    """Kill a render's whole process group so orphaned ffmpeg/browser children die too: asked first, then forced."""
+    _stopped_renders.add(proc)
     _kill_tree(proc)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(asyncio.to_thread(_finish_kill, proc, RENDER_STOP_GRACE_S))
+    _render_stops.add(task)
+    task.add_done_callback(_render_stops.discard)
 
 
 def _supersede_active_render(project_id: str) -> bool:
@@ -131,6 +161,11 @@ def _supersede_active_render(project_id: str) -> bool:
         _active_renders.discard(project_id)
         return True
     return project_id not in _active_renders
+
+
+def _outputs_exist(written: str) -> bool:
+    """Whether a render that ended with code 0 left what it says it wrote (one path a line): one that did not is no export."""
+    return bool(written) and all(Path(p).exists() for p in written.splitlines())
 
 
 class _RenderJob:
@@ -374,6 +409,12 @@ async def _run_render_detached(project_id: str, cmd: list[str], env: dict,
     proc = None
     echo_state = {"n": 0, "held": 0}
     try:
+        if _render_stops:
+            _waiting_renders[project_id] = job
+            await asyncio.gather(*list(_render_stops), return_exceptions=True)
+            if _waiting_renders.get(project_id) is not job:
+                return
+            del _waiting_renders[project_id]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -402,12 +443,16 @@ async def _run_render_detached(project_id: str, cmd: list[str], env: dict,
                     job.phase = p
         stdout = await proc.stdout.read()
         await proc.wait()
-        if proc.returncode == 0:
-            job.status, job.result, job.phase = "done", stdout.decode().strip(), "done"
+        written = stdout.decode().strip()
+        if proc.returncode == 0 and not _outputs_exist(written):
+            job.status, job.result = "error", "Render failed (it ended without writing its file)"
+        elif proc.returncode == 0:
+            job.status, job.result, job.phase = "done", written, "done"
             if cover is not None and output_path is not None:
                 await _extract_cover_frame(output_path, cover, job)
         else:
-            job.status, job.result = "error", f"Render failed (exit {proc.returncode})"
+            code = -15 if proc.returncode == -9 and proc in _stopped_renders else proc.returncode
+            job.status, job.result = "error", f"Render failed (exit {code})"
     except Exception as e:  # surface any spawn/IO failure to the viewer
         job.status, job.result = "error", str(e)
     finally:
@@ -4216,6 +4261,7 @@ async def _stop_project_writers(project_id: str, project_dir: Path) -> None:
     proc = _render_procs.pop(project_id, None)
     if proc is not None:
         _kill_render_proc(proc)
+    _drop_waiting_render(project_id)
     _active_renders.discard(project_id)
     uploads = resolve_workspace() / "_uploads"
     folder = project_dir.resolve()
@@ -6776,7 +6822,7 @@ async def cancel_render(project_id: str):
     if proc is not None:
         _kill_render_proc(proc)
         return {"cancelled": True}
-    return {"cancelled": False}
+    return {"cancelled": _drop_waiting_render(project_id)}
 
 
 @router.get("/projects/{project_id}/render/status")

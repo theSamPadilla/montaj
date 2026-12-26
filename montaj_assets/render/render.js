@@ -60,7 +60,8 @@ import { spawnSync, spawn } from 'child_process'
 import { bundleComponent, cleanupBundle } from './bundle.js'
 import { lowerPriority } from './load.js'
 import { isMain as isMainModule }        from './is-main.js'
-import { renderAllSegments, planChunks, chunkJobs, currentRenderPlan, stopSignal, bakeTotal, createBakeProgress }  from './renderer.js'
+import { renderAllSegments, planChunks, chunkJobs, currentRenderPlan, stopSignal, workersLive, bakeTotal, createBakeProgress }  from './renderer.js'
+import { endOnStop } from './stop-signal.js'
 import { openSegmentCache, SEGMENT_CACHE_DIR } from './segment-cache.js'
 import { readMemoryPressure } from './memory.js'
 import { isChildKilled }              from './child-killed.js'
@@ -297,6 +298,7 @@ function designCanvasFor(resolution) {
 // ---------------------------------------------------------------------------
 
 if (isMain) {
+  endOnStop({ busy: workersLive })
   const argv = process.argv.slice(2)
 
   if (!argv.length || argv[0] === '--help') {

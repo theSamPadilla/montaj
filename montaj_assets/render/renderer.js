@@ -856,6 +856,8 @@ function untrackWorker(worker) {
 
 /** The SIGTERM or SIGHUP that stopped this process from outside while a worker was live, or null. */
 export function stopSignal() { return stopSignalSeen }
+/** Whether a worker's Chrome is open now (stop-signal.js). */
+export function workersLive() { return liveWorkers.size > 0 }
 
 /**
  * Launches `count` workers at once. If any launch fails, every worker that did
