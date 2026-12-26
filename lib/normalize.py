@@ -813,12 +813,12 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
     gone: nobody would rename its temp, and the next serve starts it anew.
 
     ``priority``: called with ``cmd``, returns the command and the subprocess
-    arguments that run it at another priority. Behind everything else an encode
-    gets what the others leave, on Windows nothing at all while an export keeps
-    every processor busy (measured: not one picture in 11 minutes). It is not
-    stuck, so it may stand still for ``BEHIND_STILL_S``.
+    arguments that run it at another priority. On Windows an encode behind
+    everything else gets nothing at all while an export keeps every processor
+    busy (measured: not one picture in 12 minutes). It is not stuck, so there it
+    may stand still for ``BEHIND_STILL_S``.
     """
-    if priority:
+    if priority and sys.platform == "win32":
         timeout = max(timeout, BEHIND_STILL_S)
     folder = os.path.dirname(os.path.abspath(tmp_path))
 
