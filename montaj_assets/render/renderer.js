@@ -15,6 +15,7 @@ import { homedir } from 'os'
 import os from 'os'
 import { FFMPEG } from './ffmpeg-bin.js'
 import { ffmpegErrorTail, describeFfmpegExit } from './ffmpeg-error.js'
+import { concatEntry } from './ffmpeg-filter-path.js'
 import { childKilledError, isChildKilled, syncResultError, CHILD_KILLED_PHASES } from './child-killed.js'
 import { adaptiveChunkSize } from './chunk-plan.js'
 import { availableMemoryBytes, workerFootprint, planWorkers, planWorkers2d, createMemoryGovernor, readMemoryPressure, secondLaneRefusal, gb, isScene3dSegment, SCENE3D_MAX_WORKERS, LAZY_SECOND_3D_LANE, SCENE3D_MAX_CHUNK_FRAMES } from './memory.js'
@@ -1836,7 +1837,7 @@ function readMontajConfig() {
 function concatChunks(chunkPaths, outputPath, { keep = new Set() } = {}) {
   const mkvOutput = outputPath.replace(/\.\w+$/, '.mkv')
   const listFile  = mkvOutput + '.chunks.txt'
-  writeFileSync(listFile, chunkPaths.map(p => `file '${p}'`).join('\n'))
+  writeFileSync(listFile, chunkPaths.map(concatEntry).join('\n'))
 
   const result = spawnSync(FFMPEG, [
     '-y', '-f', 'concat', '-safe', '0', '-i', listFile,
