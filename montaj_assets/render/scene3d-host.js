@@ -40,11 +40,13 @@
  *       cuts, never on the cached chunks, so turning it off or changing it renders nothing again. null: no filter.
  *       Not in cacheKey: it never changes a chunk.
  *
- *   export async function shotExposure({ page, job, frameTimes, log }): Promise<object | null>   (optional)
+ *   export async function shotExposure({ page, job, frameTimes, log }): Promise<{ k, knee, ... } | null>   (optional)
  *       The exposure of shot `job`, for another shot that names it (`props.exposureFrom`, linkExposures). Called first with
  *       `page` null: what an earlier measurement left, or null when the shot has to be measured, and then again with that
  *       shot's own page, loaded and guarded as for its chunk. What it gives goes to captureChunk as `job.exposure`. The
  *       host's cacheKey covers `job.exposureSpec` (the named shot's spec), so a change to that shot renders this one again.
+ *       An answer without a finite `k` and `knee` above 0 (usableExposure) is a failed measurement: the shot is drawn at its
+ *       own exposure, the log says so, and neither its chunks nor its stills are kept for the next export.
  *
  * No host configured, or one that fails to load or lacks this contract, fails
  * the render with `cinematic_unavailable` before any chunk is drawn: a
@@ -87,8 +89,8 @@ export function reportCinematicFrame(id, info) {
  * `props.exposureFrom` on a cinematic 3D item: the id of another item whose exposure it is drawn at, so two shots of one
  * place match at the cut. Sets `exposureSpec` on such a spec: the spec it names, or, when that one names another in turn, the
  * last of the chain. A name that leads nowhere (no such item, one not drawn in Cinematic, a circle) sets nothing: the shot
- * keeps its own exposure, and the answer holds a sentence about it. `itemIdOf` gives a spec's item id. Specs without the
- * prop are untouched.
+ * keeps its own exposure, and the answer says so. `itemIdOf` gives a spec's item id. Specs without the
+ * prop are untouched. The answer: `[{ id, why }]`, one for each shot that keeps its own (exposureNote makes the line).
  */
 export function linkExposures(specs, itemIdOf) {
   const cine = new Map(), notes = []
@@ -105,10 +107,42 @@ export function linkExposures(specs, itemIdOf) {
       seen.add(next)
       at = next
     }
-    if (why) notes.push(`"${itemIdOf(spec)}" keeps its own exposure: ${why} (exposureFrom).`)
+    if (why) notes.push({ id: itemIdOf(spec), why })
     else spec.exposureSpec = at
   }
   return notes
+}
+
+/**
+ * linkExposures for the host that will draw them: one without shotExposure measures no shot for another, so the links are
+ * taken off again before the cache keys are made, and every export says so. A host that cannot be loaded is stampCinematic's
+ * to report.
+ */
+export async function linkHostExposures(specs, itemIdOf, env = process.env) {
+  const notes = linkExposures(specs, itemIdOf)
+  const linked = specs.filter((s) => s.exposureSpec)
+  if (!linked.length) return notes
+  let host = null
+  try { host = await scene3dHost(env) } catch { return notes }
+  if (!host || typeof host.shotExposure === 'function') return notes
+  for (const s of linked) { delete s.exposureSpec; notes.push({ id: itemIdOf(s), why: 'this renderer cannot use another shot\'s' }) }
+  return notes
+}
+
+/** linkExposures' answer as one line, however many shots it is about (what reads the log keeps few lines), or null. */
+export function exposureNote(notes) {
+  const clip = (v, max) => { const t = String(v).replace(/\s+/g, ' ').trim(); return t.length > max ? `${t.slice(0, max - 3)}...` : t }
+  const more = (all, max, sep) => all.slice(0, max).join(sep) + (all.length > max ? ` and ${all.length - max} more` : '')
+  const byWhy = new Map()
+  for (const { id, why } of notes) byWhy.set(why, (byWhy.get(why) ?? new Set()).add(id))
+  if (!byWhy.size) return null
+  const parts = [...byWhy].map(([why, ids]) => `${more([...ids].map((id) => `"${clip(id, 24)}"`), 3, ', ')} ${ids.size > 1 ? 'keep their' : 'keeps its'} own exposure: ${clip(why, 70)}`)
+  return clip(`${more(parts, 2, '; ')} (exposureFrom).`, 300)
+}
+
+/** Whether `e` is an exposure a shot can be drawn at: a gain and a knee, both finite and above 0. */
+export function usableExposure(e) {
+  return [e?.k, e?.knee].every((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)
 }
 
 /** The project's 3D look: 'cinematic' when asked for, else 'standard'. */

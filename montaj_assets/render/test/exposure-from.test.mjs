@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { FFMPEG } from '../ffmpeg-bin.js'
-import { linkExposures, SCENE3D_NATIVE_ENV } from '../scene3d-host.js'
+import { linkExposures, exposureNote, usableExposure, SCENE3D_NATIVE_ENV } from '../scene3d-host.js'
 import { renderChunk } from '../renderer.js'
 
 const id = (s) => s.id.replace(/^overlay-\d+--/, '')
@@ -33,11 +33,26 @@ test('a circle, a missing shot and one not drawn in Cinematic keep their own exp
     const r = link(...specs)
     assert.ok(Object.values(r.of).every((v) => v === null))
     assert.equal(r.notes.length, specs.length)
-    assert.match(r.notes[0], /^"a" keeps its own exposure: the names go in a circle/)
+    assert.deepEqual(r.notes[0], { id: 'a', why: 'the names go in a circle' })
   }
-  assert.deepEqual(link(shot('a', 'gone')), { notes: ['"a" keeps its own exposure: "gone" is not a shot drawn in Cinematic (exposureFrom).'], of: { a: null } })
+  assert.deepEqual(link(shot('a', 'gone')), { notes: [{ id: 'a', why: '"gone" is not a shot drawn in Cinematic' }], of: { a: null } })
   assert.equal(link(shot('a', 'b'), shot('b', undefined, false)).notes.length, 1)
   assert.equal(link(shot('a', 5)).of.a, null)
+})
+
+test('the warning is one line, however many shots it is about', () => {
+  assert.equal(exposureNote([]), null)
+  assert.equal(exposureNote(link(shot('a', 'gone')).notes), '"a" keeps its own exposure: "gone" is not a shot drawn in Cinematic (exposureFrom).')
+  const nine = Array.from({ length: 9 }, (_, i) => shot(`s${i + 1}`, 'gone'))
+  assert.equal(exposureNote(link(...nine, shot('x', 'y'), shot('y', 'x')).notes),
+    '"s1", "s2", "s3" and 6 more keep their own exposure: "gone" is not a shot drawn in Cinematic; "x", "y" keep their own exposure: the names go in a circle (exposureFrom).')
+  const long = exposureNote(Array.from({ length: 40 }, (_, i) => ({ id: `${i}\n${'z'.repeat(400)}`, why: `${i % 5}${'w'.repeat(400)}` })))
+  assert.ok(long.length <= 300 && !long.includes('\n'), long)
+})
+
+test('an exposure is usable with a gain and a knee, both finite and above 0', () => {
+  assert.ok(usableExposure({ k: 3.59, knee: 0.4 }))
+  for (const e of [null, undefined, {}, { k: 2 }, { k: NaN, knee: 0.4 }, { k: 0, knee: 0.4 }, { k: -1, knee: 0.4 }, { k: 2, knee: 0 }, { k: Infinity, knee: 0.4 }, { k: '2', knee: 0.4 }]) assert.equal(usableExposure(e), false)
 })
 
 test('an item not drawn in Cinematic is left alone, whatever it names', () => {

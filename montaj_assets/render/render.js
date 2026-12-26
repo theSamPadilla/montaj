@@ -96,7 +96,7 @@ import { effectiveItemAudio, enabledTrackItems, enabledTracks, trackItems } from
 import { captionOverlayFields }           from './caption-spec.js'
 import { materializeScene3d, Scene3dError, isThreeStageOverlay, cloneSharingSceneText } from './scene3d.js'
 import { STAGE_WARNING_PREFIX } from './stage-warnings.js'
-import { look3dOf, look3dQualityOf, look3dDenoiseOf, stampCinematic, estimateKeysOf, linkExposures, LOOK3D_CINEMATIC, onCinematicFrame } from './scene3d-host.js'
+import { look3dOf, look3dQualityOf, look3dDenoiseOf, stampCinematic, estimateKeysOf, linkHostExposures, exposureNote, LOOK3D_CINEMATIC, onCinematicFrame } from './scene3d-host.js'
 import {
   CINEMATIC_STILLS_DIR, planCinematicStills, cinematicStillKey, stillFiles, keptStill, keepStillMeta, pruneStills,
 } from './cinematic-stills.js'
@@ -747,7 +747,7 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
   // 2. Collect segments and items
   const segmentSpecs = collectPuppeteerSegments(projectJson, fps, renderWidth, renderHeight, segDir)
   // 3D36: each cinematic spec gets its host's cache key now, before any chunk is planned (no host fails here).
-  logExposureNotes(linkExposures(segmentSpecs, exposureItemId))
+  logExposureNotes(await linkHostExposures(segmentSpecs, exposureItemId))
   try { await stampCinematic(segmentSpecs) } catch (e) { fail(e.code || 'render_error', e.message) }
   const { imageItems, videoItems } = collectAllItems(projectJson)
 
@@ -1408,7 +1408,7 @@ export async function prepareCinematicStills(projectPath, { out = null, quality 
   const captureScale = captureScaleFor(settings.resolution)
   // The test's own key, taken as the test takes it (before any spec is stamped or scaled).
   const estimateKey = at == null ? cinematicEstimateKey(await estimateKeysOf(specs), { width: renderWidth, height: renderHeight, captureScale, fps, motionBlur }) : null
-  logExposureNotes(linkExposures(specs, exposureItemId))
+  logExposureNotes(await linkHostExposures(specs, exposureItemId))
   await stampCinematic(shots)
   const root = join(renderDir, CINEMATIC_STILLS_DIR)
   const folderOf = new Map()
@@ -1436,8 +1436,8 @@ export async function prepareCinematicStills(projectPath, { out = null, quality 
 
 /** The item id in an overlay spec's id (`overlay-<track>--<item id>`, collectPuppeteerSegments). */
 function exposureItemId(spec) { return String(spec.id).replace(/^overlay-\d+--/, '') }
-/** linkExposures' sentences, as the 3D stage's own warnings are logged: the person hears them with the export. */
-function logExposureNotes(notes) { for (const n of new Set(notes)) log(`${STAGE_WARNING_PREFIX}model3d: ${n}`) }
+/** linkExposures' answer, as the 3D stage's own warnings are logged: the person hears it with the export. */
+function logExposureNotes(notes) { const n = exposureNote(notes); if (n) log(`${STAGE_WARNING_PREFIX}model3d: ${n}`) }
 
 async function cinematicStillsMain(projectPath, opts = {}) {
   const {
@@ -1453,6 +1453,7 @@ async function cinematicStillsMain(projectPath, opts = {}) {
     const ids = new Set(drawn.map((s) => s.id))
     const off = onCinematicFrame((f) => { if (ids.has(f.id)) timed.set(`${f.id}\n${f.frame}`, { frame: f.frame, ms: f.ms, peakBytes: f.peakBytes, gpuBytes: f.gpuBytes, gpuLimitBytes: f.gpuLimitBytes }) })
     const workDirs = []
+    let unmeasured = new Set() // the shots drawn at their own exposure because the one they name could not be measured
     try {
       log(`cinematic stills: ${todo.length} of ${wanted.length} frame(s) to draw, ${wanted.length - todo.length} kept; drawing ${todo.map((w) => `${w.t} s`).join(', ')}...`)
       // A shot drawn at another's exposure needs that shot's page too, to measure it from.
@@ -1462,7 +1463,7 @@ async function cinematicStillsMain(projectPath, opts = {}) {
         ...w.spec, frameFrom: w.frame, frameTo: w.frame + 1, cinematicTest: true, keepFrames: folderOf.get(w.spec).dir,
         outputPath: join(testDir, `test-${i}-${basename(w.spec.outputPath)}`),
       }))
-      await renderAllSegments(trimmed, { workers: 1, motionBlur })
+      unmeasured = new Set((await renderAllSegments(trimmed, { workers: 1, motionBlur })).filter((r) => r.unmeasured).map((r) => r.id))
     } finally {
       off()
       for (const dir of workDirs) { try { cleanupBundle(dir) } catch {} }
@@ -1474,7 +1475,8 @@ async function cinematicStillsMain(projectPath, opts = {}) {
       if (!info || !(info.ms > 0) || !existsSync(stillFiles(dir, w.frame).png)) {
         throw Object.assign(new Error(`The Cinematic still at ${w.t} s was not drawn (the renderer kept no frame ${w.frame} of ${w.spec.id}).`), { code: 'render_error' })
       }
-      keepStillMeta(dir, w.frame, info)
+      // Without its report a still is drawn again the next time (keptStill).
+      if (!unmeasured.has(w.spec.id)) keepStillMeta(dir, w.frame, info)
       report.set(idOf(w.spec, w.frame), info)
     }
   }
