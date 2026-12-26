@@ -18,8 +18,10 @@ from lib.common import ff_path, ffprobe_bin
 from lib.look import MASTER_LOOK, PREVIOUS_MASTER_LOOKS
 from lib.types.colorspace import ALL_COLOR_SPACES
 
-_CONVERTED = re.compile(r"^(?P<stem>.+)_normalized_(?:%s)(?:_(?:%s))?(?:_w203)?\.mp4$" % tuple(
-    "|".join(map(re.escape, names)) for names in (ALL_COLOR_SPACES, (*PREVIOUS_MASTER_LOOKS, MASTER_LOOK))))
+_SPACES, _LOOKS = ("|".join(map(re.escape, names)) for names in (ALL_COLOR_SPACES, (*PREVIOUS_MASTER_LOOKS, MASTER_LOOK)))
+_CONVERTED = re.compile(rf"^(?P<stem>.+)_normalized_(?:{_SPACES})(?:_(?:{_LOOKS}))?(?:_w203)?\.mp4$")
+# Every name lib/proxy.proxy_path_for has given (cli/commands/clean.PROXY_RE), and no other: `a_proxy_1080.mp4` is a camera's.
+_PREVIEW = re.compile(rf"^(?P<stem>.+)_proxy_(?:hable1|{_LOOKS})(?:_h264)?\.mp4$")
 CLIP_EXTENSIONS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".mts", ".m2ts", ".ts", ".3gp", ".mxf", ".mpg", ".mpeg",
                    ".wmv", ".flv")      # render.js VIDEO_EXT
 
@@ -43,10 +45,13 @@ def clips_named(stem: str) -> list[str]:
 
 
 def stem_is_taken(folder, name: str, in_place: bool = False) -> bool:
-    """Whether a video named `name` would share its stem with one in `folder`, or with a file made from one that is gone.
-    Converted files and previews are named after the stem alone, so `a.mp4` beside `a.mov` would show, and write over,
-    the ones of `a.mov`. What lies there for a clip (`a.json`, `a.srt`) is no other clip. `in_place`: `name` is in the
-    folder already, and what was made from its stem may be its own."""
+    """Whether a video named `name` would share its stem with one in `folder`, or with a file made from one: now, from
+    one that is gone, or later. Converted files and previews are named after the stem alone, so `a.mp4` beside `a.mov`
+    would show, and write over, the ones of `a.mov`, and `a_normalized_sdr_bt709.mp4` would be written over once `a.mov`
+    is converted. What lies there for a clip (`a.json`, `a.srt`) is no other clip. `in_place`: `name` is in the folder
+    already, and what was made from its stem may be its own.
+
+    A number behind a name must free it (`a_proxy_natural1_h264_clip2.mp4`), or the search for a free one finds none."""
     def parts(n):       # names that differ in case, or in how an accent is written, are one file on macOS
         return os.path.splitext(unicodedata.normalize("NFC", n).casefold())
 
@@ -57,10 +62,16 @@ def stem_is_taken(folder, name: str, in_place: bool = False) -> bool:
         held = [parts(n) for n in os.listdir(folder)]
     except OSError:
         return False
-    clips = sum(s == stem and e in CLIP_EXTENSIONS for s, e in held)
+    clips = [s for s, e in held if e in CLIP_EXTENSIONS]
     if in_place:
-        return clips > 1
-    return clips > 0 or any(s.startswith((f"{stem}_normalized_", f"{stem}_proxy_")) for s, _ in held)
+        return clips.count(stem) > 1
+    if stem in clips or any(s.startswith((f"{stem}_normalized_", f"{stem}_proxy_")) for s, _ in held):
+        return True
+    while made := _CONVERTED.match(f"{stem}.mp4") or _PREVIEW.match(f"{stem}.mp4"):     # a converted clip has a preview too
+        stem = made["stem"]
+        if stem in clips:
+            return True
+    return False
 
 
 def original_of(path: str) -> str:

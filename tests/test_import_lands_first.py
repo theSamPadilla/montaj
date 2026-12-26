@@ -324,6 +324,32 @@ def test_two_clips_of_one_name_show_their_own_footage(project, encodes, probes, 
     assert [_source(project, c)["src"] for c in (first, second)] == [_swapped(p, SDR) for p in came_as]
 
 
+@pytest.mark.parametrize("age", [-100, 100])
+def test_footage_named_like_anothers_conversion_stays_its_own(project, encodes, probes, monkeypatch, tmp_path, age):  # noqa: F811
+    """A converted file out of an older project's folder, added beside another recording of its source's name. That one's
+    conversion would write over it or, if it is the newer file, be taken for made, and the clip would show it."""
+    probes["transfer"] = "arib-std-b67"
+    monkeypatch.setattr(ingest_mod, "probe_video", lambda _p: {
+        "color_transfer": "arib-std-b67", "codec": "h264", "pix_fmt": "yuv420p", "display_width": 3840, "display_height": 2160})
+    monkeypatch.setattr(ingest_mod, "get_duration", lambda _p: 5.0)
+    monkeypatch.setattr(ingest_mod, "is_silent_audio", lambda _p: False)
+    clip = _clip(tmp_path, "harbour.mov")
+    other = Path(_swapped(clip, SDR))
+    other.write_bytes(b"footage of its own")
+    os.utime(other, (clip.stat().st_mtime + age,) * 2)
+
+    async def run():
+        encodes.gate = asyncio.Event()      # the first one's conversion is still to come when the second is added
+        clips = [await _add(project, p) for p in (clip, other)]
+        encodes.gate.set()
+        await _settle()
+        return clips
+
+    first, second = asyncio.run(run())
+    assert Path(second["src"]).read_bytes() == b"footage of its own"
+    assert _source(project, first)["src"] == _swapped(Path(first["src"]), SDR) != second["src"]
+
+
 def test_the_converted_file_came_from_where_the_clip_did(project, encodes, ingests):  # noqa: F811
     path = _clip(project)
 

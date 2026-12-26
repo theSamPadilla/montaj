@@ -981,6 +981,10 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
     log('intermediate files cleaned')
   }
 
+  // Read by serve (projects.py _note_unconverted): once such a clip has been
+  // converted after all, this export no longer shows the project as it is.
+  if (unconverted.size) log(`exported unconverted: ${JSON.stringify([...unconverted])}`)
+
   // Step output convention: final path on stdout. --export both emits two files;
   // the master keeps line 1 so every single-path reader (montaj render, Hub,
   // serve's job.result) still sees the same thing it always has, and the SDR
@@ -1790,12 +1794,13 @@ function oneKeyframeLength(path) {
   try { found = JSON.parse(r.stdout) } catch { return 999 }
   const { packets = [], streams: [{ duration_ts: length, time_base: tick = '' } = {}] = [], format } = found
   const times = packets.map((p) => p.pts).sort((a, b) => a - b)
-  const step = packets.length < 2 ? 0 : Math.min(...times.slice(1).map((t, i) => t - times[i]))
-  const even = step > 0 && times.every((t) => (t - times[0]) % step === 0)
+  const steps = [...new Set(times.slice(1).map((t, i) => t - times[i]))]
+  const step = steps.length ? Math.min(...steps) : 0
+  const [num, den] = tick.split('/').map(Number)
+  const even = step > 0 && (steps.length === 1 || (step * num * 250 >= den && steps.every((s) => s % step === 0)))
   if (!(format?.format_name?.startsWith('mov,') && even && packets[0].flags.includes('K'))) return 999
   const before = Math.max(0, -times[0]) // a file trimmed without encoding keeps pictures from before its start
   const shown = times.at(-1) + step - Math.max(0, times[0])
-  const [num, den] = tick.split('/').map(Number)
   return Math.abs(shown - length) <= step ? (Math.max(shown, length) + before) * num / den : 999
 }
 
@@ -2917,6 +2922,9 @@ function normalizedMasterCache(out, src, projectColorSpace, tonemapped, { untagg
 // each of them spawned the same encode, to the same file.
 const normalizeInflight = new Map()
 
+/** The clips whose conform failed: this export shows them as they are. */
+export const unconverted = new Set()
+
 /** How long the conform's temporary output may stay the same size before it is called stalled: the conform's own limit
  * (lib/normalize.py). Not less, because a finished file is written once more to put its index first (+faststart), and
  * for a long clip on a slow disk that takes minutes in which it does not grow. */
@@ -3033,6 +3041,7 @@ function runNormalize(src, projectColorSpace, out) {
         // Surface stderr to render's log so the user sees what went wrong.
         log(`normalize of ${basename(src)} failed (${killedFor ? killedFor : signal ? `killed by ${signal}` : `exit ${code}`}); rendering the unconformed source`)
         if (stderr.trim()) log(`normalize stderr: ${ffmpegErrorTail(stderr)}`)
+        unconverted.add(src)
         resolve(src)
         return
       }
@@ -3043,6 +3052,7 @@ function runNormalize(src, projectColorSpace, out) {
     proc.on('error', (err) => {
       clearInterval(timer)
       log(`normalize spawn error: ${err.message}`)
+      unconverted.add(src)
       resolve(src)
     })
   })

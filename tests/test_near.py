@@ -184,6 +184,19 @@ def test_near_leaves_none_out_and_keeps_the_order():
     assert near([(1.0, 2.0)])(2.04, 3.0) == near([(1.0, 2.0)])(0.0, 0.96) == [0]     # beside it, by less than a caller's tolerance
 
 
+def test_one_without_a_time_hides_no_other():
+    rng, nan = random.Random(3), math.nan
+    for _ in range(500):
+        there = spans(rng, 30)
+        odd = {n: rng.choice([(nan, nan), (nan, 4.0), (4.0, nan)]) for n in rng.sample(range(30), 3)}
+        there = [odd.get(n, s) for n, s in enumerate(there)]
+        a, b = sorted((rng.randrange(160) / 20, rng.randrange(160) / 20))
+        found = near(there)(a, b)
+        assert {n for n, (s, e) in enumerate(there) if e >= a - SLACK_S and s <= b + SLACK_S} <= set(found) and not odd.keys() & set(found)
+        words = [Word(n, "x", "x", s, e) for n, (s, e) in enumerate(there)]
+        assert middles(words)(a, b) == plain_middles(words)(a, b)
+
+
 def test_near_names_only_the_few_beside():
     look = near([(k / 2, k / 2 + 0.4) for k in range(4000)])
     assert max(len(look(k * 0.37, k * 0.37 + 0.3)) for k in range(5000)) <= 3
