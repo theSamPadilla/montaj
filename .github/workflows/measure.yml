@@ -1,0 +1,53 @@
+# Throwaway: random overlays, laid on whole and cut to where they are drawn on: is every frame the same? Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: true
+env:
+  AFTER: 68c3baa2614dae3fa26cb993c62a9b44d93e1185
+jobs:
+  sweep:
+    name: 'sweep ${{ matrix.os }}'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - { os: ubuntu-latest, cases: '300', seed: '101', see: '150' }
+          - { os: windows-latest, cases: '240', seed: '202', see: '120' }
+          - { os: ubuntu-latest, cases: '48', seed: planted }
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUNBUFFERED: '1'
+      PUPPETEER_SKIP_DOWNLOAD: '1'
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: after, ref: '${{ env.AFTER }}' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '22' }
+      - name: What the engine needs
+        run: |
+          python _m/measure/tools.py after
+          cd after && git log -1 --format='RESULT commit | %H' && cd montaj_assets/render && npm ci --no-audit --no-fund --loglevel=error
+      - name: Overlays
+        env: { CASES: '${{ matrix.cases }}', SEED: '${{ matrix.seed }}', SEE: '${{ matrix.see }}' }
+        run: |
+          "$MONTAJ_FFMPEG" -version | head -1
+          if [ "$SEED" = planted ]; then python _m/measure/planted.py after "$CASES"; exit; fi
+          export ENGINE=after/montaj_assets/render
+          node _m/measure/sweep.mjs "$RUNNER_TEMP/w" "$CASES" "$SEED"
+          SEE_THROUGH=1 node _m/measure/sweep.mjs "$RUNNER_TEMP/w" "$SEE" "$SEED"
