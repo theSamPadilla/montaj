@@ -1,5 +1,5 @@
 # Throwaway: the branch's tests with its newest files, faults planted in them, the ten caption styles, and what the checks of each picture cost. Never merged.
-name: the branch caption-sheets, last files, pictures and speed
+name: the branch caption-sheets, last files, the switch
 on:
   push:
     branches: ['measure/**']
@@ -15,12 +15,10 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 1
       matrix:
         include:
-          - { os: ubuntu-latest, name: 'ten styles, 1080p', parts: 'compare 1 60' }
-          - { os: windows-latest, name: 'ten styles, 4K', parts: 'compare 2 60' }
-          - { os: ubuntu-latest, name: 'what the checks cost, and the speed', parts: 'cost chunk=1:8:word-by-word chunk=2:3:word-by-word; bench chunk=1:3:word-by-word,highlight-box,clean chunk=2:3:word-by-word,highlight-box,clean export=3' }
+          - { os: ubuntu-latest, name: 'the new tests without the checks, and the switch', parts: 'oldcode; switch' }
     defaults:
       run:
         shell: bash
