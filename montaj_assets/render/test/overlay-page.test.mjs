@@ -443,7 +443,12 @@ const HIDDEN = {
   'a worker': `new (get('Wor', 'ker'))('data:text/javascript,0')`,
   'a promise': `get('create', 'ImageBitmap')(new ImageData(1, 1))['then'](() => {})`,
   'a canvas made a file': `document.createElement('canvas')[['to', 'Blob'].join('')](() => {})`,
-  'a video\'s next frame': `document.createElement('video')[['request', 'VideoFrameCallback'].join('')](() => {})`,
+  'a video that is not in the page': `document.createElement(['Vid', 'eo'].join(''))`,
+  'a sound': `new (get('Aud', 'io'))()`,
+  'a sound that is made': `new (get('Audio', 'Context'))()`,
+  'a video being decoded': `new (get('Video', 'Decoder'))({ output() {}, error() {} })`,
+  'a sound being decoded': `new (get('Audio', 'Decoder'))({ output() {}, error() {} })`,
+  'a video\'s next frame': `Object.assign(document.createElement('p'), { innerHTML: ['<vid', 'eo>'].join('') }).firstChild[['request', 'VideoFrameCallback'].join('')](() => {})`,
   'a shadow tree': `document.createElement('p').attachShadow({ mode: 'open' })`,
 }
 /** What goes on with no script at all: markup that an overlay is handed as a prop. */
@@ -462,6 +467,7 @@ const MARKUP = {
   'an SVG animation': `<svg><rect><animate attributeName="x" to="9" dur="9s"></animate></rect></svg>`,
   'an SVG animation that starts late': `<svg><rect><set attributeName="x" to="9" begin="1s"></set></rect></svg>`,
   'a video': `<video></video>`,
+  'a sound': `<audio></audio>`,
   'a page of its own': `<iframe srcdoc="x"></iframe>`,
   'a picture that loads when it is seen': `<img loading="lazy" src="${DOT}">`,
   'a GIF': `<img src="data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==">`,
@@ -487,6 +493,12 @@ describe('a page that is opened', () => {
       await page.close()
       cleanupBundle(b.workDir)
     }
+  }
+  /** Whether the page's files say that it has nothing left to do once it has drawn. */
+  async function saysStill(text) {
+    const [componentPath] = files({ 'o.jsx': text }), b = await bundleComponent({ componentPath, ...PAGE })
+    // A tab that can do nothing: whoever asks it for something gets an error.
+    try { return await openPage({}, b.htmlPath, () => {}) } catch { return true } finally { cleanupBundle(b.workDir) }
   }
   /** Whether the page still ticks 450 ms after it has loaded. If not, Chrome has not looked at the clock because of it: it waits as it always did. */
   async function ticks(page, htmlPath) {
@@ -532,13 +544,21 @@ describe('a page that is opened', () => {
   })
 
   test('is waited for as it always was when its files say it goes on, draws by a clock, or uses 3D or a chart: the caller\'s own goto and nothing besides', { timeout: 120_000 }, async () => {
-    const still = async (text) => {
-      const [componentPath] = files({ 'o.jsx': text }), b = await bundleComponent({ componentPath, ...PAGE })
-      // A tab that can do nothing: whoever asks it for something gets an error.
-      try { return await openPage({}, b.htmlPath, () => {}) } catch { return true } finally { cleanupBundle(b.workDir) }
-    }
-    for (const text of [draws('plain'), draws('<Ph.Heart />'), draws(`{new Date('2026-01-02').getUTCDate()}`), `// Date, and performance\n${draws('plain')}`, `document.fonts.ready.then(() => {})\n${draws('plain')}`]) assert.equal(await still(text), true, text)
-    for (const text of [`setTimeout(() => {}, 1200)\n${draws('plain')}`, draws('{performance.now()}'), draws('{Date.now()}'), draws('{new Date().getDate()}'), `const { now } = Date\n${draws('{now()}')}`, draws(`<p ref={(el) => el?.scrollIntoView({ behavior: 'smooth' })} />`), draws('{THREE.REVISION}'), draws('<PieChart />'), draws(`{String(window['Ph'])}`)]) assert.equal(await still(text), false, text)
+    for (const text of [draws('plain'), draws('<Ph.Heart />'), draws(`{new Date('2026-01-02').getUTCDate()}`), `// Date, and performance\n${draws('plain')}`, `document.fonts.ready.then(() => {})\n${draws('plain')}`]) assert.equal(await saysStill(text), true, text)
+    for (const text of [`setTimeout(() => {}, 1200)\n${draws('plain')}`, draws('{performance.now()}'), draws('{Date.now()}'), draws('{new Date().getDate()}'), `const { now } = Date\n${draws('{now()}')}`, draws(`{document.timeline.currentTime}`), draws(`<p ref={(el) => el?.scrollIntoView({ behavior: 'smooth' })} />`), draws('{THREE.REVISION}'), draws('<PieChart />'), draws(`{String(window['Ph'])}`)]) assert.equal(await saysStill(text), false, text)
+  })
+
+  test('is waited for as it always was when it has a video or a sound, in the page or not', { timeout: 120_000 }, async () => {
+    // Drawn on a canvas once it is there. Nothing in the page shows that it is still seeking, and Chrome counts no request for it.
+    const onCanvas = `export default function O({ frame, src }) {
+  const ref = React.useRef(null)
+  const film = React.useMemo(() => { const v = document.createElement('video'); v.muted = true; v.src = src; v.currentTime = 39; return v }, [src])
+  React.useLayoutEffect(() => { if (film.readyState >= 2 && !film.seeking) ref.current.getContext('2d').drawImage(film, 0, 0, 200, 200) }, [frame])
+  return <canvas ref={ref} width={200} height={200} />
+}\n`
+    for (const text of [onCanvas, draws('<video src="a.mp4" />'), draws(`<p dangerouslySetInnerHTML={{ __html: '<video src="a.mp4"></video>' }} />`), draws('<audio src="a.mp3" />'), `const a = new Audio('a.mp3')\n${draws('{a.duration}')}`,
+      `const a = new (window.AudioContext || window.webkitAudioContext)()\n${draws('{a.currentTime}')}`, `new VideoDecoder({ output() {}, error() {} })\n${draws('plain')}`]) assert.equal(await saysStill(text), false, text)
+    for (const text of [draws('A video about audio'), `const video = 'a.mp4'\n${draws('{video}')}`, draws('<Ph.VideoCamera />')]) assert.equal(await saysStill(text), true, text)
   })
 
   test('is waited for as it always was when it is the page with every library, in the same tab too', { timeout: 60_000 }, async () => {
@@ -552,7 +572,7 @@ describe('a page that is opened', () => {
   test('is waited for as it always was when it starts something that goes on, by whatever name', { timeout: 120_000 }, async () => {
     for (const [name, code] of Object.entries(HIDDEN)) {
       const text = `${MISSED}export default () => { React.useEffect(() => { ${code} }, []); return null }\n`
-      assert.deepEqual(await used(text), [], `${name}: the search sees this one, so it is not what is tested here`)
+      assert.equal(await saysStill(text), true, `${name}: the search sees this one, so it is not what is tested here`)
       assert.equal(await withPage({ 'o.jsx': text }, ticks), false, name)
     }
   })
@@ -578,6 +598,25 @@ describe('a page that is opened', () => {
     }, { html })
     assert.deepEqual(await opened('<p>x</p>'), { times: 1, still: true })
     assert.deepEqual(await opened(MARKUP['a CSS animation that starts late']), { times: 2, still: false })
+  })
+
+  test('is opened again, as it always was, when it loads a video or a sound that no tick can see', { timeout: 60_000 }, async () => {
+    // Out of a text it is handed, into an element that is nowhere in the page.
+    const outside = `export default ({ html }) => { React.useMemo(() => { document.createElement('p').innerHTML = html }, [html]); return <p>x</p> }\n`
+    const [file] = files({ 'a.wav': '' }), sound = `<audio src="${toFileHref(file)}"></audio>`
+    assert.equal(await saysStill(outside), true, 'the search sees this one, so it is not what is tested here')
+    for (const [text, html, expected] of [
+      [outside, '<p>x</p>', { times: 1, still: true }],
+      [outside, sound, { times: 2, still: false }],
+      [outside, `<video><source src="${toFileHref(file)}"></video>`, { times: 2, still: false }],
+      [FROM_PROPS, sound, { times: 1, still: false }], // in the page a tick sees it, in time
+    ]) {
+      assert.deepEqual(await withPage({ 'o.jsx': text }, async (page, htmlPath) => {
+        let times = 0
+        const still = await openPage(page, htmlPath, async () => { times++; await page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' }) })
+        return { times, still }
+      }, { html }), expected, html)
+    }
   })
 
   test('is a still one with pictures, a gradient, a font of its own, and something to do once its fonts are ready', { timeout: 60_000 }, async () => {
