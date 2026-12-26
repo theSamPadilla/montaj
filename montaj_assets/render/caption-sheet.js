@@ -17,6 +17,7 @@
  * half-way) throws, and renderChunk captures the whole chunk again from a new page. Then the chunk goes one frame to a picture, as
  * every other overlay.
  */
+import { spawnSync } from 'child_process'
 import { basename } from 'path'
 import { inflateSync } from 'zlib'
 import { captionTemplatePath } from './caption-spec.js'
@@ -34,6 +35,31 @@ const MAX_FRAMES = 9000
 /** The styles whose word pops in: its size follows a spring. */
 const POPS_IN = ['pop', 'word-by-word']
 
+/** The styles that change word by word beside words that stay. accent's hero words do too. */
+const WORD_BY_WORD = ['karaoke', 'highlight-box', 'outline', 'plate', 'phrase']
+
+/**
+ * Letters of more pixels than this may be drawn as shapes. Chrome does so from 256 on, and a style draws some a little larger than its
+ * font size: a serif accent (1.2 times), the spoken word on a box (1.08).
+ */
+const LARGE_PX = 200
+
+/**
+ * Whether a page bounces at its end. On a Mac it does, but for a hidden setting: `read` asks macOS for it, once for all chunks of an
+ * export, and never off a Mac. Never set is a yes; anything but a clear yes, or no answer, is a no.
+ */
+export function bouncing(read, platform = process.platform) {
+  let answer = platform === 'darwin' ? null : true
+  return () => {
+    if (answer === null) {
+      const { status, stdout, stderr } = read()
+      answer = status === 0 ? /^(1|yes|true)$/i.test(stdout.trim()) : status === 1 && /does not exist/.test(stderr)
+    }
+    return answer
+  }
+}
+const pagesBounce = bouncing(() => spawnSync('/usr/bin/defaults', ['read', '-g', 'NSScrollViewRubberbanding'], { encoding: 'utf8', timeout: 5000 }))
+
 /**
  * Why the captions of `job` are captured one frame to a picture; null when they need not be. Asked before the chunk's page opens, and
  * again with the scale of the `display`, which only the open page can tell (displayScale).
@@ -44,14 +70,17 @@ const POPS_IN = ['pop', 'word-by-word']
  *   - A word that pops in while another line is on the screen, a second caption or a translation. Once its steps are too small to
  *     see, the word stays as it was last drawn, but for the part that lies where the other line changes.
  *   - What is cut off where the changed part ends, when the pictures have the scale of the display (at any other, every picture makes
- *     Chrome draw the whole page): a round corner of a moved box, between two pixels (subtitle's, plate's), and on a Mac the shadow
- *     beside a word that changes its colour (karaoke's, outline's). A pixel there can come out up to 5 of 255 differently.
+ *     Chrome draw the whole page): a round corner of a moved box, between two pixels (subtitle's, plate's), on a Mac the shadow beside
+ *     a word that changes its colour (karaoke's, outline's), and most of all the edge of a large letter that the part ends inside.
  * And when a layer lies between two pixels, how its edges come out depends on how far down the picture it is:
  *   - Any caption at a scale that is not whole (1440p).
  *   - The spoken word on a box one cannot see through, at 1080p: highlight-box's, and plate's when the plate is opaque. The word is
  *     scaled, and Chrome gives it a layer of its own where it may draw letters in sub-pixel colours: not on a Mac, and not at 4K.
+ * And on a Mac where pages do not bounce (`bounces`), captions that are on together share a layer. A sheet gives each its own
+ * (showCopies), and the letters of a second caption can come out up to 194 of 255 differently.
+ * A Mac at 200 percent goes on sheets at 1080p too, but there each picture is taken until it comes out the same twice (captureSheets).
  */
-export function whyNotSheets(job, display = null) {
+export function whyNotSheets(job, display = null, bounces = pagesBounce) {
   const { componentPath = '', props, fps, frameStart, frameEnd, width, height, captureScale: scale = 2 } = job
   const style = basename(componentPath, '.jsx')
   if (componentPath !== captionTemplatePath(style)) return 'not a built-in style'
@@ -70,14 +99,18 @@ export function whyNotSheets(job, display = null) {
     while (frame / fps < from) frame++
     return a !== b && frame < frameEnd && frame / fps < Math.min(a.end, b.end)
   }
-  if (POPS_IN.includes(style) && shown.some((a) => shown.some((b) => together(a, b)))) return 'a word that pops in beside another line'
+  const two = () => shown.some((a) => shown.some((b) => together(a, b)))
+  if (POPS_IN.includes(style) && two()) return 'a word that pops in beside another line'
   const moved = shown.some((s) => s.offsetX || s.offsetY)
+  const large = shown.some((s) => !((s.fontSize ?? props.fontSize ?? (style === 'accent' ? 168 : 0)) * Math.max(1, props.accentScale ?? 1) * scale <= LARGE_PX))
   const inParts = (moved && ['subtitle', 'plate'].includes(style)) || (process.platform === 'darwin' && ['karaoke', 'outline'].includes(style))
+    || (large && (WORD_BY_WORD.includes(style) || (style === 'accent' && shown.some((s) => s.hero)) || two()))
   if (display === scale && inParts) return 'drawn in parts, at the scale of the display'
   const opaque = ({ plateOpacity, backgroundColor }) => plateOpacity >= 1 || (backgroundColor && !/^#[0-9a-f]{6}$/i.test(backgroundColor))
   const boxed = style === 'highlight-box' || (style === 'plate' && [props, ...shown].some(opaque))
   if (boxed && scale === 1 && process.platform !== 'darwin') return 'a spoken word on a box, between two pixels'
-  if (!hasUntile()) return 'this ffmpeg cannot cut a picture apart'
+  if (!bounces()) return 'scroll bouncing is off on this Mac, or cannot be told'
+  if (!hasUntile()) return 'ffmpeg cannot cut a picture apart, or did not say'
   // On a PC set to 125 or 150 percent a strip of whole page units can start between two of the display's pixels.
   if (display && display !== 1 && display !== 2) return 'a display set to neither 100 nor 200 percent'
   return null
@@ -141,7 +174,7 @@ async function copyFrames(copies, { from, to, px }) {
   // Worked out as Chrome does, in single precision: at 600 pixels from the page's corner a hundredth is not told from 0.00994.
   const isDrawn = (word, a, b) => {
     if (Math.abs(a - b) > f(1e-4)) return true
-    const box = word.getBoundingClientRect(), caption = word.closest('[data-caption-id]').getBoundingClientRect()
+    const box = word.getBoundingClientRect(), caption = [...root.firstElementChild.children].find((c) => c.contains(word)).getBoundingClientRect()
     const [x, y] = getComputedStyle(word).transformOrigin.split(' ').map((v) => Math.round(parseFloat(v) * px * 128) / 128)
     // Across and down: where the caption starts, how far into it the word does, and how far into the word is the point that stays.
     const axes = [[caption.left, box.left + box.width / 2, x], [caption.top, box.bottom, y]].map(([start, still, into]) => [start * px, (still - start) * px - into, into])
@@ -179,7 +212,8 @@ async function copyFrames(copies, { from, to, px }) {
  *   - A box stands for the page: as large as the canvas, cut at its edge, and what `position: fixed` is measured from.
  *   - Only the captions are visible. A visible box counts to a layer even when it draws nothing.
  *   - A caption that is not moved gets a transform that moves nothing, as Chrome gives a fixed box. It is not cut before that.
- *   - On a Mac each caption gets a box (`apart`): a page bounces there, and a fixed box is a layer of its own.
+ *   - On a Mac each caption gets a box (`apart`): a page bounces there, and a fixed box is a layer of its own. Not without a strip:
+ *     hundreds of layers can take more memory than Chrome has for a page, and it leaves out what does not fit.
  *   - In a strip a box is moved by a transform that is not flat (1px of depth changes nothing else). By a flat one, the boxes of a
  *     picture would share a layer.
  *   - A word that pops in has the size it was placed at until Chrome has worked out its place (elementFromPoint() makes it do so),
@@ -210,6 +244,7 @@ async function showCopies(copies, { from, to, width, height, top, strip, apart, 
     for (const { style } of captions) {
       style.visibility = 'visible'
       style.transform ||= 'translate(0px, 0px)'
+      if (!strip) style.position = 'absolute'
     }
     sheet.append(box(`top:${i * strip}px;height:${strip || height}px;overflow:hidden`, ...(apart ? captions.map((c) => page(c)) : [page(...captions)])))
   })
@@ -267,7 +302,15 @@ export async function captureSheets(page, job, { screenshot, sinkFor, frameDone,
   const total = frameEnd - frameStart
   const copies = await page.evaluateHandle(() => [])
   const here = { width, height, px: display, apart: process.platform === 'darwin' }
-  const show = (from, to, { top = 0, strip = 0 } = {}) => page.evaluate(showCopies, copies, { from, to, top, strip, ...here })
+  // Of a page that changed Chrome first draws what is in view. page.screenshot() brings the page to the front each time, which on a Mac
+  // shrinks its view to the window, and then makes the view as large as the page. If Chrome shows the changed page just then, the rest of it
+  // can be missing in the picture. So the page is not brought to the front (it is the only one at work here), and whatever else made its
+  // view smaller, it gets the page's size before each change.
+  page.bringToFront = async () => {}
+  const show = async (from, to, { top = 0, strip = 0 } = {}) => {
+    await page.setViewport(page.viewport())
+    return page.evaluate(showCopies, copies, { from, to, top, strip, ...here })
+  }
   // The second frame after the change is on the screen, as in captureChunkFrames.
   const shoot = async () => {
     await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
@@ -288,11 +331,22 @@ export async function captureSheets(page, job, { screenshot, sinkFor, frameDone,
   log(`${rows} frames to a picture`)
 
   const sink = sinkFor({ rows, strip: px(strip), top: px(top), width: px(width), height: px(height), frames: total })
+  // At 1080p on a Mac's display of 200 percent, Chrome now and then draws the same page a little differently, one frame to a picture or
+  // many: one column of pixels, by up to 5 of 255. There a picture counts once it has come out the same twice in a row, each time from
+  // copies put in anew.
+  const wavers = process.platform === 'darwin' && display > scale
   let nothing = null // §392(c): a picture with nothing on it is taken once
   for (let from = 0; from < total; from += rows) {
     const drawn = await show(from, from + rows, { top, strip })
-    const picture = !drawn && nothing ? nothing : await shoot()
+    let picture = !drawn && nothing ? nothing : await shoot()
     if (!drawn) nothing = picture
+    for (let same = !drawn || !wavers, tries = 1; !same; tries++) {
+      if (tries > 5) throw new Error('a picture never came out the same twice')
+      await show(from, from + rows, { top, strip })
+      const again = await shoot()
+      same = Buffer.compare(again, picture) === 0
+      picture = again
+    }
     if (await page.evaluate(fontsLoaded) !== fonts) throw new Error('a font arrived late')
     await sink.write(picture)
     for (let i = from; i < Math.min(from + rows, total); i++) frameDone(i)
@@ -303,7 +357,9 @@ export async function captureSheets(page, job, { screenshot, sinkFor, frameDone,
 /**
  * ffmpeg's half: each picture is cut into its `rows` strips, the rows the last picture has left over are dropped, and each strip
  * goes back in its place on the empty canvas. The colours are converted once per picture; MARGIN_PX keeps that exact.
+ * pad's colour goes without its name: `color=black` in a command line is how the final encode is told from a chunk's
+ * (test/render-fail-line.test.mjs).
  */
 export function sheetFilter({ rows, strip, top, width, height, frames }) {
-  return `format=yuva420p,crop=${width}:${rows * strip}:0:0,untile=1x${rows},select='lt(n,${frames})',pad=${width}:${height}:0:${top}:color=black@0`
+  return `format=yuva420p,crop=${width}:${rows * strip}:0:0,untile=1x${rows},select='lt(n,${frames})',pad=${width}:${height}:0:${top}:black@0`
 }

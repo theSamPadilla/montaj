@@ -423,14 +423,17 @@ export function culledClips(segment) {
 // Cache the `ffmpeg -filters` listing across calls — a build's filter set can't
 // change mid-process, and the probes below read the same listing so this costs
 // one spawn total, not one per filter. Mirrors the functools.lru_cache on
-// lib/normalize.py's _has_zscale/_has_lut3d.
+// lib/normalize.py's _has_zscale/_has_lut3d. Only an answer is kept: when the
+// call fails, or takes too long on a busy machine, the next probe asks again,
+// so one late answer never costs every later HDR clip its grade.
 let _filtersCache = null
 function filterList() {
   if (_filtersCache !== null) return _filtersCache
   const result = spawnSync(FFMPEG, ['-hide_banner', '-filters'], {
     encoding: 'utf8', timeout: 5000,
   })
-  _filtersCache = result.status === 0 ? (result.stdout || '') : ''
+  if (result.status !== 0) return ''
+  _filtersCache = result.stdout || ''
   return _filtersCache
 }
 

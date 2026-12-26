@@ -1124,7 +1124,8 @@ async function renderPageChunk(worker, job, { onFrame, threads } = {}) {
     return await renderChunkOnce(worker, job, { threads, sheets, onFrame: () => { reported++; onFrame?.() }, recorder: recorder() })
   } catch (err) {
     const blurFailed = isThreeBlurUnsupported(err) && blursInPage(job)
-    if (!blurFailed && (!sheets || isChildKilled(err) || worker.closing)) throw err
+    // A page that lacks a library is no reason to leave the sheets: renderChunk takes them from the page with every one.
+    if (!blurFailed && (!sheets || isChildKilled(err) || worker.closing || err instanceof LacksLibraryError)) throw err
     if (blurFailed) noteBlurFallback(job, err.reason)
     else noteOneByOne(job, String(err?.message ?? err).split('\n')[0])
     // The frames already reported are not reported twice.

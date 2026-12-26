@@ -135,18 +135,30 @@ function packets(mkv) {
   assert.equal(r.status, 0, r.stderr)
   return r.stdout.split('\n').filter((l) => l && !l.startsWith('#software'))
 }
-/** Frame `n` of a chunk's file, as its bytes. */
-const pixels = (mkv, n) => spawnSync(FFMPEG, ['-v', 'error', '-i', mkv, '-vf', `select='eq(n,${n})'`, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'yuva420p', '-'], { maxBuffer: 1 << 26 }).stdout
-/** Both files hold the same packets, or how far the frames that differ are apart. */
-function same(seen, reference, what) {
+/** Frame `n` of a chunk's file, as its bytes; with a `ground`, laid over that colour as an export lays it over its picture. */
+function pixels(mkv, n, ground) {
+  const over = ground ? `[f];color=${ground}:s=${W}x${H}[g];[g][f]overlay=shortest=1` : ''
+  const r = spawnSync(FFMPEG, ['-v', 'error', '-i', mkv, '-filter_complex', `select='eq(n,${n})',setpts=0${over}`, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', ground ? 'yuv420p' : 'yuva420p', '-'], { maxBuffer: 1 << 26 })
+  assert.equal(r.status, 0, String(r.stderr))
+  return r.stdout
+}
+/**
+ * Both files hold the same packets, or how far the frames that differ are apart. With a `waver` a frame may be off by that much as it is
+ * seen, over black and over white: where a caption has nearly faded out, what nobody sees can be a large step in the file's colours.
+ */
+function same(seen, reference, what, waver = 0) {
   assert.ifError(seen.err)
   assert.ifError(reference.err)
   const files = [seen.result.webmPath, reference.result.webmPath], [a, b] = files.map((f) => packets(f).filter((l) => !l.startsWith('#')))
-  const off = b.flatMap((l, n) => (l === a[n] ? [] : [n])).map((n) => {
-    const [x, y] = files.map((f) => pixels(f, n))
+  const apart = (n, ground) => {
+    const [x, y] = files.map((f) => pixels(f, n, ground))
     let most = 0, values = 0
     y.forEach((v, i) => { const d = Math.abs(v - x[i]); if (d) { values++; most = Math.max(most, d) } })
-    return `frame ${n}: ${values} values by up to ${most} of 255 (${a[n]} | ${b[n]})`
+    return { most, values }
+  }
+  const off = b.flatMap((l, n) => (l === a[n] ? [] : [n])).flatMap((n) => {
+    const { values, most } = apart(n), over = waver ? Math.max(apart(n, 'black').most, apart(n, 'white').most) : most
+    return most && over <= waver ? [] : [`frame ${n}: ${values} values by up to ${most} of 255, seen by up to ${over} (${a[n]} | ${b[n]})`]
   })
   assert.ok(!off.length && a.length === b.length, `${what}: ${off.length} of ${b.length} frames differ, ${a.length} came out\n${off.join('\n')}`)
   assert.deepEqual(...files.map((f) => packets(f).filter((l) => l.startsWith('#'))))
@@ -213,6 +225,91 @@ test('a word that is there when the page opens, in a chunk that starts once it i
   }
 })
 
+test('captions without an id go on sheets too, from the first page', { timeout: 120_000 }, async (t) => {
+  for (const style of POPS_IN) {
+    const job = await captionJob(t, style, { segments: [held(undefined, 0, ['garden'])], frames: 36 })
+    const sheets = await chunk(worker, job)
+    same(sheets, await oneByOne(job), style)
+    assert.match(sheets.log, /: \d+ frames to a picture\n/)
+    assert.deepEqual([sheets.pages, sheets.frames], [1, 36])
+  }
+})
+
+// The strip is found 240 frames at a time. The word is still on its way to its full size at the 240th, and the caption that lies
+// highest comes after it. The many frames with nothing on them are taken once. While the strip is looked for no box is fixed: on a Mac
+// each would be a layer of its own, and Chrome leaves out what does not fit the memory it has for a page.
+test('a chunk of more than 240 frames', { timeout: 180_000 }, async (t) => {
+  const segments = [caption('a', 0.1, 'early on'), held('b', 7.8, ['garden']), caption('c', 9.1, 'higher up', { offsetY: -12.3 })]
+  const job = await captionJob(t, 'pop', { segments, frames: 290 })
+  const fixed = () => [...document.querySelectorAll('#caption-sheet *')].some((el) => getComputedStyle(el).position === 'fixed'), seen = []
+  const sheets = await chunk(worker, job, async (n, page) => { if (n < 4) seen.push(await page.evaluate(fixed)) })
+  same(sheets, await oneByOne(job), 'long')
+  assert.deepEqual(seen, [false, false, true])
+  assert.match(sheets.log, /: \d+ frames to a picture\n/)
+  assert.deepEqual([sheets.pages, sheets.frames], [1, 290])
+})
+
+// On a Mac each picture shrinks the page's view to the window. Here that happens everywhere. Of a page that changes Chrome first draws what
+// is in view, and the rest could be missing in the next picture.
+test('in a window smaller than the page: no picture shrinks the view, and it has the page\'s size again when the page changes', { timeout: 120_000 }, async (t) => {
+  const job = await captionJob(t, 'clean'), sizes = []
+  let view, toFront
+  const sheets = await chunk(worker, job, async (n, page) => {
+    if (n === 1) {
+      toFront = t.mock.method(Object.getPrototypeOf(page), 'bringToFront')
+      view = await page.createCDPSession() // its pictures are of the view as it is
+      const evaluate = page.evaluate.bind(page)
+      page.evaluate = async (f, ...a) => {
+        if (f.name === 'showCopies') {
+          const png = Buffer.from((await view.send('Page.captureScreenshot')).data, 'base64')
+          sizes.push([png.readUInt32BE(16), png.readUInt32BE(20)])
+        }
+        return evaluate(f, ...a)
+      }
+    }
+    await view.send('Emulation.setVisibleSize', { width: 300, height: 200 })
+  })
+  const brought = toFront.mock.callCount(), reference = await oneByOne(job, wholeTiles)
+  same(sheets, reference, 'in a small window')
+  assert.match(sheets.log, /: \d+ frames to a picture\n/)
+  assert.ok(sizes.length > 1, `${sizes.length} changes`)
+  assert.deepEqual(sizes, sizes.map(() => [W, H]))
+  // A page brought to the front has a view as small as the window on a Mac. One frame to a picture does that each time.
+  assert.deepEqual([brought, toFront.mock.callCount()], [0, reference.shots])
+})
+
+// accent's hero block has all its words from the first frame, each hidden until it is spoken, and a script word on a line of its own.
+test('hero words of accent: the file is the one a picture per frame makes', { timeout: 120_000 }, async (t) => {
+  const hero = (seg, ...accents) => ({ ...seg, hero: true, words: seg.words.map(({ accent, ...w }, i) => (accents[i] ? { ...w, accent: accents[i] } : w)) })
+  const segments = [
+    hero(caption('a', 0, 'we really love slow mornings'), '', 'script', 'serif', '', 'sans'),
+    hero(caption('b', 1.1, 'the very best garden', { offsetX: 6.3, offsetY: -11.7 }), '', 'script', 'script', 'sans'),
+    { id: 'b2', start: 1.1, end: 1.7, lang: 'es', translationOf: ['b'], text: 'el mejor de los jardines' },
+  ]
+  for (const captureScale of [1, 2]) {
+    const job = await captionJob(t, 'accent', { segments, props: { fontSize: 52 }, captureScale, frames: 54 })
+    const sheets = await chunk(worker, job)
+    same(sheets, await oneByOne(job, wholeTiles), `at scale ${captureScale}`)
+    assert.match(sheets.log, /: \d+ frames to a picture\n/)
+  }
+})
+
+// Letters over 256 pixels are shapes to Chrome. When a word appears it draws the part around it anew, and how the edge of a shape comes
+// out depends on where that part ends. When the pictures have another scale than the display, it draws the whole page.
+test('large letters, a phrase and a hero block: on sheets, but not when the pictures have the scale of the display', { timeout: 180_000 }, async (t) => {
+  const retina = await workerAt(2)
+  t.after(() => retina.close().catch(() => {}))
+  for (const [style, hero] of [['phrase'], ['accent', true]]) {
+    const job = await captionJob(t, style, { segments: [{ ...caption('a', 0, 'yellow fjord'), hero }], props: { fontSize: 140 }, captureScale: 2, frames: 18 })
+    for (const [w, way] of [[worker, /: \d+ frames to a picture\n/], [retina, /\(drawn in parts, at the scale of the display\)\n/]]) {
+      const seen = await chunk(w, job)
+      same(seen, await oneByOne(job, w), style)
+      assert.match(seen.log, way)
+      assert.deepEqual([seen.pages, seen.frames], [1, 18])
+    }
+  }
+})
+
 test('a word wider than the canvas: the file is the one a picture per frame makes', { timeout: 120_000 }, async (t) => {
   const job = await captionJob(t, 'accent', { segments: [held('a', 0, ['misunderstandings'])], props: { fontSize: 134 }, captureScale: 2, frames: 12 })
   const sheets = await chunk(worker, job)
@@ -222,24 +319,48 @@ test('a word wider than the canvas: the file is the one a picture per frame make
 
 // Chrome lays a page out in the display's own pixels, whatever the scale of its pictures: a PC's is often set to 125 or 150 percent, and
 // a Retina display has two pixels to a page unit. The shadow of the long word reaches past the canvas, and there Chrome draws a step it
-// skips in any other word: from just above its full size to just below.
-for (const [ratio, way, ...chunks] of [
-  [1.25, /: one frame to a picture \(a display set to neither 100 nor 200 percent\)\n/, ['karaoke']],
-  [2, /: \d+ frames to a picture\n/, ['karaoke'], ['pop', [held('a', 0, ['garden'])]], ['pop', [held('a', 0, ['determination'])], 100],
+// skips in any other word: from just above its full size to just below. At 1080p a Mac does not always draw the same page the same way
+// there, one frame to a picture either: now and then a column of pixels is off, by up to `WAVER` of 255 as it is seen.
+const WAVER = process.platform === 'darwin' ? 5 : 0
+for (const [ratio, captureScale, way, ...chunks] of [
+  [1.25, 1, /: one frame to a picture \(a display set to neither 100 nor 200 percent\)\n/, ['karaoke']],
+  [2, 1, /: \d+ frames to a picture\n/, ['karaoke'], ['pop', [held('a', 0, ['garden'])]], ['pop', [held('a', 0, ['determination'])], 100],
     ['subtitle', [held('a', 0, ['garden'], { offsetX: 4.7, offsetY: -9.1 })]]],
+  [2, 2, /: \d+ frames to a picture\n/, ['clean'], ['pop', [held('a', 0, ['garden'])]]],
 ]) {
-  test(`on a display set to ${ratio * 100} percent the file is the one a picture per frame makes there`, { timeout: 120_000 }, async (t) => {
+  test(`on a display set to ${ratio * 100} percent the file is the one a picture per frame makes there, at scale ${captureScale}`, { timeout: 120_000 }, async (t) => {
     const w = await workerAt(ratio)
     t.after(() => w.close().catch(() => {}))
     for (const [style, segments, fontSize] of chunks) {
-      const job = await captionJob(t, style, { frames: 36, segments, props: fontSize && { fontSize } })
+      const job = await captionJob(t, style, { frames: 36, segments, captureScale, props: fontSize && { fontSize } })
       const sheets = await chunk(w, job)
-      same(sheets, await oneByOne(job, w), `${style} at ${ratio}`)
+      same(sheets, await oneByOne(job, w), `${style} at ${ratio}`, ratio > captureScale ? WAVER : 0)
       assert.match(sheets.log, way)
       assert.deepEqual([sheets.pages, sheets.frames], [1, 36], 'one page, and every frame reported')
     }
   })
 }
+
+test('a Mac at 200 percent, 1080p: a picture is taken until it comes out the same twice, and one that never does ends the sheets', { skip: process.platform !== 'darwin' && 'other systems draw a page the same way each time', timeout: 180_000 }, async (t) => {
+  const w = await workerAt(2)
+  t.after(() => w.close().catch(() => {}))
+  // A caption that is on in every frame: a picture with nothing on it is taken once.
+  const job = await captionJob(t, 'clean', { segments: [held('a', 0, ['garden'])], frames: 24 }), reference = await oneByOne(job, w)
+  const fade = (page, opacity) => page.evaluate(async (opacity) => {
+    document.getElementById('caption-sheet')?.style.setProperty('opacity', opacity)
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+  }, opacity)
+  // The first picture finds the strip. The third is the first sheet's second, and here an odd one: so there are four of that sheet.
+  const sheets = await chunk(w, job, async (n, page) => { if (n === 3) await fade(page, 0.5) })
+  same(sheets, reference, 'one odd picture', WAVER)
+  const pictures = Math.ceil(24 / Number(/: (\d+) frames to a picture\n/.exec(sheets.log)[1]))
+  assert.ok(sheets.shots >= 3 + 2 * pictures, `${sheets.shots} for ${pictures} pictures`)
+  assert.deepEqual([sheets.pages, sheets.frames], [1, 24])
+  const never = await chunk(w, job, (n, page) => fade(page, 1 - n / 50))
+  same(never, reference, 'never the same', WAVER)
+  assert.match(never.log, /: one frame to a picture \(a picture never came out the same twice\)\n/)
+  assert.deepEqual([never.pages, never.frames], [2, 24])
+})
 
 test('a chunk with no caption on screen is one picture', { timeout: 120_000 }, async (t) => {
   const job = await captionJob(t, 'clean', { segments: [caption('z', 9, 'much later')], frames: 90 })
@@ -264,6 +385,18 @@ test('a capture that fails half-way: the whole chunk again, one by one, and no f
   same(sheets, await oneByOne(job), 'after a failure')
   assert.match(sheets.log, /\d+ frames to a picture\n[^]*: one frame to a picture \(no picture today\)\n/)
   assert.deepEqual([sheets.pages, sheets.frames], [2, FRAMES])
+})
+
+// A page is built with the libraries its files name (overlay-page.js). No built-in style uses one, so here the page is asked for one while
+// its pictures are taken.
+test('a page that turns out to lack a library: the chunk again from the page with every one, on sheets there too', { timeout: 120_000 }, async (t) => {
+  const job = await captionJob(t, 'clean')
+  const three = []
+  const sheets = await chunk(worker, job, async (n, page) => { three.push(await page.evaluate(() => typeof window.THREE.Scene)) })
+  same(sheets, await oneByOne(job, wholeTiles), 'from the page with every library')
+  assert.match(sheets.log, /: \d+ frames to a picture\n[^]*captured again from a page with every library\n[^]*: \d+ frames to a picture\n/)
+  assert.doesNotMatch(sheets.log, /: one frame to a picture/)
+  assert.deepEqual([sheets.pages, sheets.frames, three[0], three.at(-1)], [2, FRAMES, 'undefined', 'function'])
 })
 
 test('a font that arrives while the chunk is captured: the whole chunk again, one by one', { timeout: 120_000 }, async (t) => {
