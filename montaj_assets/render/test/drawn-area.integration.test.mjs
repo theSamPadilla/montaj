@@ -171,8 +171,9 @@ test('an ffmpeg that cannot say where a chunk is drawn on: the chunk is captured
   process.stderr.write = function (s, ...a) { log += s; return write.call(this, s, ...a) }
   t.after(() => { mock.restoreAll(); syncBuiltinESMExports(); process.stderr.write = write })
 
-  const [got] = await renderAllSegments([walks], { workers: 1 })
+  const [got] = await renderAllSegments([walks], { workers: 1, chunkSize: 4 })
   assert.equal('drawn' in got, false)
+  // Three chunks, and only the first was tried.
   assert.equal(log.match(/captured again, without finding out where it is drawn on \(.+\)/g)?.length, 1, log)
   assert.equal(sums(ff(['-v', 'error', '-i', got.webmPath, '-f', 'framemd5', '-']).stdout).length, 10)
   assert.deepEqual(scan(got.webmPath, W, H), scan(join(base, 'walks-1.mkv'), W, H))
