@@ -93,6 +93,19 @@ def test_a_3d_scene_item_is_drawn_by_the_engine_and_has_no_overlay_file(tmp_path
     assert [i for i in lc.data_issues(p, str(path.parent)) if i["id"] == "sc-walk"] == []
 
 
+def test_an_overlay_is_read_where_paths_are_compared_in_lower_case(tmp_path, monkeypatch):
+    """As on Windows. The project's folder was in lower case, the overlay's wasn't, so none was inside: no font found, and a
+    moving title called still."""
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+    d = tmp_path / "My Film"
+    (d / "overlays").mkdir(parents=True)
+    (d / "overlays" / "Title.jsx").write_text("import S from './Style.js'\nexport default () => null\n")
+    (d / "overlays" / "Style.js").write_text("export default { font: 'Anton' }\n")
+    (tmp_path / "Outside.js").write_text("export default 1\n")
+    assert len(lc.overlay_texts(str(d), str(d / "overlays" / "Title.jsx"))) == 2
+    assert lc.overlay_texts(str(d), str(tmp_path / "Outside.js")) == []
+
+
 def test_a_clean_project_has_no_data_issues(tmp_path):
     path, p = _project(tmp_path, overlays=[{"id": "ov-a", "start": 2, "end": 4}], captions=[(0, 2)])
     assert lc.data_issues(p, str(path.parent)) == []
