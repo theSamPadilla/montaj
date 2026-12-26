@@ -15,6 +15,7 @@ import json
 from decimal import ROUND_HALF_UP, Decimal
 import os
 import re
+import secrets
 import shutil
 import sys
 import threading
@@ -264,29 +265,38 @@ def file_sizes(paths) -> int:
 
 
 _naming = threading.Lock()
+NUMBERED_NAMES = 1000
+
+
+def names_to_try(name: str, alternative, first: int = 2):
+    """`(candidate, is_random)`, without end: `name`, then `alternative(name, n)` with n from `first`, and after
+    NUMBERED_NAMES of them with letters made at random. Those clash with nothing: they are taken whatever a rule says, so
+    that a rule which refuses every name can't keep a search going for ever."""
+    yield name, False
+    for n in range(first, first + NUMBERED_NAMES):
+        yield alternative(name, n), False
+    while True:
+        yield alternative(name, secrets.token_hex(6)), True
 
 
 def create_new(dest_dir: str, name: str, alternative, taken=None) -> str:
     """Reserve a free name in `dest_dir` by creating the file exclusively
     (O_CREAT|O_EXCL: never an existing entry, a dangling symlink included,
     never through a link), so two writers at once can never both pick it.
-    `alternative(name, n)` is the n-th other name to try (n from 2).
+    `alternative(name, n)` is another name to try, by its number or, in the end, random letters (`names_to_try`).
     `taken(dest_dir, name)` passes over a name nothing holds; the second of two
     threads sees the first one's file. Returns the created (empty) file's path:
     the caller owns it, and only it."""
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    candidate, n = name, 2
-    while True:
+    for candidate, is_random in names_to_try(name, alternative):
         dest = os.path.join(dest_dir, candidate)
         with _naming:
             try:
-                if taken is None or not taken(dest_dir, candidate):
+                if taken is None or is_random or not taken(dest_dir, candidate):
                     os.close(os.open(dest, flags, 0o644))
                     return dest
             except FileExistsError:
                 pass
-        candidate = alternative(name, n)
-        n += 1
 
 
 def remove_partial(path) -> None:

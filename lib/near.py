@@ -12,8 +12,8 @@ def near(spans):
     """look(a, b) -> the positions in `spans` [(start, end)], ascending, of every span that ends at a - SLACK_S or later
     and starts at b + SLACK_S or earlier; now and then of one more, never of one less. So a caller that puts its own
     test to these finds what it finds in a scan over all, in the same order. The spans may lie in any order, overlap
-    or have no length."""
-    order = sorted(range(len(spans)), key=lambda n: spans[n][0])
+    or have no length. One without a time (NaN, from a transcript somebody else wrote) meets nothing."""
+    order = sorted((n for n, s in enumerate(spans) if s[0] == s[0] and s[1] == s[1]), key=lambda n: spans[n][0])
     starts = [spans[n][0] for n in order]
     ends = list(accumulate((spans[n][1] for n in order), max))        # the latest end so far: it never falls
 
@@ -24,7 +24,7 @@ def near(spans):
 
 def middles(words):
     """look(a, b) -> the positions in `words`, ascending, of those whose middle lies in [a, b)."""
-    mids = sorted(((w.start + w.end) / 2, n) for n, w in enumerate(words))
+    mids = sorted((mid, n) for n, w in enumerate(words) if (mid := (w.start + w.end) / 2) == mid)
 
     def look(a, b):
         return sorted(n for _, n in mids[bisect_left(mids, (a,)):bisect_left(mids, (b,))])

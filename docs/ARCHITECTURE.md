@@ -880,7 +880,8 @@ source):
   from the waveform PNG cache's older workspace-global-by-trackId shape
   (a collision hazard the SP5 plan called out explicitly). A strip is kept
   there by the file's path, size and times and the grid, so the next opening
-  starts no program; one unused for two weeks goes. Every picture of a proxy
+  starts no program; one unused for two weeks goes when the next strip is
+  made in the same folder. Every picture of a proxy
   decodes alone, so ffmpeg is handed just the wanted ones and a sheet is one
   run; any other video takes one run per picture. Proxy-only input,
   same as waveforms — no proxy, no filmstrip, no fallback.

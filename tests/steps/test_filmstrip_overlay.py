@@ -579,9 +579,9 @@ def test_prune_keeps_the_newest_strips(fake_node, overlay, tmp_path):
             assert (out / fs.overlay_key(f.name, imports)).is_dir()
     # a folder still being written (no index.json) and work folders are left alone
     (out / ("a" * 64)).mkdir()
-    (out / ".strip_x").mkdir()
+    (out / ".strip_x1_y2_z3").mkdir()
     fs.prune_strips(str(out), keep=0)
-    assert (out / ("a" * 64)).is_dir() and (out / ".strip_x").is_dir()
+    assert (out / ("a" * 64)).is_dir() and (out / ".strip_x1_y2_z3").is_dir()
     assert not [f for f in out.iterdir() if (f / "index.json").exists()]
     fs.prune_strips(str(tmp_path / "missing"))  # never raises
 
