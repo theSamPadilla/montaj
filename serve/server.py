@@ -92,6 +92,8 @@ async def lifespan(app: FastAPI):
     # §682: finish removing what a delete moved aside before serve stopped.
     from serve.routes.projects import sweep_deleting
     loop.run_in_executor(None, sweep_deleting)
+    from serve.save_media import sweep_workspace_temps
+    loop.run_in_executor(None, sweep_workspace_temps, workspace)
 
     broadcaster = SSEBroadcaster()
     watcher = ProjectWatcher(workspace, broadcaster, loop)

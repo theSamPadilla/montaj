@@ -801,6 +801,17 @@ def sweep_stale_temps(project_dir) -> None:
         print(f"[montaj] save_media: could not sweep temp files in {project_dir}: {exc}")
 
 
+def sweep_workspace_temps(workspace) -> None:
+    """The same for the two folders no project's opening looks at: the
+    workspace's own, where a new project's clips are cloned on trial, and
+    `_uploads/`. Once, as serve starts. Never raises."""
+    try:
+        for folder in (str(workspace), os.path.join(str(workspace), "_uploads")):
+            _sweep_stale_temps(folder, lambda name: name.startswith(_TEMP_PREFIX))
+    except Exception as exc:
+        print(f"[montaj] save_media: could not sweep temp files in {workspace}: {exc}")
+
+
 def _source_lock(assets_dir: str, st: os.stat_result) -> threading.Lock:
     """The lock copies of the source file `st` (by device and inode, however
     its path is spelled) into `assets_dir` take turns on."""

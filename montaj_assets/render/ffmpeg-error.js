@@ -10,6 +10,13 @@ import { isDiskFull } from './disk-space.js'
 
 const BANNER = /^(ffmpeg version|ffprobe version|\s*built with|\s*configuration:|\s*lib\w+\s+\d+\.\s*\d+\.\s*\d+)/
 
+/** What an encoder says about its work when it is closed, also after the error that ended it (x264 with B-frames: 17
+ * lines). Never an error itself. Twin of FFMPEG_STATISTICS in lib/disk_space.py. */
+const STATISTICS = new RegExp(
+  '^\\[libx264(?:rgb)? @ [^\\]]+\\] (?:frame [IPB]:|consecutive B-frames:|mb [IPB] |field mbs:|final ratefactor:'
+  + '|direct mvs |8x8 transform |coded y|i(?:16|8|8c|4) |Weighted P-Frames:|ref [PB] L|SSIM |PSNR |kb/s:)'
+  + '|^\\[aac @ [^\\]]+\\] Qavg:|^x265 \\[info\\]: |^encoded \\d+ frames in ')
+
 const PROGRESS = /^\s*(frame|size)=/
 const LINE_CAP = 600
 
@@ -19,8 +26,9 @@ function capLine(l) {
 }
 
 /**
- * The last `lines` non-empty, non-progress lines of ffmpeg's stderr, banner
- * lines dropped, then the LAST progress line (`frame=... time=...`) if any.
+ * The last `lines` non-empty, non-progress lines of ffmpeg's stderr, its banner and
+ * an encoder's closing statistics dropped, then the LAST progress line
+ * (`frame=... time=...`) if any.
  * ffmpeg rewrites its progress line with `\r`, so splitting on `\n` alone made
  * the whole run one giant line and lost the error before it; every kept line is
  * capped at 600 characters.
@@ -31,7 +39,7 @@ function capLine(l) {
 export function ffmpegErrorTail(stderr, lines = 10) {
   const all = String(stderr ?? '')
     .split(/\r\n|\r|\n/)
-    .filter(l => l.trim() !== '' && !BANNER.test(l))
+    .filter(l => l.trim() !== '' && !BANNER.test(l) && !STATISTICS.test(l))
   const kept = all.filter(l => !PROGRESS.test(l)).slice(-lines)
   const progress = all.filter(l => PROGRESS.test(l)).slice(-1)
   return [...kept, ...progress].map(capLine).join('\n')

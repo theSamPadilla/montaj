@@ -91,7 +91,8 @@ def _is_sure(src: str, finished: bool) -> bool:
 def _drop_attributes(path: str) -> None:
     """Take off the extended attributes a clone brought along, as copy2 does on
     macOS: one of them would keep the project's copy out of backups. The mark
-    of a downloaded file stays, as it does with copy2."""
+    of a downloaded file stays. A copy has one too, on newer systems with a
+    content of its own."""
     if sys.platform != "darwin":
         return
     import ctypes

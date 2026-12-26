@@ -6,12 +6,16 @@ unchanged. Real ffmpeg, tiny clips.
 """
 import asyncio
 import json
+import os
 import platform
 import shutil
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 import lib.normalize as nm
 from serve import audio_conform
@@ -76,15 +80,39 @@ def test_a_background_conversion_runs_below_the_steps_and_one_that_is_waited_for
     assert waited_for[0] == nm.ffmpeg_bin() and "creationflags" not in waited_for_kw
 
 
+def test_a_conversion_that_fills_the_disk_says_so_and_leaves_nothing(tmp_path, monkeypatch, capsys):
+    src = tmp_path / "clip.mp4"
+    _sdr_clip(src)
+    words = (Path(__file__).parent / "fixtures" / "ffmpeg_full_disk" / "libx265.txt").read_text(encoding="utf-8")
+
+    def run(cmd, **kw):
+        Path(cmd[-1]).write_bytes(b"as far as it got")
+        return SimpleNamespace(returncode=1, stdout="", stderr=words)
+
+    monkeypatch.setattr(nm, "run", run)
+    monkeypatch.setattr(nm, "is_normalized", lambda *_: False)
+    there = []      # what lies in the folder when its free space is read for the sentence
+    monkeypatch.setattr(nm.disk_space, "free_bytes", lambda folder: there.append(os.listdir(folder)) or 5_000_000)
+    with pytest.raises(HTTPException) as refused:
+        _normalize_sync(str(src), "sdr_bt709", None)
+    assert refused.value.status_code == 507 and refused.value.detail["error"] == "disk_full"
+    assert json.loads(capsys.readouterr().err.splitlines()[-1])["error"] == "disk_full"     # a step's or the command line's word
+
+    job = create_job("normalize")
+    asyncio.run(run_normalize_job(job, str(src), "sdr_bt709"))
+    assert get_job(job)["status"] == "error" and get_job(job)["error"]["message"].startswith("Not enough disk space.")
+    assert os.listdir(tmp_path) == ["clip.mp4"] and there and all(names == ["clip.mp4"] for names in there)
+
+
 @pytest.mark.parametrize("system, chip, argv, kw", [
     ("darwin", "x86_64", ["/usr/sbin/taskpolicy", "-b", "ffmpeg"], {}),         # niceness hardly counts on macOS
     ("darwin", "arm64", ["/usr/bin/nice", "-n", "19", "ffmpeg"], {}),
     ("linux", "x86_64", ["/usr/bin/nice", "-n", "19", "ffmpeg"], {}),
-    ("win32", "AMD64", ["ffmpeg"], {"creationflags": 0x4000}),                  # below normal, where the steps are normal
+    ("win32", "AMD64", ["ffmpeg"], {"creationflags": 0x40}),                    # idle: the steps are normal, an export below it
 ])
 def test_how_a_background_conversion_stays_below_the_steps(monkeypatch, system, chip, argv, kw):
     monkeypatch.setattr(sys, "platform", system)
     monkeypatch.setattr(platform, "machine", lambda: chip)
     monkeypatch.setattr(audio_conform, "_nice_bin", lambda: "/usr/bin/nice")
-    monkeypatch.setattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000, raising=False)
+    monkeypatch.setattr(subprocess, "IDLE_PRIORITY_CLASS", 0x40, raising=False)
     assert _behind_the_steps(["ffmpeg"]) == (argv, kw)

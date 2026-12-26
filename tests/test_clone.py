@@ -2,6 +2,7 @@
 
 The rules run on every OS with a stand-in for clonefile(2), and on macOS with the real one too.
 """
+import asyncio
 import ctypes
 import errno
 import os
@@ -13,6 +14,7 @@ import threading
 import time
 import types
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from starlette.testclient import TestClient
@@ -23,6 +25,7 @@ import lib.ingest as ingest_mod
 import project.init as init_mod
 import serve.routes.files as files_mod
 import serve.save_media as save_media
+import serve.server as server_mod
 from lib.converted import stem_is_taken
 from serve.server import app
 
@@ -143,13 +146,17 @@ def test_a_clone_has_what_a_copy_has(tmp_path, folder, copies, settled, bring_in
 
     dest = Path(bring_in(src, folder))
 
+    def xattr(*a):
+        return subprocess.run(["/usr/bin/xattr", *map(str, a)], capture_output=True, text=True, check=True).stdout.splitlines()
+
     def kept(p):
         st = p.stat()
-        marks = subprocess.run(["/usr/bin/xattr", "-l", str(p)], capture_output=True, text=True, check=True).stdout
-        return oct(st.st_mode), st.st_mtime_ns, st.st_flags, st.st_uid, st.st_gid, marks
+        return oct(st.st_mode), st.st_mtime_ns, st.st_flags, st.st_uid, st.st_gid, xattr(p)
     assert copies == [], "cloned"
     assert kept(dest) == kept(by_copy2)
     assert dest.stat().st_mtime_ns == 1_500_000_000_987_654_321 and "user.mark" in kept(src)[-1]
+    # copy2 writes this one anew on newer systems, so its content is compared with the original's
+    assert xattr("-p", "com.apple.quarantine", dest) == ["0081;65e0a3b2;Safari;"]
     dest.unlink()       # a read-only clip leaves the project as easily
 
 
@@ -272,6 +279,33 @@ def test_what_a_crash_leaves_is_swept_when_the_project_is_opened(folder, monkeyp
     monkeypatch.setattr(save_media, "_now", lambda: time.time() + 2 * save_media.STALE_TEMP_SECONDS)
     save_media.sweep_stale_temps(folder)
     assert sorted(os.listdir(folder)) == [".mine", "clip.mov"]
+
+
+def test_what_a_crash_leaves_outside_the_projects_is_swept_as_serve_starts(tmp_path, monkeypatch):
+    """A new project's clips are cloned on trial in the workspace itself, an upload into `_uploads/`."""
+    workspace = tmp_path / "workspace"
+    folders = (workspace, workspace / "_uploads", workspace / "a project")
+    for folder in folders:
+        folder.mkdir()
+        for name in (os.path.basename(clone._temp_name("")), "clip.mov", ".mine", ".copied.json.1.tmp", "project.json.1.tmp"):
+            (folder / name).write_bytes(b"x")
+    monkeypatch.setattr(server_mod, "resolve_workspace", lambda: workspace)
+    monkeypatch.setattr(server_mod, "HEADLESS", True)
+    monkeypatch.setattr(server_mod.lockfile, "_lockfile_path", lambda: tmp_path / "serve.json")
+    for watcher in ("ProjectWatcher", "GlobalOverlayWatcher"):
+        monkeypatch.setattr(server_mod, watcher, MagicMock())
+
+    async def serve():
+        async with server_mod.lifespan(app):
+            pass
+
+    def files_left():
+        asyncio.run(serve())    # ends once its threads have
+        return [len([f for f in folder.iterdir() if f.is_file()]) for folder in folders]
+    assert files_left() == [5, 5, 5], "an upload may be running"
+    monkeypatch.setattr(save_media, "_now", lambda: time.time() + 2 * save_media.STALE_TEMP_SECONDS)
+    assert files_left() == [4, 4, 5]
+    assert not list(workspace.glob(".copying-*")) + list(workspace.glob("_uploads/.copying-*"))
 
 
 # --- names ------------------------------------------------------------------------------------------------------------

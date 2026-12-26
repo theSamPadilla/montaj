@@ -17,13 +17,14 @@ Invocation modes:
   - Module: python3 -m lib.normalize (Node subprocess — project root on sys.path)
 The sys.path.insert below adds lib/ itself so `from common import ...` works in both.
 """
-import sys, os, json, subprocess, argparse, glob, re, functools
+import sys, os, json, subprocess, argparse, contextlib, glob, hashlib, re, functools, tempfile, time
 from fractions import Fraction
 
 sys.path.insert(0, os.path.dirname(__file__))  # add lib/ so `from common` works in all invocation modes
 from common import ffmpeg_error_tail, fail, require_file, progress, run, ffmpeg_bin, ffprobe_bin, ffmpeg_filter_path, ff_seconds, ff_path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))  # add repo root so `from lib.types.colorspace` works
+from lib import disk_space
 from lib.types.colorspace import (
     ALL_COLOR_SPACES,
     DEFAULT_COLOR_SPACE,
@@ -742,6 +743,57 @@ def _sweep_stale_temps(out_path: str) -> None:
             pass
 
 
+@contextlib.contextmanager
+def _only_conversion(out_path: str, wait: bool = True):
+    """One conversion to `out_path` at a time, whichever process runs it: serve's own in the background, an export's.
+    Side by side they did the same work twice, and each slowed the other down. Yields whether another one was running;
+    with `wait` that one has ended by then, so the file may be there.
+
+    An OS lock, so a process that dies lets go of it, on an empty file in the temporary folder, never beside the user's
+    clip. The file stays: taken away, it could be locked by one while another makes it anew. Where no lock can be had,
+    conversions run as they come, as before."""
+    from lib import project_lock
+
+    key = hashlib.sha1(os.path.normcase(os.path.realpath(out_path)).encode("utf-8", "surrogatepass")).hexdigest()
+    path = os.path.join(tempfile.gettempdir(), "montaj-conversions", f"{key}.lock")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield False
+        return
+    busy = False
+    try:
+        while project_lock._try_os_lock(fd, path) == "busy":
+            if not wait:
+                busy = True
+                break
+            if not busy:
+                progress("This clip is being converted already: waiting for that")
+            busy = True
+            time.sleep(0.25)
+        yield busy
+    finally:
+        os.close(fd)     # and with it the lock
+
+
+def being_converted(out_path: str) -> bool:
+    """Whether some process is making `out_path` now."""
+    with _only_conversion(out_path, wait=False) as busy:
+        return busy
+
+
+def as_new_as(out_path: str, input_path: str) -> bool:
+    """`out_path` is there and no older than its source, which is when a conversion is used again."""
+    try:
+        return os.path.getmtime(out_path) >= os.path.getmtime(input_path)
+    except OSError:
+        return False
+
+
+BEHIND_STILL_S = 4 * 3600    # as long as a render lets one conversion take (render.js normalizeCapMs)
+
+
 def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout: float = 600, priority=None) -> None:
     """Run an ffmpeg encode that writes ``tmp_path`` then atomically renames it
     onto ``out_path``.
@@ -762,8 +814,13 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
     gone: nobody would rename its temp, and the next serve starts it anew.
 
     ``priority``: called with ``cmd``, returns the command and the subprocess
-    arguments that run it at another priority.
+    arguments that run it at another priority. On Windows an encode behind
+    everything else gets nothing at all while an export keeps every processor
+    busy (measured: not one picture in 12 minutes). It is not stuck, so there it
+    may stand still for ``BEHIND_STILL_S``.
     """
+    if priority and sys.platform == "win32":
+        timeout = max(timeout, BEHIND_STILL_S)
     folder = os.path.dirname(os.path.abspath(tmp_path))
 
     def written():
@@ -779,6 +836,9 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
         cmd, popen = priority(cmd) if priority else (cmd, {})
         r = run(cmd, timeout=timeout, check=False, done=written, with_us=True, **popen)
         if r.returncode != 0:
+            if disk_space.tool_reported_disk_full(r.stderr):
+                disk_space.remove_partial(tmp_path)     # first, so that the free space said is what a person finds
+                disk_space.print_and_exit(disk_space.DiskFull(free=disk_space.free_bytes(folder), path=folder))
             fail("encode_error", f"{label} failed:\n{ffmpeg_error_tail(r.stderr)}")
         os.replace(tmp_path, out_path)
     finally:
@@ -869,7 +929,11 @@ def normalize(input_path, out_path, project_color_space: ColorSpaceKey, info=Non
         f"{info['codec']} {info.get('color_transfer', '?')} {info['pix_fmt']} "
         f"→ {spec['encoder']} {spec['output_pix_fmt']} ({project_color_space})"
     )
-    _run_atomic_encode(cmd, tmp_path, out_path, label="ffmpeg normalize", priority=priority)
+    with _only_conversion(out_path) as waited:
+        if waited and as_new_as(out_path, input_path):
+            progress("It is converted: using that file")
+            return out_path
+        _run_atomic_encode(cmd, tmp_path, out_path, label="ffmpeg normalize", priority=priority)
 
     if used_fallback_tonemap:
         progress("⚠⚠⚠ FALLBACK TONEMAP WAS USED — OUTPUT COLORS ARE DEGRADED ⚠⚠⚠")
