@@ -1,0 +1,54 @@
+# Throwaway: made-up projects of many kinds, exported by both versions: are the frames that reach the encoder the same? Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: true
+env:
+  BEFORE: 085ff8139496a2e8aab4675cd6f46d896d87e4f9
+  AFTER: 68c3baa2614dae3fa26cb993c62a9b44d93e1185
+jobs:
+  kinds:
+    name: 'kinds ${{ matrix.os }}'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUNBUFFERED: '1'
+      PYTHONUTF8: '1'
+      MONTAJ_HEADLESS: '1'
+      MONTAJ_PYTHON: python
+      MONTAJ_RENDER_SOFTWARE_3D: '1'
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: before, ref: '${{ env.BEFORE }}' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: after, ref: '${{ env.AFTER }}' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '22' }
+      - name: What an export needs
+        run: |
+          pip install -q -e after "numpy>=1.24"
+          pip uninstall -q -y montaj
+          python _m/measure/tools.py after
+          for t in before after; do (cd $t && git log -1 --format="RESULT $t | %H"); for d in overlay-runtime render; do (cd $t/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done; done
+      - name: Exports
+        run: node _m/measure/kinds.mjs before after "$RUNNER_TEMP/k" ""
+      - name: Is ffmpeg's overlay the same each time?
+        if: always()
+        run: python _m/measure/race.py "$RUNNER_TEMP/race"
