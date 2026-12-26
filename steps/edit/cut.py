@@ -699,7 +699,7 @@ def _write_plan(project_path, project_id, text):
         tmp = os.path.join(project_dir, f"{PLAN_FILE}.tmp-{os.getpid()}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
             os.replace(tmp, out_path)
         finally:

@@ -7429,7 +7429,7 @@ async def put_project_overlay(
         raise bad_request("empty_body", "Overlay JSX body is required")
 
     try:
-        jsx_text = body_bytes.decode("utf-8")
+        body_bytes.decode("utf-8")
     except UnicodeDecodeError:
         raise bad_request("invalid_encoding", "Overlay body must be UTF-8 text")
 
@@ -7441,7 +7441,7 @@ async def put_project_overlay(
     def write() -> bool:
         target.parent.mkdir(parents=True, exist_ok=True)
         created = not target.exists()
-        target.write_text(jsx_text, encoding="utf-8")
+        target.write_bytes(body_bytes)      # as sent: text mode writes Windows line ends, which an edit of this text then misses
         return created
 
     created = write()
