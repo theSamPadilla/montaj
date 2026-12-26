@@ -1,0 +1,102 @@
+# Throwaway: the repaired Python jobs, run once. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  python:
+    name: Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, ref: 0ce654ad668f4443067ae196fc0e8e5228b1ec72 }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            montaj_assets/render/package-lock.json
+            montaj_assets/overlay-runtime/package-lock.json
+      - name: Install montaj
+        run: pip install -e ".[test,rvm,connectors]"
+      # The pinned build, as the distribution's has no zscale. On the PATH too: some tests call it by its name.
+      - name: Install ffmpeg
+        run: |
+          montaj install ffmpeg
+          python -c "from lib import ffmpeg_static; print(ffmpeg_static.bin_dir())" >> "$GITHUB_PATH"
+      # What draws overlays, and the font their designs name first.
+      - run: npm ci
+        working-directory: montaj_assets/overlay-runtime
+      - run: npm ci
+        working-directory: montaj_assets/render
+      - run: sudo apt-get update && sudo apt-get install -y fonts-inter
+      - name: Whisper from the cache
+        id: whisper
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/montaj/models/whisper
+          key: whisper-1.9.4-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Whisper
+        if: steps.whisper.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o whisper.tar.gz https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.4.tar.gz
+          echo "57e280cee375ab02425b806ad5146b99f6eb9357e3c2b31357c8a6af2e2e44ae  whisper.tar.gz" | sha256sum -c
+          tar xzf whisper.tar.gz
+          cmake -S whisper.cpp-1.9.4 -B whisper -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF
+          cmake --build whisper --target whisper-cli -j 4
+          install -D whisper/bin/whisper-cli ~/.local/share/montaj/models/whisper/whisper-cli
+          montaj models download base.en
+          montaj models download large-v3-turbo-q5_0
+      - name: Run tests (fast suite)
+        run: pytest -m "not slow" --timeout=300 -rfE --durations=40
+
+
+  windows-discovery:
+    name: Windows full-suite discovery (non-blocking)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ['', 'tests/test_s*.py tests/test_[t-z]*.py']
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, fetch-depth: 0, ref: 0ce654ad668f4443067ae196fc0e8e5228b1ec72 }
+      - run: git -c user.name=measure -c user.email=measure@example.invalid merge -q --no-edit 8d372973c70a58dd20f5b0a1ada6448e9b738998
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            montaj_assets/render/package-lock.json
+            montaj_assets/overlay-runtime/package-lock.json
+      - name: Install montaj
+        run: pip install -e ".[test,rvm,connectors]"
+      - name: Install ffmpeg
+        shell: bash
+        run: |
+          montaj install ffmpeg
+          python -c "from lib import ffmpeg_static; print(ffmpeg_static.bin_dir())" >> "$GITHUB_PATH"
+      - run: npm ci
+        working-directory: montaj_assets/overlay-runtime
+      - run: npm ci
+        working-directory: montaj_assets/render
+      - name: Run full suite (fast tests) — expected NOT green; failure list feeds later plans
+        shell: bash
+        run: pytest -m "not slow" --timeout=300 -rfE --durations=40 ${{ matrix.what }}
