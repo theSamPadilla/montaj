@@ -15,6 +15,7 @@
 export const CHILD_KILLED_PHASES = Object.freeze([
   'overlay-load',       // Chrome: loading a chunk's overlay page
   'overlay-capture',    // Chrome: capturing a chunk's frames
+  'cinematic',          // Chrome: the page a path-traced chunk's host draws from
   'overlay-encode',     // ffmpeg: a chunk's PNGs into FFV1
   'chunk-concat',       // ffmpeg: joining a segment's chunks
   'sdr-derive',         // ffmpeg: the SDR rendition derived from an HDR master

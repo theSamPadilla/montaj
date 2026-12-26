@@ -60,7 +60,8 @@ import { spawnSync, spawn } from 'child_process'
 import { bundleComponent, cleanupBundle } from './bundle.js'
 import { lowerPriority } from './load.js'
 import { isMain as isMainModule }        from './is-main.js'
-import { renderAllSegments, planChunks, chunkJobs, currentRenderPlan, stopSignal, bakeTotal, createBakeProgress }  from './renderer.js'
+import { renderAllSegments, planChunks, chunkJobs, currentRenderPlan, stopSignal, workersLive, bakeTotal, createBakeProgress }  from './renderer.js'
+import { endOnStop } from './stop-signal.js'
 import { openSegmentCache, SEGMENT_CACHE_DIR } from './segment-cache.js'
 import { readMemoryPressure } from './memory.js'
 import { isChildKilled }              from './child-killed.js'
@@ -297,6 +298,7 @@ function designCanvasFor(resolution) {
 // ---------------------------------------------------------------------------
 
 if (isMain) {
+  endOnStop({ busy: workersLive })
   const argv = process.argv.slice(2)
 
   if (!argv.length || argv[0] === '--help') {
@@ -1465,7 +1467,7 @@ async function cinematicStillsMain(projectPath, opts = {}) {
     const ids = new Set(drawn.map((s) => s.id))
     const off = onCinematicFrame((f) => { if (ids.has(f.id)) timed.set(`${f.id}\n${f.frame}`, { frame: f.frame, ms: f.ms, peakBytes: f.peakBytes, gpuBytes: f.gpuBytes, gpuLimitBytes: f.gpuLimitBytes }) })
     const workDirs = []
-    let unmeasured = new Set() // the shots drawn at their own exposure because the one they name could not be measured
+    let unkept = new Set() // the shots the next export must draw again (renderAllSegments)
     try {
       log(`cinematic stills: ${todo.length} of ${wanted.length} frame(s) to draw, ${wanted.length - todo.length} kept; drawing ${todo.map((w) => `${w.t} s`).join(', ')}...`)
       // A shot drawn at another's exposure needs that shot's page too, to measure it from.
@@ -1475,7 +1477,7 @@ async function cinematicStillsMain(projectPath, opts = {}) {
         ...w.spec, frameFrom: w.frame, frameTo: w.frame + 1, cinematicTest: true, keepFrames: folderOf.get(w.spec).dir,
         outputPath: join(testDir, `test-${i}-${basename(w.spec.outputPath)}`),
       }))
-      unmeasured = new Set((await renderAllSegments(trimmed, { workers: 1, motionBlur })).filter((r) => r.unmeasured).map((r) => r.id))
+      unkept = new Set((await renderAllSegments(trimmed, { workers: 1, motionBlur })).filter((r) => r.unkept).map((r) => r.id))
     } finally {
       off()
       for (const dir of workDirs) { try { cleanupBundle(dir) } catch {} }
@@ -1488,7 +1490,7 @@ async function cinematicStillsMain(projectPath, opts = {}) {
         throw Object.assign(new Error(`The Cinematic still at ${w.t} s was not drawn (the renderer kept no frame ${w.frame} of ${w.spec.id}).`), { code: 'render_error' })
       }
       // Without its report a still is drawn again the next time (keptStill).
-      if (!unmeasured.has(w.spec.id)) keepStillMeta(dir, w.frame, info)
+      if (!unkept.has(w.spec.id)) keepStillMeta(dir, w.frame, info)
       report.set(idOf(w.spec, w.frame), info)
     }
   }
