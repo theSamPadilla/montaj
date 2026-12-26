@@ -80,11 +80,11 @@ def test_a_background_conversion_runs_below_the_steps_and_one_that_is_waited_for
     ("darwin", "x86_64", ["/usr/sbin/taskpolicy", "-b", "ffmpeg"], {}),         # niceness hardly counts on macOS
     ("darwin", "arm64", ["/usr/bin/nice", "-n", "19", "ffmpeg"], {}),
     ("linux", "x86_64", ["/usr/bin/nice", "-n", "19", "ffmpeg"], {}),
-    ("win32", "AMD64", ["ffmpeg"], {"creationflags": 0x4000}),                  # below normal, where the steps are normal
+    ("win32", "AMD64", ["ffmpeg"], {"creationflags": 0x40}),                    # idle: the steps are normal, an export below it
 ])
 def test_how_a_background_conversion_stays_below_the_steps(monkeypatch, system, chip, argv, kw):
     monkeypatch.setattr(sys, "platform", system)
     monkeypatch.setattr(platform, "machine", lambda: chip)
     monkeypatch.setattr(audio_conform, "_nice_bin", lambda: "/usr/bin/nice")
-    monkeypatch.setattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000, raising=False)
+    monkeypatch.setattr(subprocess, "IDLE_PRIORITY_CLASS", 0x40, raising=False)
     assert _behind_the_steps(["ffmpeg"]) == (argv, kw)
