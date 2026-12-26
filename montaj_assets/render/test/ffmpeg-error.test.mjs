@@ -1,9 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ffmpegErrorTail, describeFfmpegExit, assertInputsExist, fileInputsOf } from '../ffmpeg-error.js'
+import { isDiskFull } from '../disk-space.js'
 import { mixAudioIntoVideo } from '../mix-audio.js'
 import { encodeSegment } from '../encode-segment.js'
 
@@ -28,6 +29,22 @@ test('ffmpegErrorTail keeps the last line and drops the banner', () => {
 
 test('ffmpegErrorTail tolerates null', () => {
   assert.equal(ffmpegErrorTail(null), '')
+})
+
+// ffmpeg 9.0.1's own words on a full 24 MB volume; tests/test_disk_full.py reads them too.
+for (const encoder of ['libx264', 'libx265']) {
+  test(`ffmpegErrorTail keeps the reason in front of ${encoder}'s closing statistics`, () => {
+    const tail = ffmpegErrorTail(readFileSync(
+      new URL(`../../../tests/fixtures/ffmpeg_full_disk/${encoder}.txt`, import.meta.url), 'utf8'))
+    assert.ok(tail.includes('Error writing trailer: No space left on device'), tail)
+    assert.ok(!/Avg QP|Qavg/.test(tail), tail)
+    assert.ok(isDiskFull(new Error(`ffmpeg SDR derive failed:\n${tail}`)))
+  })
+}
+
+test('ffmpegErrorTail keeps an encoder\'s errors', () => {
+  const errors = '[libx264 @ 0x1] height not divisible by 2 (960x541)\nx265 [error]: unable to open encoder'
+  assert.equal(ffmpegErrorTail(errors), errors)
 })
 
 test('mixAudioIntoVideo: a failing mix carries ffmpeg\'s last line, not its banner', () => {

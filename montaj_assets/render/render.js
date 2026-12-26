@@ -987,8 +987,8 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
     log('intermediate files cleaned')
   }
 
-  // Read by serve (projects.py _note_unconverted): once such a clip has been
-  // converted after all, this export no longer shows the project as it is.
+  // Read by serve (projects.py _note_unconverted). Their colours are right all
+  // the same: the segment encoder converts a clip that comes as it is.
   if (unconverted.size) log(`exported unconverted: ${JSON.stringify([...unconverted])}`)
 
   // Step output convention: final path on stdout. --export both emits two files;
@@ -3092,7 +3092,7 @@ function normalizedMasterCache(out, src, projectColorSpace, tonemapped, { untagg
 // each of them spawned the same encode, to the same file.
 const normalizeInflight = new Map()
 
-/** The clips whose conform failed: this export shows them as they are. */
+/** The clips whose conform failed: this export was encoded from the originals. */
 export const unconverted = new Set()
 
 /** How long the conform's temporary output may stay the same size before it is called stalled: the conform's own limit

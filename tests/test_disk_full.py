@@ -839,6 +839,15 @@ FFMPEG_FULL = (
 )
 
 
+FULL_DISK_WORDS = Path(__file__).parent / "fixtures" / "ffmpeg_full_disk"    # ffmpeg 9.0.1's own, on a full 24 MB volume
+
+
+@pytest.mark.parametrize("encoder", ["libx264", "libx265"])
+def test_a_full_disk_is_recognised_behind_an_encoders_closing_statistics(encoder):
+    """x264 with B-frames, so any ordinary encode, prints 17 lines about its work after the error that ended it."""
+    assert disk_space.tool_reported_disk_full((FULL_DISK_WORDS / f"{encoder}.txt").read_text(encoding="utf-8"))
+
+
 def test_ffmpeg_real_full_disk_output_is_recognised():
     assert disk_space.tool_reported_disk_full(FFMPEG_FULL)
     from serve.disk_full import child_disk_full

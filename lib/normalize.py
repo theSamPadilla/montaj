@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(__file__))  # add lib/ so `from common` works
 from common import ffmpeg_error_tail, fail, require_file, progress, run, ffmpeg_bin, ffprobe_bin, ffmpeg_filter_path, ff_seconds, ff_path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))  # add repo root so `from lib.types.colorspace` works
+from lib import disk_space
 from lib.types.colorspace import (
     ALL_COLOR_SPACES,
     DEFAULT_COLOR_SPACE,
@@ -835,6 +836,9 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
         cmd, popen = priority(cmd) if priority else (cmd, {})
         r = run(cmd, timeout=timeout, check=False, done=written, with_us=True, **popen)
         if r.returncode != 0:
+            if disk_space.tool_reported_disk_full(r.stderr):
+                disk_space.remove_partial(tmp_path)     # first, so that the free space said is what a person finds
+                disk_space.print_and_exit(disk_space.DiskFull(free=disk_space.free_bytes(folder), path=folder))
             fail("encode_error", f"{label} failed:\n{ffmpeg_error_tail(r.stderr)}")
         os.replace(tmp_path, out_path)
     finally:
