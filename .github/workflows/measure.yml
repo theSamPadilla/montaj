@@ -1,0 +1,48 @@
+# Throwaway: what looking where an overlay draws costs, and what knowing it saves. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: true
+jobs:
+  measure:
+    name: '${{ matrix.os }}, ${{ matrix.scale }}x'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        scale: ['1', '2']
+        include:
+          - { os: macos-15-intel, scale: '1' }
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUNBUFFERED: '1'
+      MONTAJ_RENDER_SOFTWARE_3D: '1'
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: before, ref: 085ff8139496a2e8aab4675cd6f46d896d87e4f9 }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '22' }
+      - name: What a render needs
+        run: |
+          python _m/measure/tools.py before
+          for d in overlay-runtime render; do (cd before/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done
+      - name: Numbers
+        env: { SCALES: '${{ matrix.scale }}' }
+        run: |
+          "$MONTAJ_FFMPEG" -version | head -1
+          ENGINE=before/montaj_assets/render node _m/measure/look.mjs "$RUNNER_TEMP/w"
