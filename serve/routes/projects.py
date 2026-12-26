@@ -2164,7 +2164,7 @@ class _LookMigrationUnit:
         self.targets: list[tuple] = []
         self.job_id: str | None = None
         self.no_room = False              # not made because the disk had no room for it
-        self.wanted = False               # a step waits for it (`converted_for_a_step`)
+        self.wanted = False               # a step waits for it (`converted_for_a_step`, `convert_first`)
 
 
 # Pending units (FIFO) and the ones currently encoding. Together these are the
@@ -2180,8 +2180,8 @@ class _LookMigrationUnit:
 # starts once no preview is waiting, one at a time, and a preview that is asked
 # for while it runs is encoded beside it (`_look_migration_converting`): a short
 # clip added behind a long one is not left without a picture until the long
-# one is converted. A conversion that a step waits for (`converted_for_a_step`)
-# is the next one, and waits for no preview.
+# one is converted. A conversion that a step waits for (`converted_for_a_step`,
+# `convert_first`) is the next one, and waits for no preview.
 _look_migration_queue: list[_LookMigrationUnit] = []
 _look_migration_current: _LookMigrationUnit | None = None
 _look_migration_converting: _LookMigrationUnit | None = None
@@ -2340,6 +2340,15 @@ async def _look_migration_drain() -> None:
         if previewing is not None:
             previewing.cancel()
             _look_migration_current = None
+
+
+def convert_first(srcs: set[str]) -> None:
+    """Have the conversions of these clips that are queued done before those that nobody waits for."""
+    units = [unit for unit in _look_migration_queue if unit.kind == "normalize" and unit.src in srcs and not unit.wanted]
+    for unit in units:
+        unit.wanted = True
+    if units:
+        _look_migration_wake()
 
 
 async def converted_for_a_step(src: str, out: str, color_space: str, tell) -> str:
@@ -2980,19 +2989,22 @@ def _owes_conversions(project: dict) -> bool:
     return (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True or bool(_owed_clips(project))
 
 
-def _tracks_owe_conversions(project_json: str) -> bool:
-    """Whether a clip on the project's tracks still waits for the conversion that a package for another editor holds. An
-    HDR project's clips go into one as they came."""
+def _owed_on_the_tracks(project_json: str) -> set[str]:
+    """The files of the clips on the project's tracks that still wait for the conversion that a package for another
+    editor holds. An HDR project's clips go into one as they came."""
     from lib.types.colorspace import is_hdr
     try:
         project = json.loads(Path(project_json).read_text(encoding="utf-8"))
-        if is_hdr(_color_space_of(project)):
-            return False
-        owed = {item["src"] for item in _owed_clips(project)}
-        return (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True or any(
-            item.get("src") in owed for items in track_items(project) for item in items or [] if isinstance(item, dict))
+        space = _color_space_of(project)
+        if is_hdr(space):
+            return set()
+        every = (project.get("settings") or {}).get(BACKGROUND_NORMALIZE_KEY) is True
+        marked = {item["src"] for item in _owed_clips(project)}
+        items = [item for items in track_items(project) for item in items or [] if isinstance(item, dict) and isinstance(item.get("src"), str)]
+        return {item["src"] for item in items if item["src"] in marked
+                or (every and item.get("type") == "video" and _conversion_owed(item["src"], space))}
     except (OSError, ValueError):
-        return False
+        return set()
 
 
 def shown_in_recorded_colors(project_json: str) -> list[str]:

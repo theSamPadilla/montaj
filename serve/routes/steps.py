@@ -1060,17 +1060,18 @@ def _in_recorded_colors(name: str, body: dict) -> list[str]:
         return []
     clips = projects_routes.shown_in_recorded_colors(body["project"])
     names = ", ".join(clips[:3]) + (f" and {len(clips) - 3} more" if len(clips) > 3 else "")
-    return [f"Not converted yet, so shown in recorded HDR colors, paler than in the film: {names}."] if clips else []
+    return [f"These clips of the project aren't converted yet; wherever they appear, they look paler than in the film: {names}."] if clips else []
 
 
 async def _conversions_on_the_tracks(project_json: str, tell) -> None:
-    """Wait until the clips on a project's tracks are converted: the package for another editor holds the clips
-    themselves, and a finished conversion takes its clip's place there. One that failed, or finds no room on the disk,
-    isn't waited for."""
+    """Wait until the clips on a project's tracks are converted, before those that nobody waits for: the package for
+    another editor holds the clips themselves, and a finished conversion takes its clip's place there. One that failed,
+    or finds no room on the disk, isn't waited for."""
     from serve.routes import projects as projects_routes
 
     quiet = 0       # seconds with nothing under way: a file that is just done is written into the project in them
-    while quiet < 5 and await asyncio.to_thread(projects_routes._tracks_owe_conversions, project_json):
+    while quiet < 5 and (owed := await asyncio.to_thread(projects_routes._owed_on_the_tracks, project_json)):
+        projects_routes.convert_first(owed)
         tell("The project's clips are converted to its colors first.")
         quiet = 0 if projects_routes._background_normalize_pending(os.path.dirname(project_json)) else quiet + 1
         await asyncio.sleep(1)

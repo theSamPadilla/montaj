@@ -351,6 +351,30 @@ def test_previews_are_made_one_at_a_time(project, monkeypatch):
     assert most == 1 and made == srcs
 
 
+def test_a_queue_that_stops_ends_its_preview(project, monkeypatch):
+    begun, ended = [], []
+
+    async def preview(job_id, src, *, out, tonemap=None):
+        begun.append(src)
+        try:
+            await asyncio.sleep(60)
+        finally:
+            ended.append(src)
+
+    monkeypatch.setattr(steps_mod, "run_proxy_job", preview)
+    src, _ = _clip(project)
+
+    async def run():
+        projects_mod._look_migration_enqueue(projects_mod._LookMigrationUnit("proxy", src, src + ".preview", "sdr_bt709"))
+        await _until(lambda: begun)
+        projects_mod._look_migration_worker.cancel()
+        await asyncio.wait_for(_until(lambda: ended), 5)
+        assert projects_mod._look_migration_units() == []
+
+    _in_time(run())
+    assert begun == ended == [src]
+
+
 def test_a_converted_file_that_an_export_makes_ends_the_wait_in_the_queue(project, held):
     (src, out), (long, _) = _clip(project), _clip(project, "long.mov")
 
@@ -442,6 +466,44 @@ def test_a_package_holds_the_converted_clips(project, encodes, by):  # noqa: F81
     assert notes == ["The project's clips are converted to its colors first."]
 
 
+@pytest.mark.parametrize("step, first", [("export_editor", ["b", "phone"]), ("remove_bg", ["phone"])])
+@pytest.mark.parametrize("by", ["clip", "project"])
+def test_after_a_long_import_the_clips_in_the_film_are_the_next_ones(project, held, monkeypatch, by, step, first):
+    """For a package as for a cut-out: beside a preview that is being made, and before another project's clip and one of
+    their own project that is on no track, neither of which they wait for."""
+    previews = asyncio.Event()
+
+    async def preview(job_id, src, *, out, tonemap=None):
+        await previews.wait()
+        set_done(job_id, {"path": out, "skipped": False})
+
+    monkeypatch.setattr(steps_mod, "run_proxy_job", preview)
+    made = {name: _clip(project, f"{name}.mov") for name in ("a", "b", "phone", "elsewhere")}
+    clips = [{"id": name, "type": "video", "src": made[name][0], "start": 0, "end": 2} for name in ("a", "b", "phone")]
+    mark = {projects_mod.BACKGROUND_NORMALIZE_KEY: True}
+    doc = _write(project, mark if by == "project" else {}, clips[1:],
+                 [{**clip, "id": f"source-{clip['id']}", **(mark if by == "clip" else {})} for clip in clips])
+    elsewhere = made["elsewhere"][0]
+
+    async def run():
+        for unit in (projects_mod._LookMigrationUnit("proxy", elsewhere, elsewhere + ".preview", "sdr_bt709"), _in_the_background(elsewhere)):
+            projects_mod._look_migration_enqueue(unit)
+        await projects_mod._ensure_background_normalize(PID, project, doc)
+        await asyncio.sleep(0.1)
+        assert held.begun == []
+        asked = asyncio.create_task(_polled(step, {"project": PID, "editor": "premiere"} if step == "export_editor" else {"input": made["phone"][0]}))
+        await asyncio.wait_for(_until(lambda: held.begun), 10)
+        held.go.set()
+        job, _ = await asked
+        assert held.begun == [(name, "as the steps") for name in first]
+        previews.set()
+        await _until(lambda: projects_mod._look_migration_worker is None)
+        return job["result"]["read"]
+
+    assert _in_time(run()) == [made[name][1] for name in first]
+    assert held.begun[len(first):] == [(name, "behind them") for name in ("elsewhere", "a", "b") if name not in first]
+
+
 def test_a_package_does_not_wait_for_a_conversion_nobody_makes(project, encodes):  # noqa: F811
     """One that failed, or finds no room on the disk. Nor for a clip on no track, nor in an HDR project, whose package
     holds the clips as they came."""
@@ -477,9 +539,9 @@ def test_a_look_at_the_film_names_the_clips_it_shows_in_recorded_colors(project,
              for i, n in enumerate(["phone.mov", "screen.mp4", "phone.mov", "ten bits.mp4", "b.mov", "c.mov", "d.mov"])]
     mark = {projects_mod.BACKGROUND_NORMALIZE_KEY: True}
     _write(project, {}, [{**clip, **mark} for clip in clips])
-    assert _noted(name, body) == "Not converted yet, so shown in recorded HDR colors, paler than in the film: phone.mov, b.mov, c.mov and 1 more."
+    assert _noted(name, body) == "These clips of the project aren't converted yet; wherever they appear, they look paler than in the film: phone.mov, b.mov, c.mov and 1 more."
     _write(project, mark, [{**clips[0], "src": _clip(project, "new.mov")[0]}, clips[1]])
-    assert _noted(name, body) == "Not converted yet, so shown in recorded HDR colors, paler than in the film: new.mov."
+    assert _noted(name, body) == "These clips of the project aren't converted yet; wherever they appear, they look paler than in the film: new.mov."
     _write(project, {}, [{**clips[0], "src": _clip(project)[1]}, {**clips[4], **mark, "type": "audio"}])
     assert _noted(name, body) is None
     _write(project, {"colorSpace": "hdr_hlg", **mark}, clips)
