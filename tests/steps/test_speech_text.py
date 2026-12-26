@@ -33,7 +33,7 @@ def test_writes_the_file_and_returns_the_golden_text(tmp_path):
     out = run(d)
     assert out["path"] == str(d / "speech-text.md")
     assert out["text"] == GOLDEN.read_text(encoding="utf-8")
-    assert (d / "speech-text.md").read_text(encoding="utf-8") == out["text"]
+    assert (d / "speech-text.md").read_bytes() == out["text"].encode("utf-8")
 
 
 def test_summary_fields(tmp_path):

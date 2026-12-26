@@ -13,7 +13,8 @@ agent's labels in a sidecar beside the file, and draw one sheet with a tile per 
   KEEP_LABEL_S); `label` sets them by number and an empty string removes one.
 - A clip in another color space is converted behind the project, and serve moves the clip onto the converted file when
   that is done, which can be minutes after it was labelled (lib/converted.py). It is the same recording with the same
-  times, so both files have ONE list, beside the source, stamped with the source.
+  times, so both files have ONE list, beside the source. What is found or labelled on the converted clip is also kept
+  under that clip's own name, where it still holds when the source is gone or was replaced.
 - `project_shots`: every source and timeline video of a project whose file has a sidecar, by its id.
 """
 import json
@@ -135,9 +136,14 @@ def _stamp(path):
 
 
 def _source_of(path):
-    """The file whose list the one at `path` shares: the source of a converted clip. Any other file is its own."""
+    """The file whose list the one at `path` shares: the source of a converted clip. Any other file is its own, and so is
+    a converted clip older than its source: that one was replaced since (serve and the export go by the same rule)."""
     source = original_of(path)
-    return source if is_as_long(path, source) else path
+    try:
+        shares = os.path.getmtime(path) >= os.path.getmtime(source) and is_as_long(path, source)
+    except OSError:
+        shares = False
+    return source if shares else path
 
 
 def _read(path, any_version):
@@ -174,7 +180,11 @@ def read_sidecar(path, any_version=False):
 
 
 def write_sidecar(path, shots):
-    path = _source_of(path)
+    for p in dict.fromkeys((path, _source_of(path))):       # a converted clip's source last: `read_sidecar` takes the later
+        _write(p, shots)
+
+
+def _write(path, shots):
     size, mtime = _stamp(path)
     doc = {"version": VERSION, "source": os.path.basename(path), "size": size, "mtime": mtime, "shots": shots}
     target = sidecar_path(path)

@@ -211,7 +211,8 @@ def test_shots_and_labels_given_before_a_conversion_ended_are_the_converted_clip
     step = [sys.executable, str(ROOT / "steps" / "media" / "shots.py"), "--project", str(pj), "--clip", "clip-9"]
     subprocess.run(step + ["--labels", '{"3": "end"}'], check=True, capture_output=True)
     assert _labels(converted) == _labels(str(clip)) == [None, "box", "end"]
-    assert sorted(p.name for p in clip.parent.glob("*.shots.json")) == ["demo.shots.json"], "one recording, one list"
+    sh.label(str(clip), {"2": ""})
+    assert _labels(converted) == _labels(str(clip)) == [None, None, "end"], "one recording, one list"
 
 
 def test_a_list_an_earlier_version_wrote_for_the_converted_clip_counts(clip, converted):
@@ -252,6 +253,8 @@ def test_a_list_is_never_taken_from_another_recording(clip, converted, other):
         make_clip(clip.with_name("demo.mov"))
     else:
         make_clip(clip, (("white", 2.0, False), ("0x707070", 9.0, True)))
+        earlier = os.path.getmtime(converted) - 5       # off a camera, with the time it was filmed at
+        os.utime(clip, (earlier, earlier))
     sh.shots_for(str(clip))
     sh.label(str(clip), {"1": "white"})
     assert sh.read_sidecar(converted) is None
@@ -259,6 +262,44 @@ def test_a_list_is_never_taken_from_another_recording(clip, converted, other):
     sh.label(converted, {"2": "box"})
     assert _labels(converted) == [None, "box", None]
     assert _labels(str(clip))[0] == "white" and "box" not in _labels(str(clip))
+
+
+@pytest.mark.parametrize("source", ["gone", "a new date"])
+def test_labels_given_after_a_conversion_outlive_its_source(clip, converted, monkeypatch, source):
+    sh.shots_for(converted)
+    sh.label(converted, {"1": "hands on the wheel", "2": "box"})
+    if source == "gone":
+        clip.unlink()
+    else:
+        later = os.path.getmtime(converted) + 5
+        os.utime(clip, (later, later))
+    monkeypatch.setattr(sh, "frame_scores", lambda *a, **k: pytest.fail("scanned again"))
+    assert [s.get("label") for s in sh.shots_for(converted)["shots"]] == ["hands on the wheel", "box", None]
+    sh.label(converted, {"1": "", "3": "end"})
+    assert _labels(converted) == [None, "box", "end"]
+
+
+def test_a_retake_as_long_as_the_recording_it_replaces_shares_nothing_with_it(clip, converted):
+    sh.shots_for(converted)
+    sh.label(converted, {"2": "the old take"})
+    make_clip(clip, (("0x707070", 3.5, True), ("white", 3.5, False)))
+    later = os.path.getmtime(converted) + 5
+    os.utime(clip, (later, later))
+    assert sh.read_sidecar(str(clip)) is None
+    assert len(sh.shots_for(str(clip))["shots"]) == 2
+    sh.label(str(clip), {"1": "the retake"})
+    assert _labels(converted) == [None, "the old take", None]
+    sh.label(converted, {"3": "its end"})
+    assert _labels(str(clip)) == ["the retake", None]
+
+
+def test_an_older_detections_labels_carry_over(clip):
+    sh.shots_for(str(clip))
+    sh.label(str(clip), {"2": "box"})
+    path = Path(sh.sidecar_path(str(clip)))
+    path.write_text(json.dumps({**json.loads(path.read_text()), "version": sh.VERSION - 1}))
+    assert sh.read_sidecar(str(clip)) is None
+    assert [s.get("label") for s in sh.shots_for(str(clip))["shots"]] == [None, "box", None]
 
 
 def test_a_converted_clip_without_a_list_costs_no_probe(tmp_path, clip, converted, monkeypatch):
