@@ -59,6 +59,7 @@ const SETUP = `
 /**
  * Runs `script` after SETUP in a temp folder of its own; how it ended, what it said, and the profile folders still there.
  * A browser it leaves behind on purpose it names in `runsOn`: that one is ended here, and `runsOn` says whether it was still there.
+ * On Windows it never is: with a process that ends, Windows ends what that one had started.
  */
 async function run(script) {
   const temp = realpathSync(mkdtempSync(join(tmpdir(), 'montaj-failed-start-')))
@@ -139,7 +140,7 @@ for (const [what, toldToEnd, why] of [['refuses to end', `throw new Error('acces
       await worker.browser.close()
       say({ runsOn: browsers[0].process.pid })
     `)
-    assert.deepEqual({ code, said }, { code: 0, said: [{ runsOn: true }] }, err)
+    assert.deepEqual({ code, said }, { code: 0, said: [{ runsOn: process.platform !== 'win32' }] }, err)
     assert.match(err, new RegExp(`^\\[montaj render\\] a browser that did not start could not be ended either and is left behind \\(process \\d+\\): ${why}$`, 'm'))
   })
 }
