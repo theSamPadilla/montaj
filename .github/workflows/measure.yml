@@ -1,0 +1,46 @@
+# Throwaway: the colours of a cut-out made before its clip's conversion has ended. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  MONTAJ_HEADLESS: '1'
+  MONTAJ_PYTHON: python
+  RELEASED: 9a8aa6e1685f0795a09b9cc2747e94f35f3a0759
+  NOW: 0c1c63a41630d5ecaf6142b4982f4769f1441e67
+  KEEP: ${{ github.workspace }}/_keep
+jobs:
+  cutout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: released, ref: '${{ env.RELEASED }}' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: now, ref: '${{ env.NOW }}' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '24' }
+      - name: Dependencies
+        run: |
+          pip install -q -e "now[test,rvm]" "numpy>=1.24"
+          pip uninstall -q -y montaj
+          python _m/measure/tools.py now
+          (cd now && python -c "import sys; sys.path.insert(0,'lib'); import models, rvm_model; models.ensure_model('rvm', rvm_model.FILENAME, rvm_model.URL, rvm_model.SHA256)")
+          for t in released now; do for d in overlay-runtime render; do (cd $t/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done; done
+          sudo ln -s /bin/true /usr/local/bin/whisper-cli
+      - name: Cut-outs
+        run: python _m/measure/cutout.py released now
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: keep, path: _keep, if-no-files-found: ignore, retention-days: 5 }
