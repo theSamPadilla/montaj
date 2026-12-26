@@ -125,8 +125,9 @@ async def lifespan(app: FastAPI):
         await stall_task
     # A running yt-dlp (PL28) is in its own process group, so a kill of serve
     # does not take it along: kill it here. Its project resumes on open.
-    from serve.routes.projects import kill_source_downloads
+    from serve.routes.projects import kill_cinematic_drafts, kill_source_downloads
     kill_source_downloads()
+    kill_cinematic_drafts()
     from serve.audio_conform import shutdown as shutdown_audio_conform
     shutdown_audio_conform()
     from serve.mix_loudness import shutdown as shutdown_mix_loudness
