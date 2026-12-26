@@ -53,6 +53,19 @@ def _find_step(script: str) -> Path:
     raise FileNotFoundError(f"Step script not found: {script}")
 
 
+if sys.platform == "win32":
+    _setenv = pytest.MonkeyPatch.setenv
+
+    def _setenv_and_profile(self, name, value, prepend=None):
+        """A test that gives the code a home of its own sets HOME. Windows reads USERPROFILE for it, so without this
+        such a test read and wrote the ~/.montaj of whoever ran it."""
+        _setenv(self, name, value, prepend)
+        if name == "HOME":
+            _setenv(self, "USERPROFILE", value, prepend)
+
+    pytest.MonkeyPatch.setenv = _setenv_and_profile
+
+
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 def run_step(script: str, *args) -> subprocess.CompletedProcess:
