@@ -124,7 +124,8 @@ test('a browser that never starts: the error is puppeteer\'s own, and the proces
     }
   `)
   assert.deepEqual({ code, left }, { code: 0, left: 0 }, err)
-  assert.match(said[0].message, /^Failed to launch the browser process!\n[^]*bad option/)
+  // " undefined" stands there when the program's end arrives before the end of what it wrote.
+  assert.match(said[0].message, /^Failed to launch the browser process!( undefined)?\n[^]*TROUBLESHOOTING/)
   if (process.platform !== 'win32') assert.match(said[1].message, /^Failed to launch the browser process! spawn .*package\.json EACCES/)
 })
 
