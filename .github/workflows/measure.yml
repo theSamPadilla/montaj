@@ -1,0 +1,41 @@
+# Throwaway: how long a converted clip without sound gets. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+jobs:
+  silent:
+    name: silent ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15-intel, macos-15]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: before, ref: c2b8386e01e4efd6c744f227dcf111d203c4c21a }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - name: Dependencies
+        run: |
+          pip install -q -e "before[test]" "numpy>=1.24"
+          pip uninstall -q -y montaj
+          python _m/measure/tools.py before
+      - name: Quiet
+        run: python _m/measure/silent.py before 40 0
+      - name: Busy
+        run: python _m/measure/silent.py before 60 8
