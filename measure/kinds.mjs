@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import os from 'node:os'
 
-const ENGINES = { old: resolve(process.argv[2]), new: resolve(process.argv[3]) }, W = resolve(process.argv[4]), ONLY = process.argv[5]?.split(',').filter(Boolean)
+const ENGINES = { old: resolve(process.argv[2]), new: resolve(process.argv[3]) }, W = resolve(process.argv[4]), ONLY = (process.argv[5] ?? '').split(',').filter(Boolean)
 const HOOK = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'hook.mjs')).href, FF = process.env.MONTAJ_FFMPEG
 const say = (...a) => console.log('RESULT', a.join(' | '))
 mkdirSync(W, { recursive: true })
@@ -101,10 +101,11 @@ const KINDS = {
 const packets = (f, map) => ff(['-i', f, ...(map ? ['-map', map] : []), '-c', 'copy', '-f', 'framemd5', '-']).split('\n').filter((l) => l && !l.startsWith('#software')).join('\n')
 const walk = (d) => (existsSync(d) ? readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : [join(d, e.name)])) : [])
 
-let bad = 0
+let bad = 0, ran = 0, laidOn = 0, cutOf = 0
 say('machine', process.platform, process.arch, `${os.cpus().length} processors ${os.cpus()[0]?.model.trim()}`, `node ${process.version}`)
 for (const [name, [size, fps, space, seconds, tracks, more]] of Object.entries(KINDS)) {
-  if (ONLY && !ONLY.some((o) => name.includes(o))) continue
+  if (ONLY.length && !ONLY.some((o) => name.includes(o))) continue
+  ran++
   const got = {}, n = more.clips
   for (const which of ['old', 'new']) {
     const dir = join(W, `k-${which}`), engine = join(ENGINES[which], 'montaj_assets', 'render')
@@ -144,11 +145,12 @@ for (const [name, [size, fps, space, seconds, tracks, more]] of Object.entries(K
   }
   const eq = (p, r) => { const keys = [...new Set([...Object.keys(p), ...Object.keys(r)])]; return `${keys.filter((k) => p[k] !== undefined && p[k] === r[k]).length} of ${keys.length}` }
   const shapes = [...new Set(Object.values(b.encodes).flatMap((e) => e.graph.match(/\[ovfmt\d+\]crop=[\d:]+/g) ?? []))].map((s) => s.replace(/.*crop=/, ''))
+  laidOn += laid; cutOf += cut
   if (wrong.length || same !== frames || (!frames && Object.keys(a.encodes).length)) bad++
   const chunks = (b.log.match(/chunk \d+\/(\d+) \(/g) ?? []).length, sliced = /slice \d+\/(\d+)/.exec(b.log)?.[1]
   say(name, `frames before the encoder: ${same} of ${frames} the same, in ${names.length} encodes`, `overlays laid on ${laid}, cut ${cut}`, `captures the same ${eq(a.captures, b.captures)}`, `films the same ${eq(a.films, b.films)}`, `${a.took.toFixed(0)} and ${b.took.toFixed(0)} s${sliced ? `, ${sliced} slices` : ''}${more.chunk ? `, ${chunks} chunk lines` : ''}`, `cuts ${shapes.slice(0, 5).join(' ')}`)
   for (const w of wrong.slice(0, 6)) say('BAD', name, w)
   for (const l of b.log.split('\n').filter((l) => /captured again|one frame to a picture/.test(l)).slice(0, 3)) say('log', l.slice(0, 260))
 }
-say(`${bad} kinds not the same`)
-process.exit(bad ? 1 : 0)
+say(`${ran} kinds, ${bad} not the same`, `overlays laid on ${laidOn}, cut ${cutOf}`)
+process.exit(bad || !ran ? 1 : 0)

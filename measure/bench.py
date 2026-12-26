@@ -5,6 +5,8 @@
   many=<n>                         n short overlays
   long=<seconds>                   a long caption track, on a small canvas
   stop                             an export stopped while it captures, and while it encodes: how soon is everything gone?
+  kill                             the ffmpeg of a capture is killed half-way (Linux)
+  odd                              an ffmpeg without the filter, and one that has it and says nothing (Linux)
 Everything is made up: a test pattern, a tone, filler words. Lines that start with RESULT are the ones to read."""
 import json, os, platform, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time
 
@@ -186,6 +188,53 @@ def stop():
             shutil.rmtree(e.d, ignore_errors=True)
 
 
+def kill():
+    for tree in ("before", "after"):
+        e, hit = Export(tree, "SDR", 6, four(6), captions=False, clips=2), None
+        while hit is None and e.s.p.poll() is None:
+            for pid in e.s.pids():
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        if b"image2pipe" in f.read():
+                            hit = pid
+                except OSError:
+                    pass
+            time.sleep(0.01)
+        time.sleep(0.4)
+        t = time.monotonic()
+        os.kill(hit, signal.SIGKILL)
+        e.s.p.wait(300)
+        [x.join() for x in e.th]
+        gone, end = time.monotonic() - t, e.s.finish()
+        say(f"RESULT an ffmpeg of the capture is killed | {tree} | exit {e.s.p.returncode} after {gone:.1f} s | left running {end['left']} | {''.join(e.log).strip().splitlines()[-1][:400]}")
+        shutil.rmtree(e.d, ignore_errors=True)
+
+
+def odd():
+    real, films = os.environ["MONTAJ_FFMPEG"], {}
+    ways = {"as it is": None,
+            "an ffmpeg without the filter": f"""#!/bin/sh
+for a in "$@"; do case "$a" in *bbox*) echo "[AVFilterGraph @ 0x1] No such filter: 'bbox'" >&2; exit 8;; esac; done
+exec {real} "$@"
+""",
+            "an ffmpeg that says nothing about it": f"""#!/bin/bash
+case "$*" in *bbox*) exec {real} "$@" 2> >(grep -v --line-buffered bbox >&2);; esac
+exec {real} "$@"
+"""}
+    for tree in ("before", "after"):
+        for what, text in ways.items():
+            if text:
+                with open(f"{WORK}/ffmpeg", "w") as f:
+                    f.write(text)
+                os.chmod(f"{WORK}/ffmpeg", 0o755)
+                os.environ["MONTAJ_FFMPEG"] = f"{WORK}/ffmpeg"
+            r = Export(tree, "SDR", 6, four(6), clips=2).wait()
+            os.environ["MONTAJ_FFMPEG"] = real
+            films[tree, what] = r["film"]
+            again = [x for x in r["log"].splitlines() if "captured again" in x]
+            say(f"RESULT {what} | {tree} | processor s {r['cpu']:.1f}, encode {r['encode']:.1f} | against the unchanged one as it is: {differ(films['before', 'as it is'], r['film'])} | lines about it {len(again)} {again[:1]}")
+
+
 os.makedirs(WORK, exist_ok=True)
 if os.name == "nt":   # a job there runs below normal, and what it starts would too
     import psutil
@@ -207,6 +256,6 @@ for part in sys.argv[3:]:
         rounds(f"{n} short overlays", 1, lambda tree: Export(tree, "SDR", n * 0.2, [dict(id=f"o{i}", src="dot", props=dict(x=40 + (i * 137) % 900, y=60 + (i * 211) % 1700), start=i * 0.2, end=i * 0.2 + 0.4 - 0.2 * (i % 2)) for i in range(n - 1)], captions=False))
     elif name == "long":
         rounds(f"{spec} s of captions, 540x960", 1, lambda tree: Export(tree, "SDR", int(spec), [], size=(540, 960), clips=40))
-    elif name == "stop":
-        stop()
+    elif name in ("stop", "kill", "odd"):
+        globals()[name]()
 say("load", load())

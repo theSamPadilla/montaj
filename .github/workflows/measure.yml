@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 env:
   BEFORE: 085ff8139496a2e8aab4675cd6f46d896d87e4f9
-  AFTER: e38d50d5b32d11e87fa35cb3c24996c0225d2042
+  AFTER: 9fb2f8ab09fe0ada2fa323f6bb5bb7845e59cb4b
 jobs:
   kinds:
     name: 'kinds ${{ matrix.os }}'
@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     defaults:
       run:
         shell: bash
