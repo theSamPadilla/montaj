@@ -137,10 +137,12 @@ def _stamp(path):
 
 def _source_of(path):
     """The file whose list the one at `path` shares: the source of a converted clip. Any other file is its own, and so is
-    a converted clip older than its source: that one was replaced since (serve and the export go by the same rule)."""
+    a converted clip older than its source: that one was replaced since (serve and the export go by the same rule),
+    unless this very source has a list older still: a camera's clock can run ahead."""
     source = original_of(path)
     try:
-        shares = os.path.getmtime(path) >= os.path.getmtime(source) and is_as_long(path, source)
+        made, known = os.path.getmtime(path), _read(source, True)
+        shares = (made >= os.path.getmtime(source) or known and known[0] <= made) and is_as_long(path, source)
     except OSError:
         shares = False
     return source if shares else path
