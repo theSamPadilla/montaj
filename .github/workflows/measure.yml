@@ -1,0 +1,63 @@
+# Throwaway: a placed text in the export beside the one in the window's preview. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  MONTAJ_HEADLESS: '1'
+  MONTAJ_PYTHON: python
+  MONTAJ_RENDER_SOFTWARE_3D: '1'
+  BEFORE: 0c1c63a41630d5ecaf6142b4982f4769f1441e67
+  AFTER: 58f12bfd7bf8df893f6918f2122b4e2aa0831199
+jobs:
+  preview:
+    name: preview ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      KEEP: ${{ github.workspace }}/_keep
+    steps:
+      - run: git config --global core.autocrlf false && git config --global user.name t && git config --global user.email t@local
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: before, ref: '${{ env.BEFORE }}' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: after, ref: '${{ env.AFTER }}' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '24' }
+      - name: Dependencies
+        run: |
+          pip install -q -e "after[test]" "numpy>=1.24"
+          pip uninstall -q -y montaj
+          python _m/measure/tools.py after
+          for t in before after; do for d in overlay-runtime render; do (cd $t/montaj_assets/$d && npm ci --no-audit --no-fund --loglevel=error); done; done
+          (cd after/montaj_assets/editor && npm install --no-audit --no-fund --loglevel=error --no-save)
+          (cd after/montaj_assets/ui && npm ci --no-audit --no-fund --loglevel=error && npx vite build | tail -3)
+      - name: The tools on the path
+        run: python -c "import os; open(os.environ['GITHUB_PATH'], 'a').write(os.path.dirname(os.environ['MONTAJ_FFMPEG']) + chr(10))"
+      - name: The preview beside the export
+        run: python _m/measure/preview.py before after
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: keep-${{ matrix.os }}
+          path: _keep
+          if-no-files-found: ignore
+          retention-days: 5
