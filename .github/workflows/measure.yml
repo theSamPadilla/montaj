@@ -15,7 +15,7 @@ env:
   MONTAJ_PYTHON: python
   MONTAJ_RENDER_SOFTWARE_3D: '1'
   BEFORE: c2b8386e01e4efd6c744f227dcf111d203c4c21a
-  AFTER: e9003b22e9ea9d63a8769c60e5dbca8dc9e9f777
+  AFTER: 78e71029c60f466cc7dc9a9026100c249476ba95
 jobs:
   again:
     name: ${{ matrix.part }} ${{ matrix.os }}
