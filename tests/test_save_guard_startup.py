@@ -158,15 +158,17 @@ def test_a_spawned_child_of_serve_never_sees_the_secret(tmp_path):
     )
     env = {k: v for k, v in os.environ.items() if not k.startswith("MONTAJ_")}
     env.update({"MONTAJ_ENGINE_GUARD": "1", "MONTAJ_SHELL_SECRET_STDIN": "1", "PYTHONPATH": root})
-    out = subprocess.run([sys.executable, "-c", serve_code], input=SECRET + "\nleftover from the shell\n",
-                         capture_output=True, text=True, env=env, cwd=root, timeout=60)
+    # As bytes: text would go out on Windows with two characters at the line's end, which the shell never sends.
+    out = subprocess.run([sys.executable, "-c", serve_code], input=(SECRET + "\nleftover from the shell\n").encode(),
+                         capture_output=True, env=env, cwd=root, timeout=60)
     assert out.returncode == 0, out.stderr
-    first, second = out.stdout.splitlines()[:2]
+    printed = out.stdout.decode()
+    first, second = printed.splitlines()[:2]
     assert first == "on"
     stdin_seen, child_env = _json.loads(second)
     assert stdin_seen == ""
     assert "MONTAJ_SHELL_SECRET" not in child_env and "MONTAJ_SHELL_SECRET_STDIN" not in child_env
-    assert SECRET not in out.stdout
+    assert SECRET not in printed
 
 
 def test_info_reports_engine_guard_only_when_effectively_on(monkeypatch, guard_state):
