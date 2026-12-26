@@ -85,7 +85,7 @@ import { requireValidKey, detectFromTransfer, smartDetect, isHdr, specFor, DEFAU
 import { persistColorSpace }              from './persist-colour-space.js'
 import { pMap }                           from './p-map.js'
 import { visibleVideoItems, effectiveColorSpace } from './visible-video.js'
-import { fileHasAudio, probeVideoGeometry } from './encode-segment.js'
+import { fileHasAudio, probeVideoGeometry, hasZscale, hasLut3d } from './encode-segment.js'
 import { probeColorTransfer, probeColorMatrix } from './derive-sdr.js'
 import { sdrLayerFor, gradeKeyFor, probeMedia, defaultDeps, originOf } from './sdr-layer.js'
 import { sourceWindow, transitionPairs, isOpaqueCover, opaqueReplacesPicture, trackLayerPositions, isPlainComposite } from '@bycrux/timeline-core'
@@ -748,6 +748,7 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
   // 3D36: each cinematic spec gets its host's cache key now, before any chunk is planned (no host fails here).
   try { await stampCinematic(segmentSpecs) } catch (e) { fail(e.code || 'render_error', e.message) }
   const { imageItems, videoItems } = collectAllItems(projectJson)
+  const background = backgroundClips(projectJson, projectDir, segDir)
 
   // Every http(s) URL an overlay's props name, fetched once, now, by Node: the
   // pages are served from this cache and reach nothing themselves (PV54,
@@ -802,7 +803,7 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
   {
     const disk = planDisk({
       projectJson, pristineProject, settings, workers, motionBlur, segmentSpecs, videoItems, imageItems, captureScale,
-      renderWidth, renderHeight, projectColorSpace, exportPlan, workspaceDir, segDir, renderDir,
+      renderWidth, renderHeight, projectColorSpace, exportPlan, workspaceDir, segDir, renderDir, background,
     })
     diskRun = { tmpDir: tmpdir(), projectDir: renderDir, estimate: disk.estimate, scratch: disk.scratch }
     const at = { tmpDir: diskRun.tmpDir, projectDir: diskRun.projectDir, reclaimBytes: disk.reclaimBytes }
@@ -838,7 +839,7 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
   //     an HDR project, which composes no HDR master; the SDR pass (7b) prepares
   //     its own items instead.
   if (exportPlan.composePath) {
-    await prepareVideoItems(videoItems, () => projectColorSpace, { settings, workspaceDir, transferCache })
+    await prepareVideoItems(videoItems, () => projectColorSpace, { settings, workspaceDir, transferCache, background })
   }
 
   // 5. Bundle + render all overlay and caption segments
@@ -883,7 +884,7 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
     await renderInSlices({
       projectJson, pristineProject, settings, fps, workers, motionBlur, segmentSpecs, imageItems, videoItems,
       renderWidth, renderHeight, captureScale, projectColorSpace, exportPlan, workspaceDir, segDir, sdrCurve, slicing,
-      masterGainDb, segmentCache, swapUsedAtStart, estimateRates,
+      masterGainDb, segmentCache, swapUsedAtStart, estimateRates, background,
     })
   } else {
     log(slicingLine(slicing))
@@ -947,7 +948,7 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
       // keys off that phase name, and serve keeps it once reached, through this
       // pass's own compose lines. Keep this substring in sync if you reword.
       log(`deriving SDR rendition → ${basename(exportPlan.derivePath)} (per layer)...`)
-      const sdr = await prepareSdrPass(pristineProject, { projectColorSpace, workspaceDir })
+      const sdr = await prepareSdrPass(pristineProject, { projectColorSpace, workspaceDir, background })
       // One size for both files: the HDR pass's, when there is one.
       const [sdrWidth, sdrHeight] = outputDims ?? outputSize(settings, sdr.videoItems, renderWidth, renderHeight)
       // The overlay captures the SDR pass composites are the ones above, as they
@@ -1011,7 +1012,7 @@ async function main(projectPath, { out, workers, clean, exportMode = 'auto', sdr
 async function renderInSlices({
   projectJson, pristineProject, settings, fps, workers, motionBlur, segmentSpecs, imageItems, videoItems,
   renderWidth, renderHeight, captureScale, projectColorSpace, exportPlan, workspaceDir, segDir, sdrCurve, slicing,
-  masterGainDb = null, segmentCache = null, swapUsedAtStart = null, estimateRates = null,
+  masterGainDb = null, segmentCache = null, swapUsedAtStart = null, estimateRates = null, background = null,
 }) {
   const descriptors = plannedDescriptors(segmentSpecs)
   const passes = []
@@ -1028,7 +1029,7 @@ async function renderInSlices({
     })
   }
   if (exportPlan.derivePath) {
-    const sdr = await prepareSdrPass(pristineProject, { projectColorSpace, workspaceDir })
+    const sdr = await prepareSdrPass(pristineProject, { projectColorSpace, workspaceDir, background })
     const [sdrWidth, sdrHeight] = outputDims ?? outputSize(settings, sdr.videoItems, renderWidth, renderHeight)
     passes.push({
       kind: 'sdr',
@@ -1192,7 +1193,7 @@ function resolvePictureColorSpace(projectJson, settings, videoItems) {
 async function estimateMain(projectPath, { out = null, workers = null, exportMode = 'auto', overrides = null } = {}) {
   const {
     projectJson, pristineProject, settings, fps, motionBlur,
-    renderWidth, renderHeight, workspaceDir, renderDir, segDir, outputPath,
+    renderWidth, renderHeight, projectDir, workspaceDir, renderDir, segDir, outputPath,
   } = loadRenderProject(projectPath, { out, overrides })
 
   let estimate, reclaimBytes, memory = null
@@ -1213,6 +1214,7 @@ async function estimateMain(projectPath, { out = null, workers = null, exportMod
   const disk = planDisk({
     projectJson, pristineProject, settings, workers, motionBlur, segmentSpecs, videoItems, imageItems, captureScale,
     renderWidth, renderHeight, projectColorSpace, exportPlan, workspaceDir, segDir, renderDir,
+    background: backgroundClips(projectJson, projectDir, segDir),
   })
   estimate = disk.estimate
   reclaimBytes = disk.reclaimBytes
@@ -1540,6 +1542,7 @@ function estimateMemory(m) {
 function planDisk({
   projectJson, pristineProject, settings, workers, motionBlur, segmentSpecs, videoItems, imageItems = [], captureScale,
   renderWidth, renderHeight, projectColorSpace, exportPlan, workspaceDir, segDir, renderDir = dirname(segDir),
+  background = null,
 }) {
   const plan = planChunks(segmentSpecs, { workers, motionBlur })
   const writes = { masters: new Map(), copies: new Map(), cutouts: new Map() }
@@ -1548,11 +1551,11 @@ function planDisk({
   }
   try {
     if (exportPlan.composePath) {
-      add(planVideoItemWrites(videoItems, () => projectColorSpace, { settings, workspaceDir }))
+      add(planVideoItemWrites(videoItems, () => projectColorSpace, { settings, workspaceDir, background }))
     }
     if (exportPlan.derivePath) {
       const sdr = planSdrPass(pristineProject, { projectColorSpace })
-      add(planVideoItemWrites(sdr.toPrepare, sdr.targetFor, { settings: sdr.project.settings, workspaceDir }))
+      add(planVideoItemWrites(sdr.toPrepare, sdr.targetFor, { settings: sdr.project.settings, workspaceDir, background }))
     }
   } catch (err) {
     log(`disk estimate: could not plan the source files this render writes (${err.message}); counting none`)
@@ -1658,8 +1661,8 @@ function planSlicing({
 /**
  * What prepareVideoItems (steps 3 to 4) would WRITE for these items, deciding
  * exactly as it does and writing nothing (§213):
- *   - 3, normalize: an item normalize skips (a cutout, a lazy cache) writes
- *     nothing; nor does one whose master is already built and fresh
+ *   - 3, normalize: an item normalize skips (a cutout, a lazy cache, a clip
+ *     read directly) writes nothing; nor does one whose master is already built and fresh
  *     (normalizedMasterCache, the render's own test), or whose source already
  *     conforms (isConformant, a twin of lib/normalize.py's is_normalized).
  *     Anything else is a master of the WHOLE source, at the target space.
@@ -1670,10 +1673,11 @@ function planSlicing({
  * Returns `{ masters, copies, cutouts }`, each keyed by `path`, sized for
  * estimateRenderDisk. Reads files and probes sources only.
  */
-function planVideoItemWrites(videoItems, targetFor, { settings, workspaceDir }) {
+function planVideoItemWrites(videoItems, targetFor, { settings, workspaceDir, background = null }) {
   const masters = [], copies = [], cutouts = []
   const planned = new Set()
-  const probes = new Map()
+  const direct = clipsReadDirectly(videoItems, targetFor, { settings, background })
+  const probes = background?.probes ?? new Map()
   const probe = (path) => {
     if (!probes.has(path)) probes.set(path, probeSourceForNormalize(path))
     return probes.get(path)
@@ -1682,7 +1686,8 @@ function planVideoItemWrites(videoItems, targetFor, { settings, workspaceDir }) 
     if (item.remove_bg && item.nobg_src && item.src === item.nobg_src) continue
     let src = item.src
     let isNewMaster = false
-    if (!shouldSkipNormalize(settings, item)) {
+    const readDirectly = direct.has(src)
+    if (!readDirectly && !shouldSkipNormalize(settings, item)) {
       const target = targetFor(item)
       const tonemapped = isHdr(detectFromTransfer(item.colorTransfer)) && target === 'sdr_bt709'
       const sdrStretch = !isHdr(detectFromTransfer(item.colorTransfer)) && isHdr(target)
@@ -1706,7 +1711,7 @@ function planVideoItemWrites(videoItems, targetFor, { settings, workspaceDir }) 
     const readable = planned.has(src) ? item.src : src
     // A master normalize builds has one audio stream: nothing to strip.
     if (!isNewMaster && !planned.has(src) && audioStreamCount(src) > 1) {
-      const copy = audioCleanPath(src)
+      const copy = audioCopyPath(src, readDirectly ? background.scratch : null)
       if (!planned.has(copy) && !isFreshCopy(copy, src)) {
         let bytes = 0
         try { bytes = statSync(src).size } catch {}
@@ -1725,6 +1730,102 @@ function planVideoItemWrites(videoItems, targetFor, { settings, workspaceDir }) 
     }
   }
   return { masters, copies, cutouts }
+}
+
+/**
+ * What a render needs to read clips while serve is still converting them in the background (clipsReadDirectly):
+ *   inBackground  whether a file is one of those: serve's mark `normalizeInBackground` is on the settings while the whole
+ *                 project owes its conversions, else on the clip itself, on a track or in `sources`
+ *   scratch       where a sound copy of one goes; wiped by the next render
+ *   probes        path → what ffprobe says of it, read once for the disk plan and both passes
+ */
+function backgroundClips(projectJson, projectDir, scratch) {
+  const marked = new Set()
+  for (const clip of [...trackItems(projectJson), projectJson.sources].flatMap((clips) => clips ?? [])) {
+    if (clip?.normalizeInBackground !== true || typeof clip.src !== 'string') continue
+    const src = resolveProjectSrc(clip.src, projectDir)
+    marked.add(resolveFilePath(src) ?? src)
+  }
+  const all = projectJson.settings?.normalizeInBackground === true
+  return { inBackground: (src) => all || marked.has(src), scratch, probes: new Map() }
+}
+
+/**
+ * The files this pass reads as they came, converting their pictures as it encodes them (encode-segment.js
+ * conversionHead): those serve is converting in the background now. An export pressed right after a drop used to make
+ * the same file a second time beside it, of the whole clip however little of it the film shows, and waited minutes.
+ * Any other clip gets its file here as before, and every later export reads that.
+ *
+ * Decided per file. One keeps to its file when something reads the file itself (remove_bg), when the encoder would not
+ * give that file's own pictures and sound (the conditions below; tests/test_converted_while_reading.py), and when the
+ * film shows it more than twice over: converting it once is less work by then.
+ */
+function clipsReadDirectly(videoItems, targetFor, { settings, background }) {
+  const direct = new Set()
+  if (!background) return direct
+  const itemsOn = new Map()
+  for (const item of videoItems) {
+    if (typeof item.src !== 'string' || !background.inBackground(item.src)) continue
+    if (!itemsOn.has(item.src)) itemsOn.set(item.src, [])
+    itemsOn.get(item.src).push(item)
+  }
+  const once = (key, read) => {
+    if (!background.probes.has(key)) background.probes.set(key, read())
+    return background.probes.get(key)
+  }
+  for (const [src, items] of itemsOn) {
+    if (items.some((item) => item.remove_bg || shouldSkipNormalize(settings, item))) continue
+    const { colorTransfer } = items[0]
+    const targets = [...new Set(items.map(targetFor))]
+    const hasItsFile = targets.some((target) => {
+      const fromHdr = isHdr(detectFromTransfer(colorTransfer))
+      const tonemapped = fromHdr && target === 'sdr_bt709'
+      const out = buildNormalizedOutputPath(src, target, tonemapped, !fromHdr && isHdr(target))
+      return normalizedMasterCache(out, src, target, tonemapped, { untaggedSource: colorTransfer === 'unknown' }) === 'fresh'
+    })
+    if (hasItsFile) continue
+    const info = once(src, () => probeSourceForNormalize(src))
+    if (!info || targets.some((target) => isConformant(info, target))) continue
+    const shown = items.reduce((n, item) => n + (item.end - item.start) * (item.speed ?? 1), 0)
+    const plain = /^yuv4(20|22|44)p(10le|12le)?$/.test(info.pixFmt ?? '') && info.width % 2 === 0 && info.height % 2 === 0
+      && info.maxKeyframeInterval <= MAX_KEYFRAME_INTERVAL_S
+    if (!(plain && shown <= 2 * info.durationSeconds && hasZscale() && hasLut3d())) continue
+    if (once(`streams:${src}`, () => hasPlainStreams(src))) direct.add(src)
+  }
+  return direct
+}
+
+/**
+ * Whether a conversion of this file holds what the segment encoder reads from it. ffmpeg, left to choose as
+ * lib/normalize.py leaves it, has to take the streams the encoder names, the first video and the first audio one; the
+ * picture has to be in the limited range the conversion writes; and every picture needs a step of its own at the rate
+ * ffmpeg takes the clip to have (its av_guess_frame_rate). Where two share one, in clips with very uneven times, a
+ * conversion moves pictures on, or drops them. Looked at in the clip's first seconds, as its keyframes are. ffmpeg goes
+ * by the rate an H.264 stream names itself when the pictures' average is over 10 % off, and ffprobe does not tell that
+ * rate; it does not for HEVC, which a phone's uneven clips are.
+ */
+function hasPlainStreams(path) {
+  const r = spawnSync(FFPROBE, [
+    '-v', 'quiet', '-read_intervals', `%+${KEYFRAME_PROBE_WINDOW_S}`, '-show_entries',
+    'stream=index,codec_type,codec_name,channels,color_range,r_frame_rate,avg_frame_rate:stream_disposition=default,attached_pic'
+      + ':packet=stream_index,pts_time:format=start_time',
+    '-of', 'json', path,
+  ], { encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })
+  let probed
+  try { probed = JSON.parse(r.stdout) } catch { return false }
+  const { streams = [], packets = [], format = {} } = probed
+  const [video, ...others] = streams.filter((s) => s.codec_type === 'video')
+  if (!video || [video, ...others].some((s) => !s.disposition?.attached_pic !== (s === video))) return false
+  const audio = streams.filter((s) => s.codec_type === 'audio')
+  const rank = (s) => (s.disposition?.default ? 5_000_000 : 0) + (s.channels ?? 0)
+  if (video.color_range === 'pc' || audio.some((s) => rank(s) > rank(audio[0]))) return false
+  const perSecond = (rate) => { const [n, d] = String(rate).split('/').map(Number); return n / d }
+  const [highest, average] = [perSecond(video.r_frame_rate), perSecond(video.avg_frame_rate)]
+  const rate = highest > 210 && average < 70 ? average : highest
+  if (video.codec_name !== 'hevc' && Math.abs(1 - average / rate) > 0.1) return false
+  const steps = packets.filter((p) => p.stream_index === video.index)
+    .map((p) => Math.round((p.pts_time - (Number(format.start_time) || 0)) * rate))
+  return steps.length > 0 && new Set(steps).size === steps.length
 }
 
 /**
@@ -1936,6 +2037,7 @@ function stampSourceProbes(videoItems, transferCache, audioCache = new Map()) {
     // change the HDR pass's conversion.
     delete item.gradeFrom
     delete item.alphaGrade
+    delete item.convertTo   // prepareVideoItems' alone, likewise
   }
   for (const item of videoItems) {
     if (!audioCache.has(item.src)) {
@@ -1960,9 +2062,11 @@ function stampSourceProbes(videoItems, transferCache, audioCache = new Map()) {
  * @param {string} opts.workspaceDir     where remove_bg writes
  * @param {Map}    [opts.transferCache]  path → transfer, shared with stampSourceProbes
  * @param {string|null} [opts.timingLabel]  when set, each normalize call logs its duration
+ * @param {object|null} [opts.background]  backgroundClips': with it, a clip serve is still converting is read as it is,
+ *   and stamped `convertTo`, the space the encoder brings it to
  */
 async function prepareVideoItems(videoItems, targetFor,
-  { settings, workspaceDir, transferCache = new Map(), timingLabel = null }) {
+  { settings, workspaceDir, transferCache = new Map(), timingLabel = null, background = null }) {
   // 3. Normalize non-conformant video items to their target (parallel, cap=2)
   //    Cap matches materialize_cut.py's libx264 worker count — memory-heavy at 4K.
   //    Requires normalizeIfNeeded to be async (see below) — pMap with a sync mapper
@@ -1976,6 +2080,8 @@ async function prepareVideoItems(videoItems, targetFor,
   //    pix_fmt + transfer combination) and would be wrong even if it worked
   //    (we don't want to lose the alpha channel).
   const NORMALIZE_WORKERS = 2
+  const direct = clipsReadDirectly(videoItems, targetFor, { settings, background })
+  for (const src of direct) log(`${basename(src)} is still being converted: this export reads the original`)
   await pMap(videoItems, async (item) => {
     if (item.remove_bg && item.nobg_src && item.src === item.nobg_src) return
     // Lazy normalize: a pre-built normalizedSrc cache already conforms — skip the
@@ -1983,6 +2089,10 @@ async function prepareVideoItems(videoItems, targetFor,
     // rebased inPoint. Without a cache (lazy or eager), fall through to normalize.
     if (shouldSkipNormalize(settings, item)) return
     const target = targetFor(item)
+    if (direct.has(item.src)) {
+      item.convertTo = target
+      return
+    }
     // tonemapped: this item's own probed transfer is HDR and the target is
     // SDR: the one case normalizeIfNeeded's ffmpeg chain (via lib.normalize)
     // actually runs the HDR→SDR Montaj Vivid LUT. Mirrors the Python sites'
@@ -2026,7 +2136,7 @@ async function prepareVideoItems(videoItems, targetFor,
   //     stream literally does not exist in the input. Eliminates the class.
   await pMap(videoItems, async (item) => {
     if (item.remove_bg && item.nobg_src && item.src === item.nobg_src) return
-    const cleanPath = await stripExtraAudioStreams(item.src)
+    const cleanPath = await stripExtraAudioStreams(item.src, item.convertTo ? background.scratch : null)
     if (cleanPath !== item.src) {
       log(`audio-stripped ${item.src.split('/').pop()} → ${cleanPath.split('/').pop()}`)
       item.src = cleanPath
@@ -2107,7 +2217,7 @@ async function prepareVideoItems(videoItems, targetFor,
  * prepared and graded; the rest are returned as collectAllItems made them.
  * glass-plate.js passes it to prepare only the clips under one item's range.
  */
-async function prepareSdrPass(pristineProject, { projectColorSpace, workspaceDir, prepare = null }) {
+async function prepareSdrPass(pristineProject, { projectColorSpace, workspaceDir, prepare = null, background = null }) {
   const { project, imageItems, videoItems, toPrepare, targetFor, transferCache } =
     planSdrPass(pristineProject, { projectColorSpace, prepare })
 
@@ -2120,11 +2230,11 @@ async function prepareSdrPass(pristineProject, { projectColorSpace, workspaceDir
   }
 
   await prepareVideoItems(toPrepare, targetFor,
-    { settings: project.settings, workspaceDir, transferCache, timingLabel: 'SDR pass' })
+    { settings: project.settings, workspaceDir, transferCache, timingLabel: 'SDR pass', background })
 
   for (const item of toPrepare) {
     const layer = item[SDR_LAYER]
-    item.gradeFrom  = gradeKeyFor(layer, item.colorTransfer)
+    item.gradeFrom  = gradeKeyFor(layer, item.convertTo ? specFor(item.convertTo).transferValues[0] : item.colorTransfer)
     item.alphaGrade = layer.cutoutKey !== null
   }
   return { project, imageItems, videoItems }
@@ -2197,7 +2307,9 @@ function outputSize(settings, videoItems, renderWidth, renderHeight) {
   if (!settings.resolution) {
     const firstVideo = [...videoItems].sort((a, b) => a.trackIdx - b.trackIdx)[0]
     if (firstVideo) {
-      const dims = probeVideoDimensions(firstVideo.src)
+      // The converted file is upright; the original of a clip read before its conversion may lie on its side.
+      const upright = firstVideo.convertTo && firstVideo.probedWidth > 0
+      const dims = upright ? [firstVideo.probedWidth, firstVideo.probedHeight] : probeVideoDimensions(firstVideo.src)
       if (dims) { [width, height] = dims }
     }
   }
@@ -3089,6 +3201,17 @@ function audioCleanPath(src) {
   return src.replace(/(\.\w+)$/, '_audioclean.mp4')
 }
 
+/**
+ * Where the audio-strip copy of `src` is, or will be written: beside it, kept for later renders, or in `scratch` when
+ * that is given and there is none beside it yet (a clip read before its conversion: nothing reads its copy again).
+ * There the whole path is in the name, for two clips in two folders may share theirs.
+ */
+function audioCopyPath(src, scratch = null) {
+  const beside = audioCleanPath(src)
+  if (!scratch || isFreshCopy(beside, src)) return beside
+  return join(scratch, `${createHash('sha1').update(src).digest('hex').slice(0, 12)}_${basename(beside)}`)
+}
+
 /** `out` exists and is at least as new as `src` (unreadable: false, so it is made again). */
 function isFreshCopy(out, src) {
   if (!existsSync(out)) return false
@@ -3099,7 +3222,7 @@ function isFreshCopy(out, src) {
   }
 }
 
-async function stripExtraAudioStreams(src) {
+async function stripExtraAudioStreams(src, scratch = null) {
   // Probe: how many audio streams does this file have?
   const streams = audioStreamCount(src)
 
@@ -3113,7 +3236,7 @@ async function stripExtraAudioStreams(src) {
   }
 
   // Idempotency: deterministic output path, skip if already fresh.
-  const out = audioCleanPath(src)
+  const out = audioCopyPath(src, scratch)
   if (isFreshCopy(out, src)) return out
 
   // `out` is a cache trusted on mtime alone (above, and sample_frame), so it is
@@ -3218,7 +3341,7 @@ export { normalizeIfNeeded, killNormalizeTree, failLine, stampSourceProbes, getT
          UNTAGGED_MASTER_MARKER, originalOfSdrMaster,
          // glass-plate.js renders the base composite through the export's own item preparation.
          resolveProjectPaths, validateProjectFiles, audioTrackNoSrcMessage, repointStaleUntaggedMasters, prepareVideoItems, prepareSdrPass, outputSize,
-         stripExtraAudioStreams,
+         stripExtraAudioStreams, backgroundClips, clipsReadDirectly,
          // The editor export (nle/graphics.js) builds its segments the render's way.
          designCanvasFor, bundleSegmentSpec,
          // §660: mix-loudness.js measures the mix of the project as the render loads it.

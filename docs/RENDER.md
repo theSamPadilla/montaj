@@ -296,7 +296,8 @@ The LUT applies at five sites, which previously carried four independent
 tone-map implementations: the normalize master encode (`lib/normalize.py`,
 paired with a light `hqdn3d=1.5:1.5:3:3` denoise pre-LUT — master creation
 only, never proxies or fallbacks), the editing proxy (`lib/proxy.py`), the
-per-item segment conversion (`encode-segment.js`), the embedded thumbnail
+per-item segment conversion (`encode-segment.js`; with the master's denoise too
+when it stands in for the conversion, see *Step 6.5*), the embedded thumbnail
 (`compose.js`), and frame sampling (`sample-frame.js`; `--at` may repeat, with `--frames-dir`, to render several times in one process).
 
 `natural1` is Apple's own HLG-to-SDR conversion (`avconvert -p
@@ -367,6 +368,25 @@ through the entire pipeline; the segment encoder scales per-item at compose
 time via the `scale=` filter in `encode-segment.js`. This avoids the permanent
 quality loss of intake-time downscaling and preserves headroom for crops,
 zooms, and re-frames.
+
+**A clip serve is still converting is not converted a second time.** An added
+clip lands before its conversion (`normalizeInBackground` in
+`docs/schemas/project.md`), so an export can come first. It then reads the clip
+as it came: the segment encoder runs the conversion's own filters in the
+conversion's own order (retag, denoise, tone map at the clip's size, then scale;
+`conversionHead`), on the parts the film shows and no others, and writes no
+converted file. `clipsReadDirectly` in `render.js` says which clips: those with
+serve's mark that have no converted file yet, unless something needs that file
+itself (`remove_bg`, a lazy cache), the film shows more than twice the clip's
+length, or its conversion would not hold what the encoder reads from it (an odd
+size, full range, keyframes further apart than `MAX_KEYFRAME_INTERVAL_S`, a
+second video or a better sound stream than the first, pictures that come so
+unevenly that ffmpeg moves or drops some). Those are converted as before. The
+render log names each clip read this way.
+
+**One conversion of a file at a time.** `lib/normalize.py` holds a lock per
+converted file (in the temp folder, gone with its process), so whoever comes
+second, serve or an export, waits for the first and uses its file.
 
 **Parallel execution:** Both init-time and render-time pre-pass normalize
 loops run with concurrency cap of 2. Memory-heavy 4K HDR encodes are the worst
