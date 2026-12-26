@@ -95,6 +95,7 @@ import uuid
 import weakref
 from collections import Counter, OrderedDict
 
+from lib.clone import TEMP_PREFIX as _TEMP_PREFIX
 from lib.project_tracks import normalize_tracks
 from serve.common import PROVENANCE_RECORD_NAMES
 from project.init import _free_name, _try_clone
@@ -109,7 +110,6 @@ RECORD_NAME = ".copied.json"
 PENDING_NAME = ".copy-pending.json"   # copies not yet saved (`retry_later`)
 _PENDING_FILE_MAX_BYTES = 1024 ** 2   # a bigger one is not read
 PROJECT_FILE = "project.json"
-_TEMP_PREFIX = ".copying-"
 _STAGING_DIRS = (".imports", "_uploads")
 _SHARED_DIR = ".sources"
 _ITEM_TYPES = ("video", "image")
@@ -764,8 +764,8 @@ def _is_copy_temp(name: str) -> bool:
 
 
 def _is_project_temp(name: str) -> bool:
-    """A project.json write's temp file (serve's, or the CLI's `project.json.tmp`)."""
-    return name.startswith(PROJECT_FILE + ".") and name.endswith(".tmp")
+    """A project.json write's temp file (serve's, or the CLI's `project.json.tmp`), or a clip's (`lib.clone`)."""
+    return name.startswith(_TEMP_PREFIX) or (name.startswith(PROJECT_FILE + ".") and name.endswith(".tmp"))
 
 
 def _sweep_stale_temps(folder: str, is_temp) -> None:

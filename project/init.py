@@ -12,6 +12,7 @@ from lib.common import SAFE_NAME, fail, ffprobe_bin, progress, ff_path
 from lib.converted import stem_is_taken
 from lib.audio_level import schedule_silent_audio
 from lib import disk_space
+from lib.clone import can_clone, clone_new, try_clone as _try_clone
 from lib.fs_remove import rmtree_force
 from lib.fs_safe import _is_link, open_write_no_follow
 from lib.remote_io import fetch_to_disk, parse_allowed_hosts
@@ -404,46 +405,6 @@ probe_video = _timed("probe", probe_video)
 normalize = _timed("probe", normalize)
 
 
-_CLONEFILE = []  # [fn or None] once looked up
-
-
-def _clonefile_fn():
-    """macOS clonefile(2) through ctypes, or None where there is none (another
-    OS, or a libc without it). Looked up once. Tests patch this to force the
-    plain-copy path."""
-    if not _CLONEFILE:
-        fn = None
-        if sys.platform == "darwin":
-            try:
-                import ctypes
-                fn = ctypes.CDLL(None, use_errno=True).clonefile
-                fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
-                fn.restype = ctypes.c_int
-            except (OSError, AttributeError):
-                fn = None
-        _CLONEFILE.append(fn)
-    return _CLONEFILE[0]
-
-
-def _try_clone(src: str, dest: str) -> bool:
-    """APFS-clone *src* to the new file *dest* (instant, no extra space until
-    either side changes; keeps mode and timestamps, like copy2). True when it
-    cloned; False where there is no clone (another OS) or it failed (not APFS,
-    another volume, ...), having made nothing. Never overwrites, and never
-    writes through a symlink: a *dest* entry that exists raises
-    FileExistsError."""
-    fn = _clonefile_fn()
-    if fn is None:
-        return False
-    if fn(os.fsencode(src), os.fsencode(dest), 0) == 0:
-        return True
-    import ctypes, errno
-    err = ctypes.get_errno()
-    if err == errno.EEXIST:
-        raise FileExistsError(err, os.strerror(err), dest)
-    return False
-
-
 def _free_name(dest_dir: str, name: str, prefix: str) -> str:
     """*dest_dir*/*name*, or the first ``<base>_<prefix><N><ext>`` (N from 2)
     nothing holds. Any entry counts as taken, a dangling symlink included
@@ -455,7 +416,8 @@ def _free_name(dest_dir: str, name: str, prefix: str) -> str:
             return os.path.join(dest_dir, free)
 
 
-def _copy_into_workspace(src: str, dest_dir: str, prefix: str, link: bool = False, name: str | None = None) -> str:
+def _copy_into_workspace(src: str, dest_dir: str, prefix: str, link: bool = False, name: str | None = None,
+                         finished: bool = False) -> str:
     """Copy (or symlink) *src* into *dest_dir*, avoiding name collisions with a numeric suffix.
 
     On collision the destination is renamed ``<base>_<prefix><N><ext>`` where N
@@ -468,6 +430,9 @@ def _copy_into_workspace(src: str, dest_dir: str, prefix: str, link: bool = Fals
     *name* overrides the destination's base name (default: the source's own
     basename). Clips staged as symlinks pass ``clip-<n><ext>`` so a source
     called ``project.json`` cannot plant that name in the project dir (H4).
+
+    Where the disk can clone, the copy is a clone (`lib.clone`). *finished*:
+    nobody is still writing *src*.
 
     This is the shared implementation used by both the ``create_project`` closure
     (via its thin wrapper) and external callers such as
@@ -482,8 +447,11 @@ def _copy_into_workspace(src: str, dest_dir: str, prefix: str, link: bool = Fals
         # two copies at once never pick one name, and a failed copy removes
         # only the file it created. Same names as `_free_name`: <base>_<prefix>N.
         base, ext = os.path.splitext(name)
-        dest = disk_space.create_new(dest_dir, name, lambda _n, i: f"{base}_{prefix}{i}{ext}", taken=stem_is_taken)
-        _copy_or_remove(src, dest)
+        naming = (dest_dir, name, lambda _n, i: f"{base}_{prefix}{i}{ext}", stem_is_taken)
+        dest = clone_new(src, *naming, finished=finished)
+        if dest is None:
+            dest = disk_space.create_new(*naming)
+            _copy_or_remove(src, dest)
         return dest
     dest = _free_name(dest_dir, name, prefix)
     if link:
@@ -932,7 +900,11 @@ def _main():
     # §541: refuse before anything is written when the files this init copies
     # in will not fit (with headroom). Symlinked clips take no space; a size or
     # a free space that can't be read never blocks (fail open).
-    disk_space.preflight(workspace_root, _bytes_to_copy(args, all_remote_items))
+    try:
+        disk_space.preflight(workspace_root, _bytes_to_copy(args, all_remote_items))
+    except disk_space.DiskFull:
+        # Nor does a clone take any: what is really copied has to fit.
+        disk_space.preflight(workspace_root, _bytes_to_copy(args, all_remote_items, cloned_in=workspace_root))
 
     if seed is not None:
         # §631: what a failure undoes in the seed's folder (_undo_adopt): the
@@ -999,7 +971,7 @@ def _main():
                 src = _folder_spelling(workspace_dir, src)
             else:
                 name = _unique_stem_name(workspace_dir, name or os.path.basename(src))
-        dest = _copy_into_workspace(src, workspace_dir, prefix, link=link, name=name)
+        dest = _copy_into_workspace(src, workspace_dir, prefix, link=link, name=name, finished=_is_upload(src, workspace_root))
         if seed is not None:
             _CREATED["adopt"]["files"].append(dest)
         # Track for post-init cleanup: real copies only (a symlink still
@@ -1796,15 +1768,23 @@ def _ref_path(raw: str) -> str | None:
     return path if isinstance(path, str) and path else None
 
 
-def _bytes_to_copy(args, remote_items: list) -> int:
+def _is_upload(path: str, workspace_root: str) -> bool:
+    """Whether *path* lies in the workspace's _uploads/: montaj wrote it there, and had finished before it told anyone."""
+    return os.path.dirname(os.path.realpath(path)) == os.path.realpath(os.path.join(workspace_root, "_uploads"))
+
+
+def _bytes_to_copy(args, remote_items: list, cloned_in: str | None = None) -> int:
     """What this init will copy into the new project folder, in bytes: the
     local files it copies (not symlinked clips) and the remote items' declared
-    sizes. Unreadable sizes count 0."""
+    sizes. Unreadable sizes count 0. *cloned_in*: the workspace root, to leave
+    out the files that can be cloned there."""
     paths = [] if args.symlink_clips else list(args.clips)
     paths += list(args.assets) + list(args.voiceover_asset or [])
     if args.music_upload:
         paths.append(args.music_upload)
     paths += [p for p in map(_ref_path, list(args.image_refs) + list(args.style_refs)) if p]
+    if cloned_in:
+        paths = [p for p in paths if not can_clone(p, cloned_in, finished=_is_upload(p, cloned_in))]
     total = disk_space.file_sizes(paths)
     for item in remote_items:
         size = item.get("sizeBytes") if isinstance(item, dict) else None

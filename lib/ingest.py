@@ -28,6 +28,7 @@ from common import get_duration, progress
 from audio_level import is_silent_audio
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))  # add repo root so `from lib.types...` works
+from lib.clone import clone_new
 from lib.color_provenance import ProbeError, proxy_source_for
 from lib.converted import stem_is_taken
 from lib.disk_space import create_new, file_sizes, preflight, remove_partial
@@ -69,14 +70,19 @@ def _stage_into_project(src: str, project_dir: str, prefix: str) -> str:
     name = os.path.basename(src)
     if _is_inside(src, project_dir) and not stem_is_taken(os.path.dirname(os.path.realpath(src)), name, in_place=True):
         return src
+    base, ext = os.path.splitext(name)
+    naming = (project_dir, name, lambda _n, i: f"{base}_{prefix}{i}{ext}", stem_is_taken)
+    # A clone takes no space, so it comes before the check for room.
+    dest = clone_new(src, *naming)
+    if dest is not None:
+        return dest
     # §541: refuse before copying when the source will not fit (with headroom;
     # an unreadable size or free space never blocks).
     preflight(project_dir, file_sizes([src]))
     # The name is reserved by creating the file exclusively, so two imports of
     # one name at once (GX010001.MP4 repeats across cards) never pick the same
     # file, and a failed copy removes only the file this import created.
-    base, ext = os.path.splitext(name)
-    dest = create_new(project_dir, name, lambda _n, i: f"{base}_{prefix}{i}{ext}", taken=stem_is_taken)
+    dest = create_new(*naming)
     try:
         shutil.copy2(src, dest)
     except BaseException:
