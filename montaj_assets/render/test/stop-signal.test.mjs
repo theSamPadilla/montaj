@@ -3,13 +3,13 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { FFMPEG } from '../ffmpeg-bin.js'
-import { endOnStop, STOP_GRACE_MS } from '../stop-signal.js'
+import { below, endOnStop, STOP_GRACE_MS } from '../stop-signal.js'
 
 function fake() {
   const proc = new EventEmitter()
@@ -17,30 +17,48 @@ function fake() {
   return proc
 }
 
-test('with no Chrome open a stop ends it at once; with one it has the grace, and a second stop ends it now', async () => {
+test('with no Chrome open a stop ends it at once; with one it has the grace, and a second stop does not cut it short', async () => {
   const idle = fake()
-  endOnStop({ busy: () => false, proc: idle })
+  endOnStop({ busy: () => false, proc: idle, left: { note() {}, clear() {} } })
   idle.emit('SIGTERM', 'SIGTERM')
   assert.deepEqual(idle.codes, [143])
   const busy = fake()
-  endOnStop({ busy: () => true, graceMs: 50, proc: busy })
+  endOnStop({ busy: () => true, graceMs: 50, proc: busy, left: { note() {}, clear() {} } })
   busy.emit('SIGHUP', 'SIGHUP')
+  busy.emit('SIGTERM', 'SIGTERM')
   assert.deepEqual(busy.codes, [])
   await new Promise((r) => setTimeout(r, 120))
   assert.deepEqual(busy.codes, [129])
-  busy.emit('SIGTERM', 'SIGTERM')
-  assert.deepEqual(busy.codes, [129, 129])
 })
 
 test('code 0 after a stop is not kept, its own failure code is, and a normal end is untouched', () => {
   const ended = (stop, code) => {
     const p = fake()
-    endOnStop({ busy: () => true, graceMs: 1, proc: p })
+    endOnStop({ busy: () => true, graceMs: 1, proc: p, left: { note() {}, clear() {} } })
     if (stop) p.emit('SIGTERM', 'SIGTERM')
     p.emit('exit', code)
     return p.exitCode
   }
   assert.deepEqual([ended(true, 0), ended(true, 1), ended(false, 0), ended(false, 1)], [143, undefined, undefined, undefined])
+})
+
+test('what runs below is found by parent, and cleared at the end after a stop only', { skip: process.platform === 'win32' && 'Windows has no such signal' }, async () => {
+  const swept = (stop) => {
+    const p = fake()
+    let n = 0
+    endOnStop({ busy: () => false, proc: p, left: { note() {}, clear() { n++ } } })
+    if (stop) p.emit('SIGTERM', 'SIGTERM')
+    p.emit('exit', 1)
+    return n
+  }
+  assert.deepEqual([swept(true), swept(false)], [1, 0])
+  // a child with a child of its own, both leading groups of their own, as a Chrome does
+  const nap = "setTimeout(() => {}, 60000)"
+  const top = spawn(process.execPath, ['-e', `const c = require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(nap)}], { detached: true, stdio: 'ignore' }); console.log(c.pid); ${nap}`], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] })
+  const low = Number(await new Promise((res) => top.stdout.once('data', res)))
+  assert.deepEqual(below(top.pid).map((x) => x.pid), [low])
+  process.kill(low, 'SIGKILL')
+  top.kill('SIGKILL')
 })
 
 const RENDER_JS = join(dirname(fileURLToPath(import.meta.url)), '..', 'render.js')
@@ -117,5 +135,77 @@ for (const mode of ['renderer', 'timer', 'nothing']) {
     const next = start('right')
     assert.deepEqual(await next.ended, { code: 0, signal: null }, next.err)
     assert.deepEqual([calls(), next.text.trim(), existsSync(out)], [['b'], out, true])
+  })
+}
+
+// Two workers, so two Chromes: puppeteer's own clean-up at exit misses every second one, and one of them can still be
+// starting when the stop comes. Each run has a temp folder of its own, whose name is on every one of its Chromes.
+const PTY = `import os, pty, select, sys, time
+cmd, ready, gone = sys.argv[1:]
+pid, fd = pty.fork()
+if pid == 0: os.execvp("bash", ["bash", "--norc", "--noprofile", "-i"])
+os.write(fd, (cmd + "\\n").encode())
+end = time.time() + 120
+while time.time() < end and not os.path.exists(ready):
+    if select.select([fd], [], [], .05)[0]: os.read(fd, 4096)
+os.close(fd)
+open(gone, "w").close()
+os.waitpid(pid, 0)
+`
+const TWO = [
+  ['a stop while the Chromes start', 0, (p) => process.kill(-p.pid, 'SIGTERM')],
+  ['a stop 30 ms after a Chrome is there', 30, (p) => process.kill(-p.pid, 'SIGTERM')],
+  ['a stop 200 ms after a Chrome is there', 200, (p) => process.kill(-p.pid, 'SIGTERM')],
+  ['two stops 10 ms apart while they draw', 'drawing', async (p) => { process.kill(-p.pid, 'SIGTERM'); await nap(10); process.kill(-p.pid, 'SIGTERM') }],
+  ['the terminal closed while they draw', 'terminal', null],
+]
+const nap = (ms) => new Promise((res) => setTimeout(res, ms))
+const python = process.platform === 'win32' ? null : ['python3', 'python'].find((p) => spawnSync(p, ['-c', 'import pty']).status === 0)
+for (const [what, when, stop] of TWO) {
+  const skip = process.platform === 'win32' ? 'Windows has no such signal' : when === 'terminal' && !python && 'no python for a terminal'
+  test(`two workers, ${what}: no process and no temp folder is left`, { skip, timeout: 180_000 }, async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'stop-two-'))), tmp = join(dir, 'tmp'), log = join(dir, 'err')
+    roots.push(dir)
+    mkdirSync(tmp)
+    writeFileSync(join(dir, 'o.jsx'), 'export default function A({ frame }) { return <div style={{ position: "absolute", left: frame % 200, top: 40, width: 90, height: 60, background: "#c33" }} /> }\n')
+    writeFileSync(join(dir, 'project.json'), JSON.stringify({
+      version: '0.2', id: 'p', name: 'p', projectType: 'editing', settings: { resolution: [320, 180], fps: 30 },
+      tracks: [{ id: 't', type: 'overlay', items: [{ id: 'a', type: 'overlay', src: join(dir, 'o.jsx'), start: 0, end: 20, props: {} }] }],
+    }))
+    const args = [RENDER_JS, join(dir, 'project.json'), '--workers', '2', '--out', join(dir, 'out.mp4')]
+    const mine = () => spawnSync('ps', ['-A', '-ww', '-o', 'pid=,command='], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout.split('\n').filter((l) => l.includes(dir))
+    const chromes = () => mine().filter((l) => l.includes('--user-data-dir=' + tmp) && !/--type=|crashpad/.test(l))
+    const env = { ...process.env, TMPDIR: tmp }
+    let err = ''
+    const until = async (ok) => { for (const end = Date.now() + 100_000; !ok();) { assert.ok(Date.now() < end, err || (existsSync(log) && readFileSync(log, 'utf8'))); await nap(5) } }
+    let p
+    try {
+      if (when === 'terminal') {
+        const q = (s) => `'${s}'`
+        p = spawn(python, ['-c', PTY, `exec 2>${q(log)}; ${[process.execPath, ...args].map(q).join(' ')}`, join(dir, 'ready'), join(dir, 'gone')], { stdio: 'ignore', env })
+        const over = new Promise((res) => p.on('exit', res))
+        await until(() => existsSync(log) && /browsers ready/.test(readFileSync(log, 'utf8')) && chromes().length === 2)
+        writeFileSync(join(dir, 'ready'), '')
+        await over
+        await until(() => !mine().some((l) => l.includes(RENDER_JS)))
+      } else {
+        p = spawn(process.execPath, args, { detached: true, stdio: ['ignore', 'ignore', 'pipe'], env })
+        p.stderr.on('data', (d) => { err += d })
+        const over = new Promise((res) => p.on('exit', (code, signal) => res({ code, signal })))
+        await until(() => p.exitCode !== null || (when === 'drawing' ? /browsers ready/.test(err) && chromes().length === 2 : chromes().length > 0))
+        assert.equal(p.exitCode, null, err)
+        if (when > 0) await nap(when)
+        const t0 = Date.now()
+        await stop(p)
+        const end = await over
+        assert.ok(end.signal === null && end.code > 0, JSON.stringify(end))
+        assert.ok(Date.now() - t0 < STOP_GRACE_MS + 3000, `${Date.now() - t0} ms`)
+      }
+      for (let i = 0; i < 60 && mine().length; i++) await nap(50)
+      assert.deepEqual(mine(), [], 'no process is left')
+      assert.deepEqual(readdirSync(tmp).filter((n) => /puppeteer|chrome/i.test(n)), [], 'no profile folder is left')
+    } finally {
+      for (const l of mine()) try { process.kill(Number(l.trim().split(/\s+/)[0]), 'SIGKILL') } catch { /* gone */ }
+    }
   })
 }

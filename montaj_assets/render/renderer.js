@@ -832,6 +832,8 @@ export async function closeBrowser(browser, ms = CLOSE_LIMIT_MS) {
  * Chrome. One listener per signal, installed while any worker is live, marks
  * every live worker closing first and remembers the signal for stopSignal().
  * One per browser would print MaxListenersExceededWarning past 10 workers.
+ * A Chrome that is still starting counts as live, by a stand-in until its worker is there: a stop in between is seen,
+ * and what started after all is closed again.
  * A live worker is a live Chrome, so Puppeteer's handler is always installed
  * beside this one, which therefore never keeps Node alive on a SIGTERM alone.
  */
@@ -856,7 +858,7 @@ function untrackWorker(worker) {
 
 /** The SIGTERM or SIGHUP that stopped this process from outside while a worker was live, or null. */
 export function stopSignal() { return stopSignalSeen }
-/** Whether a worker's Chrome is open now (stop-signal.js). */
+/** Whether a worker's Chrome is open now, or starting (stop-signal.js). */
 export function workersLive() { return liveWorkers.size > 0 }
 
 /**
@@ -905,7 +907,21 @@ export async function launchPool(count, launch) {
  * @param {{ needsGoogleFonts?: boolean, gpuCompositing?: boolean }} [opts]
  */
 export async function launchWorkerBrowser({ needsGoogleFonts = false, gpuCompositing = true } = {}) {
-  const browser = await puppeteer.launch(overlayPageLaunchOptions({ needsGoogleFonts, disableWebSecurity: true, gpuCompositing }))
+  if (stopSignalSeen) throw new Error(`the render was stopped (${stopSignalSeen})`)
+  const starting = {}
+  let stopped = false
+  trackWorker(starting, () => { stopped = true })
+  let browser
+  try {
+    browser = await puppeteer.launch(overlayPageLaunchOptions({ needsGoogleFonts, disableWebSecurity: true, gpuCompositing }))
+    if (stopped) {
+      await closeBrowser(browser)
+      throw new Error(`the render was stopped (${stopSignalSeen})`)
+    }
+  } catch (err) {
+    untrackWorker(starting)
+    throw err
+  }
   const proc = browser.process()
   let closing = false
   let dead = null
@@ -933,6 +949,7 @@ export async function launchWorkerBrowser({ needsGoogleFonts = false, gpuComposi
     die({ reason: 'exit', signal: signal ?? null, code: code ?? null })
   }
   trackWorker(worker, () => { closing = true; clearTimeout(exitWait) })
+  untrackWorker(starting)
   if (proc && (proc.exitCode !== null || proc.signalCode !== null)) exited(proc.exitCode, proc.signalCode)
   else proc?.once('exit', exited)
   browser.on('disconnected', () => {

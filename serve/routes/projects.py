@@ -165,7 +165,7 @@ def _supersede_active_render(project_id: str) -> bool:
 
 def _outputs_exist(written: str) -> bool:
     """Whether a render that ended with code 0 left what it says it wrote (one path a line): one that did not is no export."""
-    return bool(written) and all(Path(p).exists() for p in written.splitlines())
+    return bool(written) and all(Path(p).exists() for p in written.split("\n"))
 
 
 class _RenderJob:

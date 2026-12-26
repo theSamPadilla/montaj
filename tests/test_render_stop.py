@@ -146,3 +146,12 @@ def test_code_0_counts_as_done_only_with_the_files_it_names(tmp_path, code, stat
     if status == "error":
         assert job.result == "Render failed (it ended without writing its file)"
         assert job.phase != "done"
+
+
+@pytest.mark.parametrize("ch", ["\u2028", "\u0085", "\x0c"])
+def test_a_folder_name_with_an_odd_line_break_is_one_path(tmp_path, ch):
+    out = tmp_path / f"a{ch}b" / "x.mp4"
+    out.parent.mkdir()
+    out.write_text("v")
+    assert projects_mod._outputs_exist(str(out))
+    assert not projects_mod._outputs_exist(f"{out}\n{out}-sdr")
