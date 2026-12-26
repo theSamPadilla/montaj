@@ -355,6 +355,30 @@ test('more notes than there are places end with "and N more"', async () => {
   assert.match(run.stderr, /page warning: model3d: and 5 more notes about the 3D scenes/)
 })
 
+test('one chunk of a shot that is not to be kept is rendered again by the next export, its note told; the rest of the shot is reused', async () => {
+  const { cacheDir, segDir } = scratch()
+  const segs = [shot(segDir, 'shot', 9, { cinematic: true, cinematicKey: 'host-test' })]
+  const launchWorker = async () => ({ close: async () => {} })
+  const jobs = chunkJobs(segs, baseConfig).jobs
+  assert.ok(jobs.length > 1, 'the shot is several chunks')
+  const host = (drawn, bad) => {
+    const base = fakeRender([])
+    return async (w, job, o) => {
+      drawn.push(job.chunkIndex)
+      return { ...(await base(w, job, o)), ...(bad && job.chunkIndex === 1 ? { notes: ['Picture 4 came out wrong.'], unkept: true } : {}) }
+    }
+  }
+  const export_ = async (bad) => {
+    const drawn = [], run = await exportOnce(cacheDir, [segs], { renderJob: host(drawn, bad), launchWorker })
+    assert.equal(run.error, null)
+    return [drawn.sort(), noteLines(run.stderr).length]
+  }
+  assert.deepEqual(await export_(true), [jobs.map((j) => j.chunkIndex), 1])
+  assert.deepEqual(await export_(true), [[1], 1])
+  assert.deepEqual(await export_(false), [[1], 0])
+  assert.deepEqual(await export_(false), [[], 0])
+})
+
 test('a chunk kept without notes (an older entry) is still reused, with no note and no render', async () => {
   const { cacheDir, segDir } = scratch()
   const segs = [shot(segDir, 'shot', 3, { cinematic: true, cinematicKey: 'host-test' })]

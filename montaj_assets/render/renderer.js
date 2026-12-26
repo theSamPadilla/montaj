@@ -399,7 +399,7 @@ export async function renderAllSegments(segments, config = {}) {
     if (!segmentCuts.has(job.id)) segmentCuts.set(job.id, new Set())
     for (const c of cuts) if (Number.isFinite(c)) segmentCuts.get(job.id).add(c)
   }
-  const unmeasuredIds = new Set() // the segments with such a chunk (exposureOf), named in the result
+  const unkeptIds = new Set() // the segments with a chunk the next export must draw again, named in the result
   let jobsDone = 0
 
   // §737: a 3D chunk the export's segment cache (segment-cache.js, render.js opens
@@ -609,11 +609,11 @@ export async function renderAllSegments(segments, config = {}) {
         const label = chunkLabel(job)
         log(`rendering ${label} (${job.frameEnd - job.frameStart} frames)...`)
         // `reads` (§737): what a 3D chunk's page read (read-set.js); a renderJob that gives none read nothing.
-        let webmPath, reads, cuts, chunkNotes, unmeasured
+        let webmPath, reads, cuts, chunkNotes, unkept
         let lanesNow = 1
         if (is3d) lanes3dActive.add(workerIdx)
         try {
-          ({ webmPath, reads, cuts, notes: chunkNotes, unmeasured } = await renderJob(current, job, { onFrame: noteFrame, threads: encoderThreads }))
+          ({ webmPath, reads, cuts, notes: chunkNotes, unkept } = await renderJob(current, job, { onFrame: noteFrame, threads: encoderThreads }))
           lanesNow = Math.max(1, running3d)
           const took = now() - jobStart
           const frames = job.frameEnd - job.frameStart
@@ -632,8 +632,9 @@ export async function renderAllSegments(segments, config = {}) {
         jobsOnThisBrowser++
         log(`encoded ${label} (${jobsDone}/${jobs.length} done)`)
         // §737: kept for the next export. Never fails the render (segment-cache.js store).
-        // Never one drawn at its own exposure because the shot it names could not be measured: the next export asks again.
-        if (unmeasured) unmeasuredIds.add(job.id)
+        // Never one drawn at its own exposure because the shot it names could not be measured (exposureOf), or one the host says not
+        // to keep (captureChunk's `{ keep: false }`: a picture in it is still wrong): the next export draws it again.
+        if (unkept) unkeptIds.add(job.id)
         else if (cache && is3d) cache.store(job, webmPath, reads, { cuts, notes: chunkNotes })
         noteScene(job, chunkNotes)
         keepChunk(job, webmPath)
@@ -709,7 +710,7 @@ export async function renderAllSegments(segments, config = {}) {
       const { from, to } = windowOf(seg)
       const startSeconds = windowed ? seg.startSeconds + from / seg.fps : seg.startSeconds
       const endSeconds   = windowed ? seg.startSeconds + to / seg.fps : seg.endSeconds
-      results.push({ id: seg.id, webmPath, startSeconds, endSeconds, opaque: seg.opaque ?? false, ...(unmeasuredIds.has(seg.id) ? { unmeasured: true } : {}) })
+      results.push({ id: seg.id, webmPath, startSeconds, endSeconds, opaque: seg.opaque ?? false, ...(unkeptIds.has(seg.id) ? { unkept: true } : {}) })
     }
     return results
   }
@@ -1166,7 +1167,7 @@ async function renderChunkOnce(worker, job, { onFrame, threads, recorder = null 
     // naming it, rather than exporting without it (page-guard.js).
     guard.assertPropsServed()
     await sinkFor(sinkBlursInPage ?? (job.cinematic === true || blursInPage(job))).end()
-    return { webmPath: chunkMkv, ...(recorder ? { reads: recorder.reads(guard.blocked) } : {}), ...(at.cuts ? { cuts: at.cuts } : {}), ...(at.notes ? { notes: at.notes } : {}), ...(at.unmeasured ? { unmeasured: true } : {}) }
+    return { webmPath: chunkMkv, ...(recorder ? { reads: recorder.reads(guard.blocked) } : {}), ...(at.cuts ? { cuts: at.cuts } : {}), ...(at.notes ? { notes: at.notes } : {}), ...(at.unkept ? { unkept: true } : {}) }
   } catch (err) {
     await sink?.abort()
     rmSync(chunkMkv, { force: true })
@@ -1455,7 +1456,7 @@ async function measureExposure(worker, of) {
 async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = null) {
   if (job.cinematic === true && job.exposureSpec && !job.exposureOnly) {
     job = { ...job, exposure: await exposureOf(worker, job) }
-    if (!job.exposure) at.unmeasured = true
+    if (!job.exposure) at.unkept = true
   }
   const { id, htmlPath, width, height, frameStart, frameEnd, captureScale, subframes = 1 } = job
 
@@ -1606,6 +1607,7 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
       // What the host left out or drew differently (optional `{ notes }`; nothing from an older host).
       const hostNotes = cleanHostNotes(hosted?.notes)
       if (hostNotes.length) at.notes = hostNotes
+      if (hosted?.keep === false) at.unkept = true
       return guard
     }
     at.phase = 'overlay-capture'
