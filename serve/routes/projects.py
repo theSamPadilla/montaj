@@ -45,7 +45,7 @@ from lib import caption_ink, project_revisions
 from serve.jobs import create_job, set_done, set_error, get_job
 from serve.routes.files import drawable_upload, save_upload
 from serve.disk_full import STATUS as disk_full_status, child_disk_full, detail_for as disk_full_detail, workspace_root as disk_full_root
-from lib.disk_space import DISK_FULL, DiskFull, file_sizes, is_disk_full, preflight
+from lib.disk_space import DISK_FULL, DiskFull, file_sizes, free_bytes, is_disk_full, preflight
 from lib.canvas import SOURCE_DEFAULT, SOURCE_EXPLICIT, SOURCE_FOOTAGE, canvas_for_footage, fps_from_rate, modal_dims
 from lib.ingest import ingest_source
 from lib.project_versions import GIT_SAFE_FLAGS, commit_version
@@ -2393,6 +2393,30 @@ def _check_room_to_convert(src: str, out: str) -> None:
         preflight(os.path.dirname(out), min(size, pixels * _CONVERTED_BITS_PER_PIXEL / 8))
 
 
+def _file_stamp(path: str) -> tuple[int, int, int] | None:
+    """Tells a file from what was there under its name before. None when it can't be read."""
+    try:
+        st = os.stat(path)
+        return st.st_size, st.st_mtime_ns, st.st_ino
+    except OSError:
+        return None
+
+
+# What the disk had no room for, by the file that was to be made: the stamp of its source, and the free space from which
+# another try is worth it. That is what the check asked for, or a quarter more than there was when one ran out of room on
+# the way. An open project is looked at every ten seconds, and each of those looks would fill the disk again.
+_room_wanted: dict[str, tuple[tuple[int, int, int] | None, float]] = {}
+
+
+def _no_room_yet(out: str, src: str) -> bool:
+    """Whether the disk had no room for `out`, made from this `src`, and has not got enough more since."""
+    if out not in _room_wanted:
+        return False
+    stamp, wanted = _room_wanted[out]
+    free = free_bytes(os.path.dirname(out))
+    return stamp == _file_stamp(src) and (free is None or free < wanted)
+
+
 async def _run_look_migration_unit(unit: _LookMigrationUnit) -> str | None:
     """Drive one unit's encode through the shared step-job machinery. Returns the
     produced path, or None if the encode failed or produced something other than
@@ -2420,6 +2444,7 @@ async def _run_look_migration_unit(unit: _LookMigrationUnit) -> str | None:
         error = job.get("error")
         unit.no_room = isinstance(error, dict) and error.get("error") == DISK_FULL
         if unit.no_room:
+            _room_wanted[unit.out] = _file_stamp(unit.src), error.get("needed") or 1.25 * (error.get("free") or 0)
             logger.warning("%s stays as it is until its project is opened with more room: %s",
                            os.path.basename(unit.src), error.get("message"))
         return None
@@ -2723,7 +2748,7 @@ def _look_migration_target_srcs(unit: _LookMigrationUnit, path: str) -> list[str
 # clips so marked and at no other, so adding one never converts an older clip
 # that was placed as it is, and the project's settings stay as they are. The
 # mark goes when the converted file is written into the clip, or when it could
-# not be made.
+# not be made for any reason but a disk without room for it.
 #
 # Export does not wait on any of this: render.js's normalize pre-pass conforms
 # any clip that is still on its original inline, to the same output path this
@@ -2846,7 +2871,8 @@ def _settle_background_normalize(unit: _LookMigrationUnit) -> None:
     marker on every project it converted for that has nothing else queued. A
     failed conversion clears them too: export still conforms that clip inline,
     and a marker left set would re-run a doomed encode on every open. Only one
-    the disk had no room for stays owed: it is asked again at the next open."""
+    the disk had no room for stays owed: it is made at an open that finds more
+    room (`_no_room_yet`)."""
     done: set[str] = set()
     for project_id, project_dir, field, _item_id, _item_src, broadcaster in unit.targets:
         if field != "src" or project_dir in done:
@@ -2866,26 +2892,43 @@ def _is_fresh(out: str, src: str) -> bool:
         return False
 
 
+# What `_conversion_owed` answered for a file, and the file's stamp then: three ffprobe runs a clip, and a project whose
+# clips wait for their conversion is looked at every ten seconds.
+_owed_answers: dict[tuple[str, str], tuple[tuple[int, int, int], tuple[str, bool] | None]] = {}
+_OWED_ANSWERS_MAX = 4096
+
+
 def _conversion_owed(src: str, color_space: str, info: dict | None = None) -> tuple[str, bool] | None:
     """The converted output `src` needs in a `color_space` project and whether
     it is an SDR source into an HDR project, or None when it needs none (or
-    can't be read — export will try again, and report it). Probes, unless the
-    caller has (`info`): call it off the event loop."""
+    can't be read — export will try again, and report it). Probes a file once,
+    unless the caller has (`info`): call it off the event loop."""
     from lib.normalize import is_normalized, normalized_output_path, probe_video
     from lib.types.colorspace import detect_from_transfer, is_hdr
 
+    stamp = _file_stamp(src)
+    kept = _owed_answers.get((src, color_space))
+    if kept is not None and kept[0] == stamp:
+        return kept[1]
     try:
         info = info or probe_video(src)
-        if info is None or is_normalized(src, info, color_space):
+        if info is None:
             return None
-        tonemapped = is_hdr(detect_from_transfer(info.get("color_transfer"))) \
-            and color_space == "sdr_bt709"
-        sdr_stretch = not is_hdr(detect_from_transfer(info.get("color_transfer"))) \
-            and is_hdr(color_space)
-        return normalized_output_path(src, color_space, tonemapped=tonemapped,
-                                      sdr_stretch=sdr_stretch), sdr_stretch
+        owed = None
+        if not is_normalized(src, info, color_space):
+            tonemapped = is_hdr(detect_from_transfer(info.get("color_transfer"))) \
+                and color_space == "sdr_bt709"
+            sdr_stretch = not is_hdr(detect_from_transfer(info.get("color_transfer"))) \
+                and is_hdr(color_space)
+            owed = normalized_output_path(src, color_space, tonemapped=tonemapped,
+                                          sdr_stretch=sdr_stretch), sdr_stretch
     except (Exception, SystemExit):
         return None
+    if stamp is not None:
+        if len(_owed_answers) >= _OWED_ANSWERS_MAX:
+            _owed_answers.clear()
+        _owed_answers[src, color_space] = stamp, owed
+    return owed
 
 
 def _owes_conversions(project: dict) -> bool:
@@ -2947,6 +2990,7 @@ async def _ensure_background_normalize(
     latest: tuple[dict, str] | None = None
     swapped_now = False
     new_units: list[_LookMigrationUnit] = []
+    waiting: set[str] = set()       # the disk has no room for them yet
     for src, plan in zip(srcs, plans):
         if plan is None:
             continue
@@ -2962,6 +3006,9 @@ async def _ensure_background_normalize(
             continue
         unit = _look_migration_pending("normalize", out)
         if unit is None:
+            if _no_room_yet(out, src):
+                waiting.add(src)
+                continue
             unit = _LookMigrationUnit("normalize", src, out, color_space, sdr_stretch=sdr_stretch)
             new_units.append(unit)
         if not any(t[2] == "src" and t[1] == str(project_dir) for t in unit.targets):
@@ -2979,6 +3026,10 @@ async def _ensure_background_normalize(
 
     async with project_lock_async(project_path):
         if whole:
+            if waiting:     # the project's own marker goes once nothing is queued: these get one for themselves
+                latest = _apply_project_edits(project_path, [
+                    (item.get("id"), item["src"], BACKGROUND_NORMALIZE_KEY, True) for item in items
+                    if item["src"] in waiting]) or latest
             marked = _set_background_normalize(project_path, _background_normalize_pending(str(project_dir)))
         else:
             # A marked clip that needs none after all. One whose file is missing keeps its mark: its drive may be off.
@@ -3421,7 +3472,7 @@ async def _migrate_project_look(
         pending = units.get(("proxy", out)) or _look_migration_pending("proxy", out)
         if pending is not None:
             pending.targets.append((project_id, str(project_dir), "proxySrc", key[0], key[1], broadcaster))
-        else:
+        elif not _no_room_yet(out, real_in):
             _schedule("proxy", key, real_in, out)     # no proxy anywhere: encode it, as for a stale one
 
     for item in master_candidates:

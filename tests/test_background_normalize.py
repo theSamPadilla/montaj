@@ -36,6 +36,8 @@ PID = "77777777-7777-4777-8777-777777777777"
 
 @pytest.fixture(autouse=True)
 def _clean_state():
+    projects_mod._room_wanted.clear()
+    projects_mod._owed_answers.clear()
     projects_mod._look_migration_queue.clear()
     projects_mod._look_migration_current = None
     projects_mod._look_migration_converting = None
@@ -495,11 +497,19 @@ def _open(project_dir: Path) -> dict:
     return _read(project_dir)
 
 
+def _create_and_settle(project_dir: Path) -> None:
+    async def _run():
+        await _ensure_background_normalize(PID, project_dir, _read(project_dir), None, created=True)
+        await _settle()
+    asyncio.run(_run())
+
+
 @pytest.fixture
 def room(monkeypatch) -> dict:
     """How many bytes the disk has free. The clip of `_make_project` has 6; its conversion may take a quarter more."""
     state = {"free": 6}
-    monkeypatch.setattr(disk_space, "free_bytes", lambda path: state["free"])
+    for mod in (disk_space, projects_mod):
+        monkeypatch.setattr(mod, "free_bytes", lambda path: state["free"])
     return state
 
 
@@ -508,12 +518,7 @@ def test_a_conversion_the_disk_has_no_room_for_is_made_at_the_first_open_with_ro
         workspace, encodes, probes, room, caplog, color_space):
     probes["transfer"] = "bt709" if color_space == "hdr_hlg" else "arib-std-b67"
     project_dir, src = _make_project(workspace, color_space=color_space)
-
-    async def _run():
-        await _ensure_background_normalize(PID, project_dir, _read(project_dir), None, created=True)
-        await _settle()
-
-    asyncio.run(_run())
+    _create_and_settle(project_dir)
     waits = _read(project_dir)
     for clip in (track_items(waits)[0][0], waits["sources"][0]):
         assert clip["src"] == str(src) and clip[BACKGROUND_NORMALIZE_KEY] is True
@@ -531,33 +536,126 @@ def test_a_conversion_the_disk_has_no_room_for_is_made_at_the_first_open_with_ro
             (str(src), _converted(src)) if color_space == "hdr_hlg" else (_swapped(src, color_space), None))
 
 
-def test_a_conversion_that_runs_out_of_room_stays_owed(workspace, encodes, probes):
-    """Something else took the room meanwhile. Any other failure is final (the test above)."""
-    encodes.fail_normalize = {"error": "disk_full", "message": "Not enough disk space."}
+def _ran_out(free) -> dict:
+    """What an encode ends with that filled the disk: the free space once its unfinished file is gone."""
+    return {"error": "disk_full", "message": "Not enough disk space.", "needed": None, "free": free}
+
+
+@pytest.mark.parametrize("marker", ["the project", "its clips"])
+def test_a_conversion_that_runs_out_of_room_stays_owed(workspace, encodes, probes, room, caplog, marker):
+    """The guess was too low, or something else took the room. Any other failure is final (the test above). An editor
+    looks at an open project every ten seconds, and each look used to fill the disk once more: 6 times in a minute, and
+    saves were turned away meanwhile. It is tried again when there is a quarter more room than it ran out of."""
+    room["free"], encodes.fail_normalize = 800, _ran_out(800)
     project_dir, src = _make_project(workspace)
-
-    async def _run():
-        await _ensure_background_normalize(PID, project_dir, _read(project_dir), None, created=True)
-        await _settle()
-
-    asyncio.run(_run())
+    _create_and_settle(project_dir)
     assert track_items(_read(project_dir))[0][0][BACKGROUND_NORMALIZE_KEY] is True
+    if marker == "the project":     # another project of this clip, new or open as long, owes it with its own marker
+        owes = _read(project_dir)
+        owes["settings"][BACKGROUND_NORMALIZE_KEY] = True
+        for clip in (track_items(owes)[0][0], owes["sources"][0]):
+            del clip[BACKGROUND_NORMALIZE_KEY]
+        _write(project_dir, owes)
 
-    encodes.fail_normalize = False
+    asked = probes["count"]
+    for room["free"] in [800, 0, None, 999] * 5:
+        looked = _open(project_dir)
+        for clip in (track_items(looked)[0][0], looked["sources"][0]):
+            assert clip["src"] == str(src) and clip[BACKGROUND_NORMALIZE_KEY] is True
+        assert BACKGROUND_NORMALIZE_KEY not in looked["settings"]
+    assert len(encodes.normalize) == 1 and probes["count"] == asked and caplog.text.count("screen.MP4") == 1
+
+    encodes.fail_normalize, room["free"] = False, 1000
     _assert_cached(track_items(_open(project_dir))[0][0], src, proxy_path_for(str(src)))
     assert len(encodes.normalize) == 2
 
 
-def test_a_preview_without_room_is_said_in_the_log_too_and_owes_nothing(workspace, encodes, probes, caplog):
-    encodes.fail_proxy = {"error": "disk_full", "message": "Not enough disk space."}
+def test_each_try_without_room_asks_for_more_than_it_had(workspace, encodes, probes, room):
+    room["free"], encodes.fail_normalize = 800, _ran_out(800)
+    project_dir, _src = _make_project(workspace)
+    _write(project_dir, {**_read(project_dir), "settings": {"colorSpace": "hdr_hlg", BACKGROUND_NORMALIZE_KEY: True}})
+    for free, tries in [(800, 1), (999, 1), (1000, 2), (1200, 2), (1250, 3), (300, 3), (1562, 3), (1563, 4)]:
+        room["free"], encodes.fail_normalize = free, _ran_out(free)
+        _open(project_dir)
+        assert len(encodes.normalize) == tries, free
+
+
+@pytest.mark.parametrize("had", [0, None], ids=["nothing free", "free space that can't be read"])
+def test_a_try_that_says_no_number_is_made_again_once_there_is_any_room(workspace, encodes, probes, room, had):
+    room["free"], encodes.fail_normalize = 800, _ran_out(had)
+    project_dir, src = _make_project(workspace)
+    _create_and_settle(project_dir)
+    for room["free"] in (had, had, had):
+        _open(project_dir)
+    assert len(encodes.normalize) == 1
+    encodes.fail_normalize, room["free"] = False, 9
+    _assert_cached(track_items(_open(project_dir))[0][0], src, proxy_path_for(str(src)))
+
+
+def test_a_new_clip_does_not_wait_for_the_room_another_of_its_name_wanted(workspace, encodes, probes, room):
+    room["free"], encodes.fail_normalize = 800, _ran_out(800)
+    project_dir, src = _make_project(workspace)
+    _create_and_settle(project_dir)
+    _open(project_dir)
+    assert len(encodes.normalize) == 1
+
+    src.write_bytes(b"another clip")
+    encodes.fail_normalize = False
+    assert track_items(_open(project_dir))[0][0]["normalizedSrc"] == _converted(src)
+
+
+def test_a_preview_without_room_is_said_in_the_log_too_and_owes_nothing(workspace, encodes, probes, room, caplog):
+    room["free"], encodes.fail_proxy = 800, _ran_out(800)
     project_dir, src = _make_project(workspace, lazy=False)
     Path(proxy_path_for(str(src))).unlink()
-    clip = track_items(_open(project_dir))[0][0]
-    assert len(encodes.proxy) == 1 and "screen.MP4" in caplog.text and "Not enough disk space." in caplog.text
-    assert BACKGROUND_NORMALIZE_KEY not in clip
+    for room["free"] in (800, 800, 999):       # and it is not made again at each look, either
+        clip = track_items(_open(project_dir))[0][0]
+        assert BACKGROUND_NORMALIZE_KEY not in clip and "proxySrc" not in clip
+    assert len(encodes.proxy) == 1 and caplog.text.count("screen.MP4") == 1 and "Not enough disk space." in caplog.text
 
-    encodes.fail_proxy = None
+    encodes.fail_proxy, room["free"] = None, 1000
     assert track_items(_open(project_dir))[0][0]["proxySrc"] == proxy_path_for(str(src)) and len(encodes.proxy) == 2
+
+
+def test_looking_at_a_project_whose_clips_wait_reads_each_clip_once(workspace, encodes, probes):
+    """What a clip owes is three ffprobe runs, and the editor looks at an open project every ten seconds."""
+    project_dir, src = _make_project(workspace)
+
+    async def _run():
+        encodes.gate = asyncio.Event()
+        await _ensure_background_normalize(PID, project_dir, _read(project_dir), None, created=True)
+        for _ in range(5):
+            await get_project(PID, project_dir=project_dir)
+        assert probes["count"] == 1
+
+        os.utime(src, ns=(1, 1))        # another file under its name
+        await get_project(PID, project_dir=project_dir)
+        await get_project(PID, project_dir=project_dir)
+        assert probes["count"] == 2
+        encodes.gate.set()
+        await _settle()
+
+    asyncio.run(_run())
+    assert len(encodes.normalize) == 1
+
+
+def test_a_clip_that_could_not_be_read_is_asked_again(workspace, probes, monkeypatch):
+    import lib.normalize as normalize_mod
+
+    _project_dir, src = _make_project(workspace)
+    answers, read = [None, RuntimeError("ffprobe"), "yes"], normalize_mod.probe_video
+
+    def probe(path):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return read(path) if answer else None
+
+    monkeypatch.setattr(normalize_mod, "probe_video", probe)
+    owed = [projects_mod._conversion_owed(str(src), "hdr_hlg") for _ in range(4)]
+    assert owed == [None, None, (_converted(src), True), (_converted(src), True)] and answers == []
+    assert projects_mod._conversion_owed(str(src) + ".gone", "hdr_hlg", {"color_transfer": "bt709", "pix_fmt": "yuv420p"}) is not None
+    assert (str(src) + ".gone", "hdr_hlg") not in projects_mod._owed_answers
 
 
 def test_room_for_a_conversion_is_guessed_by_its_size_or_its_pictures(tmp_path, monkeypatch, room):
