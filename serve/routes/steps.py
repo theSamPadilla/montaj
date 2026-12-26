@@ -16,7 +16,7 @@ from lib.credentials import CredentialError, build_env_overlay
 from lib.path_match import spaced_twins
 from lib.step_schema import flag_value
 from serve.audio_conform import _low_priority
-from serve.disk_full import STATUS as disk_full_status, child_disk_full, workspace_root as disk_full_root
+from serve.disk_full import STATUS as disk_full_status, DiskFull, child_disk_full, http_error as disk_full_error, workspace_root as disk_full_root
 from serve.common import (
     MONTAJ_ROOT,
     find_project_dir,
@@ -940,7 +940,9 @@ def _normalize_sync(input_path: str, color_space: str, explicit_out: str | None,
 
     try:
         result_path = normalize(input_path, out, color_space, info=info, priority=priority)
-    except SystemExit:
+    except SystemExit as stopped:
+        if isinstance(stopped.__cause__, DiskFull):
+            raise disk_full_error(stopped.__cause__)
         raise server_error("normalize_failed", "Normalization failed — check ffmpeg and zscale availability")
 
     return {"path": result_path or out, "skipped": False}

@@ -110,20 +110,30 @@ TOOL_TAIL_LINES = 20
 # tags (a title ending in the full-disk sentence): never a report of its own.
 _FFMPEG_DESCRIPTION = re.compile(r"^(Input|Output|Stream) #")
 
+# What an encoder says about its work when it is closed, also after the error that ended it: x264 with B-frames prints
+# 17 lines, so the error stood 23 lines from the end. Never an error itself, so it takes no place in a tail. Only these
+# lines: x264 reports its real errors with the same head. Twin: STATISTICS in montaj_assets/render/ffmpeg-error.js.
+FFMPEG_STATISTICS = re.compile(
+    r"^\[libx264(?:rgb)? @ [^\]]+\] (?:frame [IPB]:|consecutive B-frames:|mb [IPB] |field mbs:|final ratefactor:"
+    r"|direct mvs |8x8 transform |coded y|i(?:16|8|8c|4) |Weighted P-Frames:|ref [PB] L|SSIM |PSNR |kb/s:)"
+    r"|^\[aac @ [^\]]+\] Qavg:|^x265 \[info\]: |^encoded \d+ frames in ")
+
 
 def tool_reported_disk_full(text) -> bool:
     """True when a child's `text` reports a full disk in the tool's own words:
-    one of its last TOOL_TAIL_LINES lines (JSON lines skipped) is the tool's
-    own error report ending with `_TOOL_LINE`, or its last line is a
-    traceback's `_PY_LINE`. A report is never indented: ffmpeg indents its
-    `Metadata:` blocks and stream details (where a clip's tags print), and
-    `Input #` / `Output #` / `Stream #` lines describe media, so neither
-    counts. What counts: ffmpeg's `Error writing trailer:`, `Error closing
-    file:`, `av_interleaved_write_frame():`, `Error muxing a packet`, or any
-    unindented `<path>: No space left on device` (git's `fatal: ...` too)."""
+    one of its last TOOL_TAIL_LINES lines (JSON lines and an encoder's closing
+    statistics skipped) is the tool's own error report ending with
+    `_TOOL_LINE`, or its last line is a traceback's `_PY_LINE`. A report is
+    never indented: ffmpeg indents its `Metadata:` blocks and stream details
+    (where a clip's tags print), and `Input #` / `Output #` / `Stream #` lines
+    describe media, so neither counts. What counts: ffmpeg's `Error writing
+    trailer:`, `Error closing file:`, `av_interleaved_write_frame():`, `Error
+    muxing a packet`, or any unindented `<path>: No space left on device`
+    (git's `fatal: ...` too)."""
     if not isinstance(text, str):
         return False
-    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("{")]
+    lines = [ln.rstrip() for ln in text.splitlines()
+             if ln.strip() and not ln.lstrip().startswith("{") and not FFMPEG_STATISTICS.match(ln)]
     if not lines:
         return False
     for ln in lines[-TOOL_TAIL_LINES:]:
@@ -311,9 +321,10 @@ def remove_partial(path) -> None:
 
 def print_and_exit(err: DiskFull, code: int = 1):
     """A CLI or step's answer to a full disk: its one JSON error line on
-    stderr (the steps' own error convention, lib/common.fail), exit `code`."""
+    stderr (the steps' own error convention, lib/common.fail), exit `code`.
+    A caller in the same process finds `err` as the SystemExit's cause."""
     print(json.dumps(err.detail()), file=sys.stderr, flush=True)
-    sys.exit(code)
+    raise SystemExit(code) from err
 
 
 _previous_hook = None
