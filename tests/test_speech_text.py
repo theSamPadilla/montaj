@@ -17,7 +17,7 @@ def load_project(tmp_path):
     """tmp_path copy of the fixture folder with the /FIXTURE placeholder rewritten."""
     d = tmp_path / "fx"
     shutil.copytree(FIX, d)
-    raw = (d / "project.json").read_text().replace("/FIXTURE", str(d))
+    raw = (d / "project.json").read_text().replace("/FIXTURE", json.dumps(str(d))[1:-1])
     return json.loads(raw), str(d)
 
 

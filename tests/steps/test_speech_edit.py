@@ -22,7 +22,7 @@ def git(d, *args):
 def fixture_copy(tmp_path):
     d = tmp_path / "fx"
     shutil.copytree(FIX, d)
-    (d / "project.json").write_text((d / "project.json").read_text().replace("/FIXTURE", str(d)))
+    (d / "project.json").write_text((d / "project.json").read_text().replace("/FIXTURE", json.dumps(str(d))[1:-1]))
     git(d, "init", "-q")
     git(d, "add", "project.json")
     git(d, "commit", "-q", "-m", "init")

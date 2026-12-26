@@ -26,7 +26,7 @@ def env(tmp_path):
     pdir = tmp_path / "proj"
     shutil.copytree(FIX, pdir)
     pj = pdir / "project.json"
-    pj.write_text(pj.read_text().replace("/FIXTURE", str(pdir)))
+    pj.write_text(pj.read_text().replace("/FIXTURE", json.dumps(str(pdir))[1:-1]))
     _git(pdir, "init", "-q")
     _git(pdir, "add", "project.json")
     _git(pdir, "commit", "-q", "-m", "init")

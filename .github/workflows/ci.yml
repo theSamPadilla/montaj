@@ -306,6 +306,8 @@ jobs:
     continue-on-error: true
     env:
       PYTHONUTF8: '1'
+      # Else serve starts its web dev server with `npm`, which Windows knows only as npm.cmd.
+      MONTAJ_HEADLESS: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
