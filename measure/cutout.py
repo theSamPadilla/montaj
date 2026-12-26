@@ -62,9 +62,9 @@ def keep(path, at, name):
 work = pathlib.Path(tempfile.mkdtemp(prefix="cut-", dir=os.environ.get("RUNNER_TEMP")))
 person = pathlib.Path(sys.argv[2]).resolve() / "tests" / "fixtures" / "remove_bg" / "person.jpg"
 # The picture as a phone would record it: its light put into HLG (203 nits for white), 10 bit HEVC, tagged. A slow zoom, 4 s; a long clip so that its conversion takes a while.
-hlg = "zscale=tin=iec61966-2-1:pin=bt709:min=gbr:t=linear:npl=203,format=gbrpf32le,zscale=p=bt2020:t=arib-std-b67:m=bt2020nc:r=tv:npl=1000,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv"
+hlg = "format=yuv444p,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt2020:t=arib-std-b67:m=bt2020nc:r=tv:npl=203,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv"
 seconds = 12
-ff("-loop", 1, "-framerate", 30, "-t", seconds, "-i", person, "-f", "lavfi", "-t", seconds, "-i", "sine=f=300", "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},format=gbrp,{hlg}", "-map", "0:v", "-map", "1:a",
+ff("-loop", 1, "-framerate", 30, "-t", seconds, "-i", person, "-f", "lavfi", "-t", seconds, "-i", "sine=f=300", "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},{hlg}", "-map", "0:v", "-map", "1:a",
    "-c:v", "libx265", "-preset", "ultrafast", "-crf", 16, "-x265-params", "log-level=error:keyint=30", "-tag:v", "hvc1", "-c:a", "aac", work / "phone.mov")
 tag = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer,pix_fmt", "-of", "csv=p=0", str(work / "phone.mov")], capture_output=True, text=True).stdout.strip()
 assert "arib-std-b67" in tag, tag
