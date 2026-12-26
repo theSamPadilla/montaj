@@ -33,7 +33,7 @@ async function measured({ page, job }) {
   say('measure', name(job))
   const m = mode()
   if (m === 'fails') throw new Error('the graphics chip was busy')
-  if (m === 'crashes') { page.goto('chrome://crash').catch(() => {}); await page.waitForFunction(() => false, { timeout: 0 }) }
+  if (m === 'crashes') { (await page.createCDPSession()).send('Page.crash').catch(() => {}); await page.waitForFunction(() => false, { timeout: 0 }) }
   if (m === 'no knee') return { k: 7 }
   return { k: own(job), knee: 0.4 }
 }
