@@ -35,6 +35,22 @@ def test_tail_tolerates_none_and_bytes():
     assert ffmpeg_error_tail(STDERR.encode()).endswith(REAL)
 
 
+@pytest.mark.parametrize("encoder", ["libx264", "libx265"])
+def test_tail_drops_an_encoders_closing_statistics(encoder):
+    from common import ffmpeg_error_tail
+    path = os.path.join(os.path.dirname(__file__), "fixtures", "ffmpeg_full_disk", f"{encoder}.txt")
+    with open(path, encoding="utf-8") as f:
+        tail = ffmpeg_error_tail(f.read())
+    assert "Error writing trailer: No space left on device" in tail and tail.endswith("Conversion failed!")
+    assert "Avg QP" not in tail and "Qavg" not in tail
+
+
+def test_tail_keeps_an_encoders_errors():
+    from common import ffmpeg_error_tail
+    errors = "[libx264 @ 0x1] height not divisible by 2 (960x541)\nx265 [error]: unable to open encoder\n"
+    assert ffmpeg_error_tail(errors) == errors.strip()
+
+
 def test_normalize_encode_failure_carries_real_reason(monkeypatch, tmp_path, capsys):
     from lib import normalize
     r = types.SimpleNamespace(returncode=1, stderr=STDERR, stdout="")

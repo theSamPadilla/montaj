@@ -1649,6 +1649,37 @@ export function buildImageItemFilterParts(item, vw, vh, idx, videoLabel, duratio
     : { inputArgs, filterParts, newVideoLabel }
 }
 
+/** Twin of lib/normalize.py HDR_TO_SDR_DENOISE_VF. */
+export const HDR_TO_SDR_DENOISE_VF = 'hqdn3d=1.5:1.5:3:3'
+
+/**
+ * The head of the chain of a clip that is read before it has been converted (`item.convertTo`, render.js
+ * clipsReadDirectly), in place of its trim: every step lib/normalize.py's conversion takes, in its order and at the
+ * clip's own size, so that what follows gets the frames the converted file would have given, without the file.
+ * `_build_ffmpeg_cmd` there is its twin (tests/test_converted_while_reading.py compares the two).
+ *
+ * The times come first. An encoder writes its pictures on the steps of the clip's frame rate, so the converted file's
+ * lie exactly there; a phone's own are a tick early or late, and against the segment's grid a picture a tick late is
+ * shown one frame later: one doubled, one missing. `near` is where the input seek went, for the steps count from the
+ * clip's start. 1/120000 s holds a frame of every usual rate, 29.97 and 23.976 included, without a remainder.
+ *
+ * @param {object} item          the clip as render.js stamped it, `colorTransfer` being the original's own
+ * @param {{near: number, fine: string} | null} seek  twoStageSeek's
+ * @param {number} srcDur        source seconds the segment takes
+ */
+function conversionHead(item, seek, srcDur, { zscaleAvailable, lut3dAvailable }) {
+  const from = detectFromTransfer(item.colorTransfer)
+  const srcUntagged = item.colorTransfer === 'unknown'
+  const near = seek ? seek.near : 0
+  const onItsSteps = `settb=1/120000,setpts='if(gt(FR,0),round((round((T+${near})*FR)/FR-${near})/TB),PTS)',`
+  const denoise = isHdr(from) && !isHdr(item.convertTo) ? `${HDR_TO_SDR_DENOISE_VF},` : ''
+  const trim = seek ? `trim=start=${seek.fine}:duration=${ffSeconds(srcDur)},` : ''
+  // The master look, whatever --sdr-curve says: the converted file is graded with it too.
+  const conversion = buildColorConversionFilter(from, item.convertTo, zscaleAvailable, { hasLut3d: lut3dAvailable, srcUntagged })
+    || (srcUntagged ? UNTAGGED_AS_BT709_VF : '')
+  return `${onItsSteps}${trim}${denoise}${conversion ? `${conversion},` : ''}format=${specFor(item.convertTo).outputPixFmt},`
+}
+
 /**
  * Build filter-graph parts for one video clip item.
  * Does NOT include the audio extraction step — that stays in the caller.
@@ -1686,6 +1717,14 @@ export function buildVideoItemFilterParts(item, vw, vh, idx, videoLabel, opts) {
   const { segStart, duration, projectColorSpace, zscaleAvailable,
           lut3dAvailable, sdrCurve, cropBudgetPx } = opts
 
+  // A clip read before it has been converted: conversionHead gives the converted file's frames, so everything below
+  // sees the item as it would be on that file.
+  const unconverted = item.convertTo ? item : null
+  if (unconverted) {
+    const spec = specFor(item.convertTo)
+    item = { ...item, colorTransfer: spec.transferValues[0], probedPixFmt: spec.outputPixFmt }
+  }
+
   // Geometry comes from the shared resolver — see @bycrux/timeline-core's
   // src/geometry.js. This file used to carry its own copy of the formula; three
   // copies lived here and a fourth in the editor, which is what KNOWN-DIVERGENCES
@@ -1722,7 +1761,7 @@ export function buildVideoItemFilterParts(item, vw, vh, idx, videoLabel, opts) {
 
   // ProRes 4444 (.mov from remove-bg) has alpha: format=auto. A 10-bit canvas
   // composites at yuv420p10 either way (§619).
-  const ovFmt = ':format=' + compositeFormat(opts.canvasPixFmt, item.src.endsWith('.mov') ? 'auto' : 'yuv420')
+  const ovFmt = ':format=' + compositeFormat(opts.canvasPixFmt, item.src.endsWith('.mov') && !unconverted ? 'auto' : 'yuv420')
 
   const itemColorSpace = detectFromTransfer(item.colorTransfer)
   // The key this item's conversion starts from. render.js's per-layer SDR pass
@@ -1793,7 +1832,8 @@ export function buildVideoItemFilterParts(item, vw, vh, idx, videoLabel, opts) {
       ? [...seekArgs(seek.near), '-t', ffSeconds(Number(seek.fine) + srcDur + 1), '-i', item.src]
       : ['-t', ffSeconds(srcDur), '-i', item.src]),
   ]
-  const trimStep = seek ? `trim=start=${seek.fine}:duration=${ffSeconds(srcDur)},` : ''
+  const trimStep = unconverted ? conversionHead(unconverted, seek, srcDur, { zscaleAvailable, lut3dAvailable })
+    : seek ? `trim=start=${seek.fine}:duration=${ffSeconds(srcDur)},` : ''
   const audioTrim = seek ? `atrim=start=${seek.fine}:duration=${ffSeconds(srcDur)}` : `atrim=0:${ffSeconds(srcDur)}`
   const filterParts = []
 
