@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -51,6 +52,15 @@ def test_shots_split_where_the_picture_changes_and_score_the_moving_one(clip):
     assert round(found[-1]["end"], 1) == 7.0
     assert [s["n"] for s in found] == [1, 2, 3]
     assert found[1]["motion"] > found[0]["motion"] and found[1]["motion"] > found[2]["motion"]
+
+
+def test_a_temp_folder_whose_name_a_filter_would_read_is_no_matter(clip, tmp_path, monkeypatch):
+    """As every folder on Windows is: its colon and backslashes mean something to an ffmpeg filter."""
+    usual = sh.detect(str(clip))
+    odd = tmp_path / "it's one, two; [three]"
+    odd.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(odd))
+    assert sh.detect(str(clip)) == usual
 
 
 def test_too_many_shots_merge_down_to_the_cap_shortest_first():
