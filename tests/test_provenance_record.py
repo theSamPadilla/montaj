@@ -214,21 +214,59 @@ def test_a_key_is_the_composed_spelling_of_its_name(env):
     _touch(pdir, decomposed)
     r = _post(pid, decomposed, {"kind": "user", "via": "drop"})
     assert r.status_code == 200, r.text
-    assert r.json()["path"] == unicodedata.normalize("NFC", "café.png") != decomposed
+    key = unicodedata.normalize("NFC", "café.png")
+    assert r.json()["path"] == key != decomposed
+    for data, stale in ((b"x", False), (b"another file", True)):
+        _touch(pdir, decomposed, data=data)
+        listed = client.get(f"/api/projects/{pid}/provenance").json()["provenance"][key]
+        assert listed.get("stale", False) is stale
+
+
+def test_a_file_that_cannot_be_looked_at_is_out_of_date_and_the_others_are_listed(env):
+    """A name too long for the disk, and a file in a folder nobody may read."""
+    pid, pdir = env
+    _touch(pdir, "a.png", "locked/b.png")
+    entry = {"kind": "ai", "provider": "gemini", "step": "generate_image", "at": "2026-10-20T14:03:09+00:00"}
+    (pdir / "assets" / ".provenance.json").write_text(json.dumps({k: entry for k in ("a.png", "x" * 300, "locked/b.png")}))
+    (pdir / "locked").chmod(0)
+    try:
+        locked = not os.path.exists(pdir / "locked" / "b.png")   # not for root, and not on Windows
+        listed = client.get(f"/api/projects/{pid}/provenance")
+        generated = client.get(f"/api/projects/{pid}/generated")
+    finally:
+        (pdir / "locked").chmod(0o755)
+    assert listed.status_code == 200, listed.text
+    stale = {k for k, e in listed.json()["provenance"].items() if e.get("stale")}
+    assert stale == {"x" * 300, *(["locked/b.png"] if locked else [])}
+    assert generated.status_code == 200, generated.text
+    assert set(generated.json()["generated"]) == {"a.png", "x" * 300, "locked/b.png"} - stale
+
+
+def test_a_missing_file_whose_decomposed_name_is_too_long_is_refused_alone(env):
+    """A Korean syllable is 3 bytes composed and 9 decomposed: 244 of the 255 a name may have, and 724."""
+    pid, pdir = env
+    _touch(pdir, "a.png")
+    long = unicodedata.normalize("NFC", "각" * 80) + ".png"
+    entry = {"kind": "user", "via": "drop"}
+    written, refused = provenance.record_many(pdir, [("a.png", entry), (long, entry)])
+    assert list(written) == ["a.png"]
+    assert [(path, e.code) for path, e in refused] == [(long, "file_not_found")]
+    assert set(_record(pdir)) == {"a.png"}
 
 
 def test_a_record_past_the_cap_drops_the_entries_whose_file_is_gone(env, monkeypatch):
     pid, pdir = env
-    _touch(pdir, *(f"old{i}.png" for i in range(5)), "kept.png", "new.png")
+    kept = unicodedata.normalize("NFD", "café.png")   # and the file is found by its other spelling
+    _touch(pdir, *(f"old{i}.png" for i in range(5)), kept, "new.png")
     for i in range(5):
         _post(pid, f"old{i}.png", {"kind": "user", "via": "drop"})
-    _post(pid, "kept.png", {"kind": "user", "via": "drop"})
+    _post(pid, kept, {"kind": "user", "via": "drop"})
     for i in range(5):
         (pdir / f"old{i}.png").unlink()
     monkeypatch.setattr(provenance, "_RECORD_MAX_BYTES", len((pdir / "assets" / ".provenance.json").read_bytes()))
     r = _post(pid, "new.png", {"kind": "user", "via": "drop"})
     assert r.status_code == 200, r.text
-    assert set(_record(pdir)) == {"kept.png", "new.png"}
+    assert set(_record(pdir)) == {unicodedata.normalize("NFC", kept), "new.png"}
 
 
 def test_a_full_record_with_nothing_to_drop_is_refused_and_kept(env, monkeypatch):

@@ -235,9 +235,15 @@ def merged(project_dir) -> dict:
 
 def _file_of(project_dir, key: str) -> Path:
     """The file a key names. Off a Mac a disk keeps the two spellings of a name apart,
-    and a file that came from one may have the decomposed."""
+    and a file that came from one may have the decomposed: that one, if it is there.
+    Never raises: a file that can't be looked at (a folder that can't be read, a name
+    too long for the disk, as a decomposed one may be) is the path it came as."""
     file = Path(project_dir, key)
-    return file if file.exists() else Path(project_dir, unicodedata.normalize("NFD", key))
+    if not os.path.exists(file):
+        decomposed = Path(project_dir, unicodedata.normalize("NFD", key))
+        if os.path.exists(decomposed):
+            return decomposed
+    return file
 
 
 def _is_stale(project_dir, key: str, entry: dict) -> bool:
