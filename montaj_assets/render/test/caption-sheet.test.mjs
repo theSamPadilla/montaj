@@ -1,5 +1,5 @@
 // Captions, many frames to a picture (caption-sheet.js): the parts that need no browser. Which chunks may be captured that way,
-// where the strip lies, how the drawn rows are read from a screenshot, and what the chunk's ffmpeg is told.
+// where the strip lies, what is read from a screenshot, and what the chunk's ffmpeg is told.
 // Run: node --test montaj_assets/render/test/caption-sheet.test.mjs
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { deflateSync } from 'node:zlib'
 
 import { captionTemplatePath } from '../caption-spec.js'
-import { bouncing, whyNotSheets, planStrip, drawnRows, sheetFilter } from '../caption-sheet.js'
+import { bouncing, whyNotSheets, planStrip, readPicture, sheetFilter } from '../caption-sheet.js'
 import { chunkEncodeArgs } from '../renderer.js'
 
 const STYLES = ['word-by-word', 'pop', 'karaoke', 'subtitle', 'highlight-box', 'outline', 'clean', 'accent', 'plate', 'phrase']
@@ -46,6 +46,15 @@ test('anything else is known before the page opens', () => {
   for (const captureScale of [1.0601, 4 / 3, 1.5, 5 / 3]) no({ captureScale })
   no({ frameStart: 100, frameEnd: 9101 })
   assert.equal(whyNotSheets(job({ frameStart: 100, frameEnd: 9100 })), null, 'half of ten minutes at 30 fps')
+})
+
+test('MONTAJ_CAPTION_SHEETS=0 turns it off, for every chunk', (t) => {
+  const was = process.env.MONTAJ_CAPTION_SHEETS
+  t.after(() => { if (was === undefined) delete process.env.MONTAJ_CAPTION_SHEETS; else process.env.MONTAJ_CAPTION_SHEETS = was })
+  for (const [value, why] of [['0', 'MONTAJ_CAPTION_SHEETS is 0'], ['1', null], ['', null]]) {
+    process.env.MONTAJ_CAPTION_SHEETS = value
+    assert.equal(whyNotSheets(job()), why, `set to '${value}'`)
+  }
 })
 
 test('a Mac where pages do not bounce, or that does not say: captured one by one, and asked once', () => {
@@ -194,15 +203,20 @@ function png(w, h, ink, { colour = 6, filter = 0 } = {}) {
   return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', data.subarray(0, 9)), chunk('IDAT', data.subarray(9)), chunk('IEND', Buffer.alloc(0))])
 }
 
-test('the drawn rows of a screenshot: the first with anything on it, and the one after the last', () => {
+test('what is drawn on a screenshot: the first row with anything on it and the one after the last, and whether anything is in a place', () => {
   const size = { width: 20, height: 40 }
-  assert.deepEqual(drawnRows(png(20, 40, [[3, 7], [19, 12], [0, 31]]), size), [7, 32])
-  assert.deepEqual(drawnRows(png(20, 40, [[0, 0], [19, 39]]), size), [0, 40])
-  assert.equal(drawnRows(png(20, 40, []), size), null)
+  const rows = (...a) => { const { first, end } = readPicture(png(20, 40, ...a), size); return [first, end] }
+  assert.deepEqual(rows([[3, 7], [19, 12], [0, 31]]), [7, 32])
+  assert.deepEqual(rows([[0, 0], [19, 39]]), [0, 40])
+  assert.deepEqual(rows([]), [40, 40])
+  const { ink } = readPicture(png(20, 40, [[3, 7], [19, 12]]), size)
+  for (const place of [[7, 8], [0, 40], [7, 8, 3, 4], [-5, 7.1, 3.9, 4], [12.9, 99, 18.5, 99], [12, 13, -9, 20]]) assert.equal(ink(1, ...place), true, String(place))
+  for (const place of [[0, 7], [8, 12], [13, 40], [7, 8, 0, 3], [7, 8, 4, 20], [12, 13, -9, 19], [0, 40, 20, 30], [40, 50], [-9, 0]]) assert.equal(ink(1, ...place), false, String(place))
+  assert.equal(ink(2, 0, 40), false, 'a trace is less than was asked for')
   // A picture that cannot be read this way counts as drawn all over, which captures the chunk one by one.
-  assert.deepEqual(drawnRows(png(20, 40, [], { filter: 1 }), size), [0, 40])
-  assert.deepEqual(drawnRows(png(20, 40, [], { colour: 2 }), size), [0, 40])
-  assert.throws(() => drawnRows(png(20, 40, []), { width: 40, height: 80 }), /20x40, not 40x80/)
+  assert.deepEqual(rows([], { filter: 1 }), [0, 40])
+  assert.deepEqual(rows([], { colour: 2 }), [0, 40])
+  assert.throws(() => readPicture(png(20, 40, []), { width: 40, height: 80 }), /20x40, not 40x80/)
 })
 
 test('a sheet only changes how the chunk\'s ffmpeg reads its pictures: the output side stays as it was', () => {

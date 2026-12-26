@@ -141,7 +141,8 @@ _FFMPEG_BANNER = re.compile(
 
 
 def ffmpeg_error_tail(stderr, lines: int = 10) -> str:
-    """The last `lines` non-empty lines of ffmpeg's stderr, banner dropped.
+    """The last `lines` non-empty lines of ffmpeg's stderr, its banner and an
+    encoder's closing statistics dropped.
 
     ffmpeg's stderr opens with a ~2,000-character version/configuration banner
     and puts the real reason last. Wrapping the whole thing (or a short
@@ -150,7 +151,8 @@ def ffmpeg_error_tail(stderr, lines: int = 10) -> str:
     """
     if isinstance(stderr, bytes):
         stderr = stderr.decode("utf-8", "replace")
-    kept = [l for l in (stderr or "").splitlines() if l.strip() and not _FFMPEG_BANNER.match(l)]
+    kept = [l for l in (stderr or "").splitlines()
+            if l.strip() and not _FFMPEG_BANNER.match(l) and not _disk_space.FFMPEG_STATISTICS.match(l)]
     return "\n".join(kept[-lines:])
 
 

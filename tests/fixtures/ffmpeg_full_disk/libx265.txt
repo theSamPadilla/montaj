@@ -1,0 +1,29 @@
+Output #0, mp4, to '/v/out.mp4':
+  Metadata:
+    encoder         : Lavf63.1.101
+  Stream #0:0: Video: hevc (hev1 / 0x31766568), yuv420p(tv, progressive), 960x540 [SAR 1:1 DAR 16:9], q=2-31, 30 fps, 15360 tbn
+    Metadata:
+      encoder         : Lavc63.1.101 libx265
+    Side data:
+      CPB properties: bitrate max/min/avg: 0/0/0 buffer size: 0 vbv_delay: N/A
+  Stream #0:1: Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, mono, fltp, 69 kb/s
+    Metadata:
+      encoder         : Lavc63.1.101 aac
+frame=    2 fps=0.0 q=26.0 size=       0KiB time=00:00:00.12 bitrate=   2.8kbits/s speed=0.254x elapsed=0:00:00.50    frame=    6 fps=5.9 q=28.4 size=     256KiB time=00:00:00.19 bitrate=10924.5kbits/s speed=0.189x elapsed=0:00:01.01    frame=   11 fps=7.2 q=28.4 size=     512KiB time=00:00:00.30 bitrate=13982.2kbits/s speed=0.197x elapsed=0:00:01.52    frame=   16 fps=7.9 q=28.4 size=     768KiB time=00:00:00.46 bitrate=13482.4kbits/s speed=0.23x elapsed=0:00:02.02    frame=   21 fps=8.3 q=28.4 size=    1024KiB time=00:00:00.63 bitrate=13245.7kbits/s speed=0.25x elapsed=0:00:02.53    frame=   25 fps=8.2 q=28.4 size=    1280KiB time=00:00:00.76 bitrate=13677.5kbits/s speed=0.252x elapsed=0:00:03.04    frame=   30 fps=8.4 q=28.4 size=    1536KiB time=00:00:00.93 bitrate=13482.1kbits/s speed=0.262x elapsed=0:00:03.55    frame=   34 fps=8.4 q=28.4 size=    1536KiB time=00:00:01.06 bitrate=11796.8kbits/s speed=0.262x elapsed=0:00:04.06    frame=   39 fps=8.5 q=28.4 size=    2048KiB time=00:00:01.25 bitrate=13329.6kbits/s speed=0.275x elapsed=0:00:04.57    [vost#0:0/libx265 @ 0x80ec30000] Error submitting a packet to the muxer: No space left on device
+    Last message repeated 1 times
+[out#0/mp4 @ 0x80ec189c0] Error muxing a packet
+[out#0/mp4 @ 0x80ec189c0] Task finished with error code: -28 (No space left on device)
+[out#0/mp4 @ 0x80ec189c0] Terminating thread with return code -28 (No space left on device)
+[mp4 @ 0x80ec14500] Starting second pass: moving the moov atom to the beginning of the file
+[out#0/mp4 @ 0x80ec189c0] Error writing trailer: No space left on device
+[out#0/mp4 @ 0x80ec189c0] Error closing file: No space left on device
+[out#0/mp4 @ 0x80ec189c0] video:2329KiB audio:11KiB subtitle:0KiB other streams:0KiB global headers:2KiB muxing overhead: unknown
+frame=   40 fps=4.6 q=26.4 Lsize=    2048KiB time=00:00:01.26 bitrate=13245.4kbits/s speed=0.144x elapsed=0:00:08.77    
+x265 [info]: frame I:      1, Avg QP:26.00  kb/s: 27309.84
+x265 [info]: frame P:     16, Avg QP:26.07  kb/s: 20228.92
+x265 [info]: frame B:     60, Avg QP:28.14  kb/s: 12269.00
+x265 [info]: Weighted P-Frames: Y:0.0% UV:0.0%
+
+encoded 77 frames in 8.77s (8.78 fps), 14118.35 kb/s, Avg QP:27.68
+[aac @ 0x80ec25c00] Qavg: 101.394
+Conversion failed!

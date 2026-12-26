@@ -468,12 +468,13 @@ def test_what_a_killed_run_left_is_pruned(proxy, tmp_path):
 
 def test_only_folders_of_its_own_are_pruned(tmp_path):
     """--out-dir can be any folder, with a person's folders in it."""
-    a, b, c, d = (x * 64 for x in "abcd")
+    a, b, c, d, e = (x * 64 for x in "abcde")
     theirs = ["stale_takes/interview.mp4", "stale_sheets/sheet_01.jpg", "stale_tuesday2/interview.mp4", ".strip_poker_night/sheet_01.jpg",
               ".strip_holidays/beach.jpg", f"{a}/index.json", f"{a}/take.mov", f"{b}/imports.json", f"{b}/notes/sheet_01.jpg", "takes/sheet_01.jpg",
-              "stale_sheets/.DS_Store"]
+              "stale_sheets/.DS_Store", f"{e}/._take.mov", f"{e}/take.mov"]
     ours = ["stale_x1_y2_z3/sheet_01.jpg", ".strip_x1_y2_z3/t_0000.png", ".strip_x1_y2_z3/sheet_01.png", f"{c}/index.json", f"{c}/sheet_100.jpg",
-            f"{c}/index.json.4321.tmp", f"{c}/.DS_Store", f"{c}/Thumbs.db", f"{c}/desktop.ini", f"{d}/imports.json"]
+            f"{c}/index.json.4321.tmp", f"{c}/.DS_Store", f"{c}/Thumbs.db", f"{c}/desktop.ini", f"{c}/._sheet_100.jpg",
+            f"{d}/imports.json"]
     for f in (*theirs, *ours):
         (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / f).write_text("[]")

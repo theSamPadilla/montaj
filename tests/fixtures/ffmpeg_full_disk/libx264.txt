@@ -1,0 +1,41 @@
+Output #0, mp4, to '/v/out.mp4':
+  Metadata:
+    encoder         : Lavf63.1.101
+  Stream #0:0: Video: h264 (avc1 / 0x31637661), yuv420p(tv, progressive), 960x540 [SAR 1:1 DAR 16:9], q=2-31, 30 fps, 15360 tbn
+    Metadata:
+      encoder         : Lavc63.1.101 libx264
+    Side data:
+      CPB properties: bitrate max/min/avg: 0/0/0 buffer size: 0 vbv_delay: N/A
+  Stream #0:1: Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, mono, fltp, 69 kb/s
+    Metadata:
+      encoder         : Lavc63.1.101 aac
+[vost#0:0/libx264 @ 0x794c30000] Error submitting a packet to the muxer: No space left on device
+    Last message repeated 1 times
+[out#0/mp4 @ 0x794c189c0] Error muxing a packet
+[out#0/mp4 @ 0x794c189c0] Task finished with error code: -28 (No space left on device)
+[out#0/mp4 @ 0x794c189c0] Terminating thread with return code -28 (No space left on device)
+[mp4 @ 0x794c14500] Starting second pass: moving the moov atom to the beginning of the file
+[out#0/mp4 @ 0x794c189c0] Error writing trailer: No space left on device
+[out#0/mp4 @ 0x794c189c0] Error closing file: No space left on device
+[out#0/mp4 @ 0x794c189c0] video:2459KiB audio:5KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown
+frame=   15 fps=0.0 q=-1.0 Lsize=    2048KiB time=00:00:00.57 bitrate=29127.8kbits/s speed=0.762x elapsed=0:00:00.75    
+[libx264 @ 0x794c25180] frame I:3     Avg QP:21.71  size:212495
+[libx264 @ 0x794c25180] frame P:63    Avg QP:23.78  size:173100
+[libx264 @ 0x794c25180] frame B:15    Avg QP:24.21  size:158429
+[libx264 @ 0x794c25180] consecutive B-frames: 74.1%  0.0% 11.1% 14.8%
+[libx264 @ 0x794c25180] mb I  I16..4: 11.7% 61.9% 26.4%
+[libx264 @ 0x794c25180] mb P  I16..4:  0.7% 75.2% 13.1%  P16..4:  1.5%  4.9%  4.7%  0.0%  0.0%    skip: 0.0%
+[libx264 @ 0x794c25180] mb B  I16..4: 41.5% 41.0%  3.0%  B16..8:  2.5%  7.5%  2.8%  direct: 1.6%  skip: 0.0%  L0:16.8% L1:12.3% BI:70.9%
+[libx264 @ 0x794c25180] 8x8 transform intra:77.1% inter:31.8%
+[libx264 @ 0x794c25180] coded y,uvDC,uvAC intra: 100.0% 100.0% 100.0% inter: 94.8% 100.0% 99.9%
+[libx264 @ 0x794c25180] i16 v,h,dc,p:  0%  0% 95%  5%
+[libx264 @ 0x794c25180] i8 v,h,dc,ddl,ddr,vr,hd,vl,hu:  3%  4% 63%  8%  4%  4%  4%  6%  5%
+[libx264 @ 0x794c25180] i4 v,h,dc,ddl,ddr,vr,hd,vl,hu:  9%  5% 38% 11%  8%  7%  8%  7%  7%
+[libx264 @ 0x794c25180] i8c dc,h,v,p: 84%  2%  8%  6%
+[libx264 @ 0x794c25180] Weighted P-Frames: Y:0.0% UV:0.0%
+[libx264 @ 0x794c25180] ref P L0: 55.6% 44.4%
+[libx264 @ 0x794c25180] ref B L0: 80.3% 19.7%
+[libx264 @ 0x794c25180] ref B L1: 95.8%  4.2%
+[libx264 @ 0x794c25180] kb/s:41242.16
+[aac @ 0x794c25c00] Qavg: 100.387
+Conversion failed!
