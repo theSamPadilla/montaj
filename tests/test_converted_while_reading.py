@@ -30,6 +30,7 @@ KINDS = {
     "phone HDR, PQ project": (("arib-std-b67", "bt2020", "bt2020nc"), "yuv420p10le", "hdr_pq"),
 }
 kinds = pytest.mark.parametrize("tags, pix_fmt, space", KINDS.values(), ids=KINDS)
+needs_tools = pytest.mark.skipif(not (HAS_FFMPEG and shutil.which("node")), reason="needs ffmpeg and node")
 
 
 def _node(script: str, *args) -> str:
@@ -67,10 +68,10 @@ def test_its_filters_are_the_conversions(monkeypatch, tags, pix_fmt, space):
         assert re.sub(r"^trim=start=[^,]*,", "", chain[times.end():]).startswith(conversion + ","), chain
 
 
-def _clip(path, tags, pix_fmt):
+def _clip(path, tags, pix_fmt, rate=RATE, seconds=3):
     tag = f",setparams=color_trc={tags[0]}:color_primaries={tags[1]}:colorspace={tags[2]}:range=tv" if tags else ""
     subprocess.run([
-        nm.ffmpeg_bin(), "-y", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={WIDTH}x{HEIGHT}:rate={RATE}:duration=3",
+        nm.ffmpeg_bin(), "-y", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={WIDTH}x{HEIGHT}:rate={rate}:duration={seconds}",
         "-vf", f"noise=alls=3:allf=t,format={pix_fmt}{tag}", "-c:v", "libx265", "-preset", "ultrafast", "-crf", "10",
         "-x265-params", "log-level=error:keyint=30", str(path),
     ], check=True, capture_output=True, timeout=60)
@@ -88,16 +89,14 @@ def _apart(a: bytes, b: bytes) -> float:
     return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
 
 
-@pytest.mark.skipif(not (HAS_FFMPEG and shutil.which("node")), reason="needs ffmpeg and node")
-@kinds
-def test_its_pictures_are_the_converted_files(tmp_path, tags, pix_fmt, space):
+def _compare(tmp_path, tags, pix_fmt, space, starts, **clip):
     if not (nm._has_zscale() and nm._has_lut3d()):
         pytest.skip("this ffmpeg has no zscale or lut3d: an export converts the clip first")
     src, converted = tmp_path / "clip.mov", tmp_path / "clip_converted.mp4"
-    _clip(src, tags, pix_fmt)
+    _clip(src, tags, pix_fmt, **clip)
     assert nm.normalize(str(src), str(converted), space) == str(converted)
     done = nm.probe_video(str(converted))
-    for at in (0, 1.31):
+    for at in starts:
         films = [tmp_path / f"{name}-{at}.mp4" for name in ("read", "converted")]
         items = [_item(src, tags, pix_fmt, at, space),
                  _item(converted, (done["color_transfer"],), done["pix_fmt"], at)]
@@ -112,4 +111,19 @@ def test_its_pictures_are_the_converted_files(tmp_path, tags, pix_fmt, space):
         for i, picture in enumerate(read):
             apart = _apart(picture, same[i])
             assert apart < 3, f"picture {i} from {at}"            # 10 and more without the conversion
-            assert all(apart < _apart(picture, same[j]) for j in (i - 1, i + 1) if 0 <= j < len(same)), f"picture {i} from {at}"
+            # nearer to its own than to the ones beside it, where those are another picture of the clip and not this one again
+            others = [same[j] for j in (i - 1, i + 1) if 0 <= j < len(same) and _apart(same[i], same[j]) > 1]
+            assert all(apart < _apart(picture, other) for other in others), f"picture {i} from {at}"
+
+
+@needs_tools
+@kinds
+def test_its_pictures_are_the_converted_files(tmp_path, tags, pix_fmt, space):
+    _compare(tmp_path, tags, pix_fmt, space, (0, 1.31))
+
+
+@needs_tools
+def test_a_cut_far_into_a_clip_shows_the_same_pictures(tmp_path):
+    # The encoder seeks to a whole second first, here to 19 s, which are 455.54 pictures of this rate. Counted from
+    # there and not from the clip's start, every picture would come half a picture early.
+    _compare(tmp_path, *KINDS["phone HDR, SDR project"], (21.3,), rate="24000/1001", seconds=23)
