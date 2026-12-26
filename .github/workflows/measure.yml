@@ -1,0 +1,65 @@
+# Throwaway: a clip's shot list and labels, before and after its conversion ends, with the real server. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  MONTAJ_HEADLESS: '1'
+  MONTAJ_PYTHON: python
+  RELEASED: 9a8aa6e1685f0795a09b9cc2747e94f35f3a0759
+  BEFORE: c2b8386e01e4efd6c744f227dcf111d203c4c21a
+  AFTER: c65db1222201f30cc2f56ed4aff676afbec49640
+  PY: >-
+    tests/test_shots.py tests/test_project_brief.py tests/test_converted.py tests/test_import_lands_first.py tests/test_background_normalize.py
+    tests/test_look_migration.py tests/test_windows_portability.py tests/steps/test_snapshot.py tests/test_transcripts.py tests/steps/test_detect_shots.py
+jobs:
+  shots:
+    name: ${{ matrix.part }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        part: [tests, live]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false && git config --global user.name t && git config --global user.email t@local
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: released, ref: '${{ env.RELEASED }}' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: before, ref: '${{ env.BEFORE }}' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: after, ref: '${{ env.AFTER }}' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - name: Dependencies
+        run: |
+          pip install -q -e "after[test]" "numpy>=1.24" pytest-timeout
+          pip uninstall -q -y montaj
+          python _m/measure/tools.py after
+      - name: The tools on the path
+        run: python -c "import os; open(os.environ['GITHUB_PATH'], 'a').write(os.path.dirname(os.environ['MONTAJ_FFMPEG']) + chr(10))"
+      - name: Tests, old and new
+        if: matrix.part == 'tests'
+        run: python _m/measure/each.py before after $PY
+      - name: Planted mistakes
+        if: matrix.part == 'tests' && !cancelled()
+        run: cp -R after planted && python _m/measure/faults.py planted
+      - name: The real server
+        if: matrix.part == 'live'
+        run: python _m/measure/live.py released before after
+      - name: Shot times of a clip and its conversion
+        if: matrix.part == 'live' && !cancelled()
+        run: cd after && python ../_m/measure/spans.py
