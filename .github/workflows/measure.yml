@@ -1,0 +1,33 @@
+# Throwaway: the speech program's code page set to UTF-8 on Windows, checked and signed afterwards. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  program:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: _m, sparse-checkout: measure }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '24' }
+      - name: Speech program
+        run: |
+          curl -fsSL -o whisper.tar.gz https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.4.tar.gz
+          echo "57e280cee375ab02425b806ad5146b99f6eb9357e3c2b31357c8a6af2e2e44ae  whisper.tar.gz" | sha256sum -c
+          mkdir -p _b _w && tar xzf whisper.tar.gz -C _b
+          cmake -S _b/whisper.cpp-1.9.4 -B _b/build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_LLAMAFILE=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=ON -DWHISPER_BUILD_TESTS=OFF "-DCMAKE_C_FLAGS_INIT=//Brepro" "-DCMAKE_CXX_FLAGS_INIT=//Brepro" "-DCMAKE_EXE_LINKER_FLAGS_INIT=//Brepro" "-DCMAKE_SHARED_LINKER_FLAGS_INIT=//Brepro" "-DCMAKE_MODULE_LINKER_FLAGS_INIT=//Brepro" > _b/configure.txt 2>&1 || { tail -40 _b/configure.txt; exit 1; }
+          cmake --build _b/build --config Release -j 4 > _b/build.txt 2>&1 || { tail -40 _b/build.txt; exit 1; }
+          cp _b/build/bin/Release/whisper-cli.exe _b/build/bin/Release/whisper.dll _b/build/bin/Release/ggml*.dll _w/
+          ls -la _w
+      - name: The setting
+        run: node _m/measure/program.mjs _w _b/whisper.cpp-1.9.4
