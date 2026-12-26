@@ -98,7 +98,7 @@ def held(encodes, monkeypatch):  # noqa: F811
 
     def encode(cmd, tmp, out, *, priority=None, **kw):
         Held.begun.append((Path(out).name.partition("_normalized_")[0], "before the steps" if priority is None else "behind them"))
-        assert Held.go.wait(80)
+        assert Held.go.wait(100)       # longer than `_in_time`: no step gets on because this gave up
         encodes(cmd, tmp, out, **kw)
 
     encodes.seconds = 0.02
@@ -257,11 +257,15 @@ def test_every_way_to_name_the_clips(project, encodes):  # noqa: F811
     assert encodes.ran == [Path(a[1]).name, Path(b[1]).name]
 
 
-def test_two_steps_on_one_clip_convert_it_once(project, encodes):  # noqa: F811
+def test_two_steps_on_one_clip_convert_it_once(project, held, encodes):  # noqa: F811
     src, out = _clip(project)
 
     async def both():
-        return await asyncio.gather(_polled("remove_bg", {"input": src}), _polled("remove_bg", {"input": src}))
+        steps = [asyncio.create_task(_polled("remove_bg", {"input": src})) for _ in range(2)]
+        await _until(lambda: sum(1 for job in _STEP_JOBS.values() if job.get("note")) == 2)
+        assert [unit.out for unit in projects_mod._look_migration_units()] == [out]
+        held.go.set()
+        return await asyncio.gather(*steps)
 
     assert [job["result"]["read"] for job, _ in _in_time(both())] == [[out]] * 2
     assert encodes.ran == [Path(out).name]
@@ -314,6 +318,29 @@ def test_the_clip_a_step_waits_for_is_the_next_one(project, held, monkeypatch):
     assert _in_time(run()) == ["c.mov is converted to the project's colors first.",
                                "d.mov is converted to the project's colors first, as soon as c.mov is."]
     assert held.begun == [("c", "before the steps"), ("d", "before the steps"), ("a", "behind them"), ("b", "behind them")]
+
+
+def test_previews_are_made_one_at_a_time(project, monkeypatch):
+    now, most, made = 0, 0, []
+
+    async def preview(job_id, src, *, out, tonemap=None):
+        nonlocal now, most
+        now, most = now + 1, max(most, now + 1)
+        await asyncio.sleep(0.05)
+        now -= 1
+        made.append(src)
+        set_done(job_id, {"path": out, "skipped": False})
+
+    monkeypatch.setattr(steps_mod, "run_proxy_job", preview)
+    srcs = [_clip(project, f"{name}.mov")[0] for name in "abc"]
+
+    async def run():
+        for src in srcs:
+            projects_mod._look_migration_enqueue(projects_mod._LookMigrationUnit("proxy", src, src + ".preview", "sdr_bt709"))
+        await _until(lambda: projects_mod._look_migration_worker is None)
+
+    _in_time(run())
+    assert most == 1 and made == srcs
 
 
 def test_a_converted_file_that_an_export_makes_ends_the_wait_in_the_queue(project, held):

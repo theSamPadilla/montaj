@@ -290,15 +290,20 @@ test('two clips from one file: leftOut names each clip', (t) => {
   assert.ok(clips.includes('first') && clips.includes('second'), JSON.stringify(clips))
 })
 
-test('an HDR clip that an SDR project holds unconverted is named', (t) => {
+test('an HDR clip that an SDR project holds unconverted is named, a photo is not: nothing converts it', (t) => {
   if (skip) { t.skip('ffmpeg/ffprobe not available'); return }
   const told = (colorSpace) => {
     const proj = plainProject(`holds-${colorSpace}`, (p) => ({ ...p, settings: { ...p.settings, colorSpace }, tracks: [{ id: 'trk-0', items: [
       ...p.tracks[0].items, { id: 'phone', type: 'video', src: 'phone.mov', start: 2, end: 3, inPoint: 0, outPoint: 1 },
+      { id: 'photo', type: 'image', src: 'photo.png', start: 3, end: 4 },
     ] }] }))
-    const made = spawnSync(FFMPEG, ['-v', 'error', '-i', join(projDir, 'clip.mp4'), '-vf',
-      'setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc', '-y', join(proj.dir, 'phone.mov')])
-    assert.equal(made.status, 0, String(made.stderr))
+    for (const name of ['phone.mov', 'photo.png']) {
+      const made = spawnSync(FFMPEG, ['-v', 'error', '-i', join(projDir, 'clip.mp4'), ...(name.endsWith('.png') ? ['-frames:v', '1'] : []), '-vf',
+        'setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc', '-y', join(proj.dir, name)])
+      assert.equal(made.status, 0, String(made.stderr))
+      const tag = spawnSync(FFPROBE, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=color_transfer', '-of', 'csv=p=0', join(proj.dir, name)])
+      assert.match(String(tag.stdout), /arib-std-b67/, name)
+    }
     const r = runCli(['--project', proj.path, '--name', 'h'])
     assert.equal(r.status, 0, r.stderr)
     return JSON.parse(r.stdout).warnings
