@@ -40,12 +40,14 @@ print(json.dumps([{"read": [i]} for i in a.inputs] or {"read": read}))
 
 @pytest.fixture
 def project(tmp_path, monkeypatch, encodes):  # noqa: F811
-    """A project folder in the workspace; every .mov in it is a phone's HLG clip, every .AVIF an HDR photo, all else SDR."""
+    """A project folder in the workspace; every .mov in it is a phone's HLG clip, every .AVIF an HDR photo, all else SDR,
+    of which only "ten bits.mp4" can't stay as it is."""
     monkeypatch.setenv("MONTAJ_WORKSPACE_DIR", str(tmp_path / "Montaj"))
     folder = tmp_path / "Montaj" / "film"
     folder.mkdir(parents=True)
     monkeypatch.setattr(nm, "probe_video", lambda path: (HLG if str(path).endswith((".mov", ".AVIF")) else SDR) if os.path.isfile(path) else None)
-    monkeypatch.setattr(nm, "is_normalized", lambda path, info, space: (info["color_transfer"] == "arib-std-b67") == (space == "hdr_hlg"))
+    monkeypatch.setattr(nm, "is_normalized", lambda path, info, space:
+                        (info["color_transfer"] == "arib-std-b67") == (space == "hdr_hlg") and not str(path).endswith("ten bits.mp4"))
     monkeypatch.setattr(projects_mod, "_check_room_to_convert", lambda src, out: None)
     script = tmp_path / "stand_in.py"
     script.write_text(STAND_IN, encoding="utf-8")
@@ -463,15 +465,16 @@ def _noted(name: str, body: dict) -> str | None:
 
 @pytest.mark.parametrize("name, body", LOOKS)
 def test_a_look_at_the_film_names_the_clips_it_shows_in_recorded_colors(project, encodes, name, body):  # noqa: F811
-    """It waits for no conversion. An SDR clip looks as in the film, and so does a converted one."""
+    """It waits for no conversion. An SDR clip looks as in the film, also one that is converted for another reason, and
+    so does a converted one."""
     clips = [{"id": n, "type": "video", "src": _clip(project, n)[0], "start": i, "end": i + 1}
-             for i, n in enumerate(["phone.mov", "screen.mp4", "phone.mov", "b.mov", "c.mov", "d.mov"])]
+             for i, n in enumerate(["phone.mov", "screen.mp4", "phone.mov", "ten bits.mp4", "b.mov", "c.mov", "d.mov"])]
     mark = {projects_mod.BACKGROUND_NORMALIZE_KEY: True}
     _write(project, {}, [{**clip, **mark} for clip in clips])
     assert _noted(name, body) == "Not converted yet, so shown in recorded HDR colors, paler than in the film: phone.mov, b.mov, c.mov and 1 more."
     _write(project, mark, [{**clips[0], "src": _clip(project, "new.mov")[0]}, clips[1]])
     assert _noted(name, body) == "Not converted yet, so shown in recorded HDR colors, paler than in the film: new.mov."
-    _write(project, {}, [{**clips[0], "src": _clip(project)[1]}, {**clips[3], **mark, "type": "audio"}])
+    _write(project, {}, [{**clips[0], "src": _clip(project)[1]}, {**clips[4], **mark, "type": "audio"}])
     assert _noted(name, body) is None
     _write(project, {"colorSpace": "hdr_hlg", **mark}, clips)
     assert _noted(name, body) is None and encodes.ran == []
