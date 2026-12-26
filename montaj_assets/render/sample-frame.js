@@ -42,7 +42,7 @@ import { lacksLibrary, wholePage } from './overlay-page.js'
 import { overlayPageLaunchOptions, installPageGuard, prefetchPropsUrls } from './page-guard.js'
 import { installFxRead, keyProps } from './fx-read.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
-import { stageWarningOf } from './stage-warnings.js'
+import { stageWarningOf, STAGE_WARNING_PREFIX } from './stage-warnings.js'
 import { threeFrameRetry, isThreeFrameBlank } from './three-frame.js'
 import { isMain as isMainModule } from './is-main.js'
 import { toFileHref, propFilePath } from './file-url.js'
@@ -556,6 +556,7 @@ if (isMain) {
         const failed = got.filter((r) => r.error)
         if (failed.length === got.length) throw failed[0].error
         return {
+          warnings: got.flatMap((r) => r.warnings ?? []),
           pngPath: got.map((r, k) => r.error
             ? JSON.stringify({ at: atArgs[k], error: frameErrorCode(r.error), message: frameErrorMessage(r.error) })
             : r.pngPath).join('\n'),
@@ -563,6 +564,8 @@ if (isMain) {
       })()
       : sampleAt(atArg, resolve(outArg))
     sampled.then(result => {
+      // stdout stays the paths; what the pictures leave out goes to stderr, once each, in the render log's own form.
+      for (const w of new Set(result.warnings ?? [])) process.stderr.write(`${STAGE_WARNING_PREFIX}${w}\n`)
       // PL89f: then exit, so a browser handle left open somewhere can never hold the step (and the app's call) open.
       process.stdout.write(result.pngPath + '\n', () => process.exit(0))
     }).catch(err => {
@@ -1853,6 +1856,7 @@ async function sampleFrameAt({
   // Any overlay sample the page guard blocked something in: the frame is not
   // cached either (sampleOverlay's `degraded`).
   let degraded = false
+  const warnings = new Set() // what its overlays say they drew less of, each line once
   const overlayPngs = await pMap(overlayItems, async (ri) => {
     const ov = ri.item
     // ri.seek is the resolver's elapsed-since-start for a non-video item —
@@ -1879,6 +1883,7 @@ async function sampleFrameAt({
     })
     overlayInputLists.push(result.inputs)
     if (result.degraded) degraded = true
+    for (const w of result.warnings ?? []) warnings.add(w)
     return {
       // Shape expected by buildOverlayFilterParts: webmPath, startSeconds, offsetX, offsetY, scale/scaleX/scaleY
       //
@@ -1967,6 +1972,7 @@ async function sampleFrameAt({
     })
     overlayInputLists.push(result.inputs)
     if (result.degraded) degraded = true
+    for (const w of result.warnings ?? []) warnings.add(w)
     overlayPngs.push({
       webmPath: result.pngPath, startSeconds: 0,
       offsetX: 0, offsetY: 0, scale: 1, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1, opaque: false,
@@ -2393,7 +2399,7 @@ async function sampleFrameAt({
     log(`WARNING: cache write failed: ${e.message}`)
   }
 
-  return { pngPath: outPath }
+  return { pngPath: outPath, ...(warnings.size ? { warnings: [...warnings] } : {}) }
 }
 
 /**

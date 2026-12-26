@@ -30,6 +30,12 @@ test('the stage lines, warn or info, are kept; nothing else is', () => {
   ]) assert.equal(stageWarningOf(m), null, JSON.stringify(m))
 })
 
+test('the levels of detail that worked are no warning; the ones that did not still are', () => {
+  assert.equal(stageWarningOf({ type: 'info', text: 'model3d: levels of detail for 1 meshes (1 copies) in 429 ms, digest 1d237b9e' }), null)
+  const failed = 'model3d: levels of detail could not be made (no wasm); the scene draws at full detail'
+  assert.equal(stageWarningOf({ type: 'warning', text: failed }), failed)
+})
+
 test('a long line is cut to 300 characters', () => {
   const w = stageWarningOf({ type: 'warning', text: `model3d: ${'x'.repeat(1000)}` })
   assert.equal(w.length, 300)
