@@ -1,17 +1,21 @@
-// usage: node window.mjs <checkout> <port of the server> <project> <picture to write>
+// usage: node window.mjs <checkout> <port of the server> <project> <picture to write> <the project's folder>
 // The project in the engine's own window: the preview's picture of 1080x1920, and which font files drew the text.
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import http from 'node:http'
 import { createRequire } from 'node:module'
-import { extname, join } from 'node:path'
+import { extname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [tree, port, project, out] = process.argv.slice(2)
+const [tree, port, project, out, folder] = process.argv.slice(2)
 const dist = join(tree, 'montaj_assets', 'ui', 'dist')
 const kinds = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.wasm': 'application/wasm', '.json': 'application/json' }
 const web = http.createServer((q, s) => {
   if (q.url.startsWith('/api')) {
-    const p = http.request({ port, host: '127.0.0.1', path: q.url, method: q.method, headers: { ...q.headers, host: `127.0.0.1:${port}` } }, (r) => { s.writeHead(r.statusCode, r.headers); r.pipe(s) })
+    // The engine's own window asks for a project's file by the path in its timeline; a program's window makes it whole first.
+    const at = new URL(q.url, 'http://x')
+    const named = at.pathname === '/api/files' ? at.searchParams.get('path') : null
+    if (named && !isAbsolute(named)) at.searchParams.set('path', join(folder, named))
+    const p = http.request({ port, host: '127.0.0.1', path: at.pathname + at.search, method: q.method, headers: { ...q.headers, host: `127.0.0.1:${port}` } }, (r) => { s.writeHead(r.statusCode, r.headers); r.pipe(s) })
     p.on('error', () => s.destroy()); s.on('close', () => p.destroy())
     return void q.pipe(p)
   }
@@ -28,6 +32,8 @@ let code = 1
 try {
   const page = await browser.newPage()
   page.on('pageerror', (e) => console.log('page error:', e.message.slice(0, 300)))
+  page.on('response', (r) => { if (r.status() >= 400) console.log('answered', r.status(), decodeURIComponent(r.url()).slice(0, 200)) })
+  page.on('console', (m) => { if (['error', 'warning', 'warn'].includes(m.type())) console.log('console:', m.text().slice(0, 300)) })
   page.on('requestfailed', (r) => console.log('request failed:', r.url().slice(0, 160), r.failure()?.errorText))
   await page.goto(url, { waitUntil: 'domcontentloaded' })
   const found = await page.waitForFunction(() => [...document.querySelectorAll('h1')].some((h) => h.textContent.includes('Big news')), { timeout: 120_000 }).catch((e) => e)

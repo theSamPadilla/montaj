@@ -210,10 +210,10 @@ subprocess.run([FF, "-v", "error", "-y", "-i", str(talk), "-f", "lavfi", "-i", "
                 "-pix_fmt", "yuv420p", "-c:a", "copy", "-shortest", str(footage)], check=True)
 
 
-def beside(e, pid, what, want):
+def beside(e, pid, what, want, folder):
     film = picture(e.render(pid)["outputPath"], 1.0, f"{what}-export")
     shot = KEEP / f"{'win' if WIN else 'linux'}-{what}-window.png"
-    r = subprocess.run(["node", str(pathlib.Path(__file__).with_name("window.mjs").resolve()), str(pathlib.Path(after).resolve()), str(e.port), pid, str(shot)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    r = subprocess.run(["node", str(pathlib.Path(__file__).with_name("window.mjs").resolve()), str(pathlib.Path(after).resolve()), str(e.port), pid, str(shot), str(folder)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     if r.returncode or not shot.exists():
         print(r.stdout[-3000:], r.stderr[-3000:], flush=True)
         say(what, "NO PREVIEW"); bad.append(f"{what}: no preview")
@@ -235,10 +235,10 @@ st, a = placed(e, pid)
 say("fonts the version before found when it placed the text", a.get("fonts"))
 e.end()
 e = Engine(after, "Anna", nothing)
-beside(e, pid, "as-it-was-finished", [])
+beside(e, pid, "as-it-was-finished", [], folder)
 st, a = placed(e, pid)
 say("its text placed again", a.get("fonts"))
-beside(e, pid, "placed-again", ["Anton", "Pacifico"])
+beside(e, pid, "placed-again", ["Anton", "Pacifico"], folder)
 e.end()
 say("not as they should be:", bad or "nothing")
 sys.exit(1 if bad else 0)
