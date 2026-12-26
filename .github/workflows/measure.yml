@@ -1,0 +1,52 @@
+# Throwaway: the repaired Python jobs, run once. Never merged.
+name: measure
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-discovery:
+    name: Windows full-suite discovery (non-blocking)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ['tests/steps', 'tests/test_[a-f]*.py', 'tests/test_[g-o]*.py', 'tests/test_[p-r]*.py', 'tests/test_s*.py tests/test_[t-z]*.py']
+    env:
+      PYTHONUTF8: '1'
+      # Else serve starts its web dev server with `npm`, which Windows knows only as npm.cmd.
+      MONTAJ_HEADLESS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, fetch-depth: 0, ref: 3d6ebb098f36a489fcf4ea374774bab0e431ffae }
+      - run: git -c user.name=measure -c user.email=measure@example.invalid merge -q --no-edit 78e71029c60f466cc7dc9a9026100c249476ba95
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            montaj_assets/render/package-lock.json
+            montaj_assets/overlay-runtime/package-lock.json
+      - name: Install montaj
+        run: pip install -e ".[test,rvm,connectors]"
+      - name: Install ffmpeg
+        shell: bash
+        run: |
+          montaj install ffmpeg
+          python -c "from lib import ffmpeg_static; print(ffmpeg_static.bin_dir())" >> "$GITHUB_PATH"
+      - run: npm ci
+        working-directory: montaj_assets/overlay-runtime
+      - run: npm ci
+        working-directory: montaj_assets/render
+      - name: Run full suite (fast tests) — expected NOT green; failure list feeds later plans
+        shell: bash
+        run: pytest -m "not slow" --timeout=300 -rfE --durations=40 ${{ matrix.what }}
