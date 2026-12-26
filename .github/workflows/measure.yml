@@ -28,4 +28,7 @@ jobs:
           pip install -q -e "after[test]" "numpy>=1.24" pytest-timeout psutil
           pip uninstall -q -y montaj
           sudo apt-get install -y -qq ffmpeg > /dev/null
-          for n in 2 6; do MONTAJ_TEST_ALLOW_MISSING_CAPS=1 python _m/measure/repeat.py before after 40 $n tests/steps/test_speech_edit.py -k serve; done
+          export MONTAJ_TEST_ALLOW_MISSING_CAPS=1
+          python _m/measure/repeat.py before after 6 1 tests/test_init.py -k ai_video_with
+          python _m/measure/repeat.py before after 20 2 tests/test_init.py -k ai_video_with
+          for n in 2 6; do python _m/measure/repeat.py before after 40 $n tests/steps/test_speech_edit.py -k serve; done
