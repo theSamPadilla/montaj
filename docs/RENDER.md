@@ -45,7 +45,7 @@ A pool of N Chromium browsers (default: `os.cpus().length`, cap at job count) re
 1. Open a new page, set viewport to design resolution (1080×1920).
 2. Navigate to the bundled HTML file.
 3. For each frame: call `window.__setFrame(f)`, wait for `data-rendered-frame` attribute to confirm paint, double-rAF to ensure compositor flush, screenshot to PNG. `__setFrame` also draws each 3D canvas (`<Canvas frameloop="never">`) once r3f has rendered that frame. A 3D canvas that did not draw it (not rendered in time, a lost WebGL context, a resize after the draw, no `useThreeFrame()`) has the frame set and captured again, twice at most, then the render fails with `three_frame_blank` (`three-frame.js`). The captions of a built-in style go many frames to a screenshot, which ffmpeg cuts apart; the log names each chunk that does not and why (`caption-sheet.js`).
-4. Encode PNG sequence → FFV1 in a **MKV container** (see Container Choice below).
+4. Encode PNG sequence → FFV1 in a **MKV container** (see Container Choice below). The same ffmpeg says where each picture is drawn on, and compose converts and blends only that part of the overlay (`drawn-area.js`).
 5. If a segment exceeds `chunkSize` frames, it is split into chunks and concatenated after encoding.
 
 **Plates.** Each overlay item is its own transparent page, composited over the footage afterwards, so CSS `backdrop-filter` never sees the footage or another item. Frosted glass uses the `glass_plate` step: it renders the footage under the item's range through this pipeline, blurs it, and the component draws plate frame `n` inside its glass shape at screen coordinates. `track_points` supplies per-frame positions for shapes pinned to moving footage.

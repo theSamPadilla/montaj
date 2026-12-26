@@ -11,6 +11,8 @@ import { isDiskFull } from './disk-space.js'
 const BANNER = /^(ffmpeg version|ffprobe version|\s*built with|\s*configuration:|\s*lib\w+\s+\d+\.\s*\d+\.\s*\d+)/
 
 const PROGRESS = /^\s*(frame|size)=/
+/** What a chunk's ffmpeg says about each frame, to find where it is drawn on (drawn-area.js). */
+const DRAWN_LINE = /^\[Parsed_bbox_\d+ @ \w+\] n:/
 const LINE_CAP = 600
 
 /** One kept line, capped: a giant line keeps its head and tail (300 each). */
@@ -20,7 +22,8 @@ function capLine(l) {
 
 /**
  * The last `lines` non-empty, non-progress lines of ffmpeg's stderr, banner
- * lines dropped, then the LAST progress line (`frame=... time=...`) if any.
+ * lines and a line per frame (DRAWN_LINE) dropped, then the LAST progress line
+ * (`frame=... time=...`) if any.
  * ffmpeg rewrites its progress line with `\r`, so splitting on `\n` alone made
  * the whole run one giant line and lost the error before it; every kept line is
  * capped at 600 characters.
@@ -31,7 +34,7 @@ function capLine(l) {
 export function ffmpegErrorTail(stderr, lines = 10) {
   const all = String(stderr ?? '')
     .split(/\r\n|\r|\n/)
-    .filter(l => l.trim() !== '' && !BANNER.test(l))
+    .filter(l => l.trim() !== '' && !BANNER.test(l) && !DRAWN_LINE.test(l))
   const kept = all.filter(l => !PROGRESS.test(l)).slice(-lines)
   const progress = all.filter(l => PROGRESS.test(l)).slice(-1)
   return [...kept, ...progress].map(capLine).join('\n')

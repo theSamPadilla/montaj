@@ -45,6 +45,7 @@ import { specFor, encoderArgsFor, detectFromTransfer, isHdr, DEFAULT_COLOR_SPACE
 import { lutPath } from './look.js'
 import { ffmpegFilterPath } from './ffmpeg-filter-path.js'
 import { graphicsToHdrChain } from './hdr-graphics.js'
+import { cutTo } from './drawn-area.js'
 import { externalizeFilterGraph } from './filter-script.js'
 import { assertSegmentHasVideo } from './segment-check.js'
 import { opacityFilterStep } from './item-opacity.js'
@@ -2326,7 +2327,13 @@ export function buildOverlayFilterParts(ov, vw, vh, ovIdx, videoLabel, segStart,
   const toHdr = opts.captureToHdr
     ? `,${graphicsToHdrChain(opts.captureToHdr, { input: 'capture', write: !opts.dryRun, whiteNits: opts.captureWhiteNits })}`
     : ''
-  filterParts.push(`${ovSrc}scale=${targetW}:${targetH}${to709}${toHdr}${rotateFilterStep(ovBox)}[ovsc${ovIdx}]`)
+  // Only the part that is drawn on, when that is known and the capture is neither resized nor turned (drawn-area.js): the rest is
+  // fully transparent. Cut before the conversion, and laid on where it was cut from. Not for an opacity below 1 in an HDR film: the
+  // mixer's conversions leave an alpha of 1 in 1023 where nothing is drawn, and with it the whole picture counts.
+  const translucent = !keyframed && Math.abs((ov.opacity ?? 1) - 1) > 0.001
+  const cut = toHdr && translucent ? null : cutTo(ov.drawn, ovBox)
+  const size = cut ? `crop=${cut.w}:${cut.h}:${cut.x}:${cut.y},scale=${cut.w}:${cut.h}` : `scale=${targetW}:${targetH}`
+  filterParts.push(`${ovSrc}${size}${to709}${toHdr}${rotateFilterStep(ovBox)}[ovsc${ovIdx}]`)
   ovSrc = `[ovsc${ovIdx}]`
 
   // Item-level opacity, in the same position and the same shape the image path
@@ -2349,7 +2356,7 @@ export function buildOverlayFilterParts(ov, vw, vh, ovIdx, videoLabel, segStart,
   // square it — 0.5 would render at 0.25. The two paths are mutually exclusive
   // by construction, and the alpha is definitely present either way because the
   // `format=${inputFormatFlag}` step above pinned this chain to yuva420p/rgba.
-  if (!keyframed && Math.abs((ov.opacity ?? 1) - 1) > 0.001) {
+  if (translucent) {
     filterParts.push(`${ovSrc}colorchannelmixer=aa=${finiteNumber(ov.opacity, 'overlay opacity')}[ovop${ovIdx}]`)
     ovSrc = `[ovop${ovIdx}]`
   }
@@ -2359,7 +2366,7 @@ export function buildOverlayFilterParts(ov, vw, vh, ovIdx, videoLabel, segStart,
   // negative coordinates, and a rotated overlay near an edge legitimately
   // produces them — do not clamp.
   filterParts.push(
-    `${videoLabel}${ovSrc}overlay=x=${ovBox.x}:y=${ovBox.y}:format=${compositeFormatFlag}:shortest=0[vov${ovIdx}]`
+    `${videoLabel}${ovSrc}overlay=x=${ovBox.x + (cut?.x ?? 0)}:y=${ovBox.y + (cut?.y ?? 0)}:format=${compositeFormatFlag}:shortest=0[vov${ovIdx}]`
   )
   const newVideoLabel = `[vov${ovIdx}]`
 

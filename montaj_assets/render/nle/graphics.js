@@ -272,7 +272,7 @@ async function renderMovie(job, { fps, width, height, designW, designH, projectD
 
     // The capture's frame 0 is the movie's frame 0.
     const duration = frameCount / fps
-    const ov = { webmPath: captured.webmPath, startSeconds: 0 }
+    const ov = { webmPath: captured.webmPath, startSeconds: 0, drawn: captured.drawn }
     overlayDescriptor(spec, ov)
 
     mkdirSync(dirname(outPath), { recursive: true })
