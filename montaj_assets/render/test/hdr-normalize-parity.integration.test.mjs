@@ -20,12 +20,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { FFMPEG } from '../ffmpeg-bin.js'
 import { buildNormalizedOutputPath } from '../render.js'
+import { buildVividLutChain, hasZscale, hasLut3d } from '../encode-segment.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const RENDER_JS = path.join(HERE, '..', 'render.js')
@@ -108,6 +109,47 @@ test('HLG clip in an SDR project: the export matches sample_frame, graded once',
     assert.ok(near(previewed, MASTER), `sample_frame should show the master as-is, got ${fmt(previewed)}`)
     assert.ok(near(exported, previewed),
       `export ${fmt(exported)} should match sample_frame ${fmt(previewed)}: the master was graded again`)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('HLG clip in an SDR project: a frame has the same colours while the clip is being converted and after', { timeout: 180_000 }, (t) => {
+  if (!(hasZscale() && hasLut3d())) return t.skip('ffmpeg has no zscale or lut3d')
+  const dir = mkdtempSync(path.join(tmpdir(), 'montaj-hdrnorm-'))
+  try {
+    const src = path.join(dir, 'clip.mov')
+    ff(['-f', 'lavfi', '-i', `color=c=0xa07860:size=${S}x${S}:rate=30:duration=1`,
+      '-pix_fmt', 'yuv420p10le', '-c:v', 'libx264',
+      '-x264-params', 'colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc', src])
+    const projectPath = path.join(dir, 'project.json')
+    writeFileSync(projectPath, JSON.stringify({
+      version: '0.2', status: 'draft', name: 'hdr-while-converting',
+      settings: { resolution: [S, S], fps: 30, colorSpace: 'sdr_bt709' },
+      tracks: [[{ id: 'c0', type: 'video', src, start: 0, end: 1, inPoint: 0, muted: true }]],
+      audio: { tracks: [] },
+    }))
+    // One temp folder each, so the second frame isn't the first one's from the cache.
+    const frame = (name) => {
+      const tmp = path.join(dir, name), still = path.join(dir, `${name}.png`)
+      mkdirSync(tmp)
+      const r = run(SAMPLE_FRAME_JS, ['--mode', 'frame', '--project', projectPath, '--at', '0.5', '--out', still], tmp)
+      assert.equal(r.status, 0, `${name}: sample_frame failed: ${r.stderr.slice(-1000)}`)
+      return centre(still)
+    }
+    const master = buildNormalizedOutputPath(src, 'sdr_bt709', true), later = new Date(Date.now() + 60_000)
+    const unfinished = `${master}.tmp.50416.mp4`
+    writeFileSync(unfinished, 'half a file')
+    utimesSync(unfinished, later, later)
+    const during = frame('during')
+    // The conversion's own chain (lib/normalize.py), as the finished file.
+    ff(['-i', src, '-vf', `${buildVividLutChain('hdr_hlg')},format=yuv420p`, '-c:v', 'libx264', '-crf', '12',
+      '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709', master])
+    utimesSync(master, later, later)
+    const after = frame('after'), recorded = centre(src, 0.5)
+    t.diagnostic(`recorded ${fmt(recorded)}, during ${fmt(during)}, after ${fmt(after)}`)
+    assert.ok(!near(recorded, after), 'the recorded colours must differ from the converted ones, or this test proves nothing')
+    assert.ok(near(during, after, 4), `during ${fmt(during)}, after ${fmt(after)}`)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

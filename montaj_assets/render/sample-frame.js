@@ -52,7 +52,7 @@ import { ffSeconds } from './ff-seconds.js'
 import { finiteNumber, positiveNumber, frameSize } from './filter-number.js'
 import { ffmpegErrorTail } from './ffmpeg-error.js'
 import { externalizeFilterGraph } from './filter-script.js'
-import { isHdr } from './color-space.js'
+import { isHdr, detectFromTransfer } from './color-space.js'
 import { sdrLayerFor, gradeKeyFor, probeMedia } from './sdr-layer.js'
 import { curveIds, lutPath, MASTER_LOOK } from './look.js'
 import {
@@ -1984,7 +1984,8 @@ async function sampleFrameAt({
   // filter drops colorspace metadata (format=rgba strips tags), and zscale can't
   // figure out the conversion path on the resulting canvas.
   //
-  // For SDR projects: extract as-is (no vf filter).
+  // For SDR projects: extract as-is (no vf filter), except an HDR clip whose
+  // conversion is not done yet: that one gets the conversion's own grade here.
   const hdrProject = isHdr(projectColorSpace)
   const workDir = join(tmpdir(), `montaj-sample-frame-${randomHex()}`)
   mkdirSync(workDir, { recursive: true })
@@ -2019,7 +2020,7 @@ async function sampleFrameAt({
     // authored from its original; its `src` may differ from the resolver's
     // pick, so the window is re-resolved for the layer's item. The proxy is
     // SDR and ungraded, so a proxy decode skips all of it. SDR projects never
-    // reach this: no provenance probe, no change in output.
+    // reach this: no provenance probe.
     let layer = null
     let seekOffsetFromRi = 0
     if (hdrProject && !useProxy) {
@@ -2113,6 +2114,15 @@ async function sampleFrameAt({
       // where ffmpeg's own default would decode it as BT.601. Only this block
       // is HDR-only, so SDR projects stay byte-identical.
       else if (!isCutout && decodedTransferOf(src) === 'unknown') vfParts.unshift(UNTAGGED_AS_BT709_VF)
+    }
+    else if (!useProxy && src) {
+      // An SDR project's HDR clip is converted in the background after it is
+      // added. Until that file is there this reads the recording itself, so it
+      // gets the grade the conversion gives it (the master look, whatever
+      // sdrCurve says, as the converted file has) and the frame looks the same
+      // before and after.
+      const key = detectFromTransfer(decodedTransferOf(src))
+      if (isHdr(key)) vfParts.push(buildSampleGradeVf(key))
     }
     ffmpegExtractArgs.push(...oneFrameVf(fineSeek, vfParts))
 
