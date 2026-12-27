@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { scene3dStripSource, stripFrames, withDeadline } from '../sample-frame.js'
+import { sampleOverlayStrip, scene3dStripSource, stripFrames, untilPreviewPlays, withDeadline } from '../sample-frame.js'
 
 const SCRIPT = fileURLToPath(new URL('../sample-frame.js', import.meta.url))
 const cli = (...args) => spawnSync('node', [SCRIPT, '--mode', 'overlay-strip', ...args], { encoding: 'utf8' })
@@ -57,4 +57,22 @@ test('withDeadline: past the deadline the strip rejects as a timeout; in time it
   await assert.rejects(withDeadline(new Promise(() => {}), 20), (e) => e.sampleError === 'timeout')
   assert.equal(await withDeadline(Promise.resolve(7), 1000), 7)
   assert.equal(await withDeadline(Promise.resolve(8), null), 8)
+})
+
+test('untilPreviewPlays: gives the strip up once the preview plays; while it does not, the strip is made', async () => {
+  let playing = false
+  const playback = { isPlaying: () => playing }
+  assert.equal(await untilPreviewPlays(Promise.resolve(7), playback, 5), 7)
+  await assert.rejects(untilPreviewPlays(Promise.reject(new Error('broken')), playback, 5), /broken/)
+  const made = untilPreviewPlays(new Promise(() => {}), playback, 5)
+  setTimeout(() => { playing = true }, 20)
+  await assert.rejects(made, (e) => e.sampleError === 'preview_playing')
+})
+
+test('a strip asked for while the preview plays opens no browser', async () => {
+  let started = false
+  const playback = { refresh: async () => {}, isPlaying: () => true, start: () => { started = true }, stop: () => {} }
+  const outDir = mkdtempSync(join(tmpdir(), 'strip-'))
+  await assert.rejects(sampleOverlayStrip({ playback, componentPath: '/x/o.jsx', times: [0], durationFrames: 30, tileWidth: 160, outDir }), (e) => e.sampleError === 'preview_playing')
+  assert.equal(started, false)
 })

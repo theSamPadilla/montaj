@@ -503,6 +503,8 @@ def run_overlay_strip_node(cmd: list, timeout: int):
         fail("timeout", "Overlay strip timed out")
     if r.returncode != 0:
         tail = (r.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()[-1:] or ["no output"]
+        if '"preview_playing"' in tail[0]:  # stopped for the preview: the editor asks again
+            fail("preview_playing", "The preview is playing: this strip can be made once it pauses")
         fail("unexpected_error", f"Overlay strip failed: {tail[0]}")
     try:
         return json.loads(r.stdout.decode("utf-8", errors="replace").strip().splitlines()[-1])
