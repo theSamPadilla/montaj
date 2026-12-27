@@ -502,6 +502,8 @@ export default function TimelineCanvas({
   const filmstripStoreRef = useRef<FilmstripStore | null>(null)
   const playingRef = useRef(playing)
   playingRef.current = playing
+  /** When the pointer last scrubbed the preview by hovering: no overlay strip starts within a second of it. */
+  const hoveredAtRef = useRef(0)
   if (filmstripStoreRef.current === null) filmstripStoreRef.current = new FilmstripStore()
   useEffect(() => {
     const store = filmstripStoreRef.current
@@ -648,7 +650,7 @@ export default function TimelineCanvas({
                 fps: scene.project.settings?.fps ?? 30,
                 resolution: scene.project.settings?.resolution,
                 watchFile,
-                gestureActive: () => releaseGestureRef.current !== null,
+                gestureActive: () => releaseGestureRef.current !== null || Date.now() - hoveredAtRef.current < 1000,
                 playing: () => playingRef.current,
                 baseItems,
                 viewport,
@@ -1116,6 +1118,7 @@ export default function TimelineCanvas({
     // The line tracks the pointer exactly; the frame request is rate-limited.
     const emit = hoverEmitRef.current
     emit.pending = t
+    hoveredAtRef.current = Date.now()
     if (emit.frame !== null) return
     emit.frame = requestFrame(() => {
       emit.frame = null

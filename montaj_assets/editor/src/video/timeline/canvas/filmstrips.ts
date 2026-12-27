@@ -373,6 +373,9 @@ export class FilmstripStore {
   private settling = new Map<string, { key: string; since: number; timer: ReturnType<typeof setTimeout> | null }>()
   /** Per `${projectId}|${item id}`: the last strip that was ready, drawn while a new key waits. */
   private lastReady = new Map<string, { src: string; key: string; base?: string }>()
+  /** An overlay strip is being made. Each one is a headless browser drawing on the graphics chip, so one at a time:
+   *  the rest are asked as each lands, in the order the timeline paints them (the items on screen). */
+  private overlayAsked = false
 
   /** Stop every overlay file watch and settle timer. Call on unmount. */
   dispose(): void {
@@ -613,7 +616,8 @@ export class FilmstripStore {
 
     // A failed key is never asked again on its own (a strip that fails once
     // fails the same way); a new key or revision asks again.
-    if (entry?.status !== 'error' && ctx.getFilmstrip) {
+    if (entry?.status !== 'error' && ctx.getFilmstrip && !this.overlayAsked) {
+      this.overlayAsked = true
       this.indexEntries.set(key, { status: 'loading', data: null, tiles: [] })
       ctx.getFilmstrip({
         projectId: ctx.projectId,
@@ -622,11 +626,14 @@ export class FilmstripStore {
         overlay: { props, googleFonts: item.googleFonts, fps, durationSec, width, height, revision: rev },
       })
         .then(data => {
+          this.overlayAsked = false
           this.indexEntries.set(key, { status: 'ready', data, tiles: flattenTiles(data) })
           ctx.onReady()
         })
         .catch(() => {
+          this.overlayAsked = false
           this.indexEntries.set(key, { status: 'error', data: null, tiles: [], erroredAt: Date.now() })
+          ctx.onReady() // the next one in line
         })
     }
     return fallback()

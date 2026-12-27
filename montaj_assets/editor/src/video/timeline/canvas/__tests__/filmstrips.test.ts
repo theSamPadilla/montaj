@@ -741,6 +741,23 @@ describe('FilmstripStore overlay strips', () => {
     expect(getFilmstrip).toHaveBeenCalledTimes(1)
   })
 
+  it('one overlay strip at a time: the next is asked when the one before lands, or fails', async () => {
+    const store = new FilmstripStore()
+    const done: { ok: () => void; no: () => void }[] = []
+    const getFilmstrip = vi.fn(() => new Promise<ReturnType<typeof filmstripIndexFixture>>((resolve, reject) => {
+      done.push({ ok: () => resolve(filmstripIndexFixture()), no: () => reject(new Error('x')) })
+    }))
+    const paint = () => { for (const id of ['o0', 'o1', 'o2']) store.clipTiles(overlay({ id, props: { id } }), r, queryCtx({ getFilmstrip, viewport: zoomedIn })) }
+    paint(); settle(); paint(); paint()
+    expect(getFilmstrip).toHaveBeenCalledTimes(1)
+    done[0].ok(); await Promise.resolve(); await Promise.resolve()
+    paint()
+    expect(getFilmstrip).toHaveBeenCalledTimes(2)
+    done[1].no(); await new Promise((res) => setTimeout(res, 0))
+    paint()
+    expect(getFilmstrip).toHaveBeenCalledTimes(3)
+  })
+
   it('an overlay that already has a strip waits OVERLAY_RESETTLE_MS (>= 10 s) after a change before asking again', async () => {
     expect(OVERLAY_RESETTLE_MS).toBeGreaterThanOrEqual(10_000)
     const store = new FilmstripStore()
@@ -823,6 +840,7 @@ describe('FilmstripStore overlay strips', () => {
     store.clipTiles(overlay(), r, ctx())
     store.clipTiles(overlay({ props: { size: 3, text: 'hi' } }), r, ctx())
     expect(getFilmstrip).toHaveBeenCalledTimes(1)
+    await flush() // one strip at a time: the next is asked once this one is in
     store.clipTiles(overlay({ props: { text: 'bye', size: 3 } }), r, ctx())
     settle()
     store.clipTiles(overlay({ props: { text: 'bye', size: 3 } }), r, ctx())
@@ -830,12 +848,13 @@ describe('FilmstripStore overlay strips', () => {
     expect(stableJson({ b: 1, a: [2, { d: 1, c: undefined }] })).toBe('{"a":[2,{"d":1}],"b":1}')
   })
 
-  it('a canvas size change makes a new key', () => {
+  it('a canvas size change makes a new key', async () => {
     const store = new FilmstripStore()
     const getFilmstrip = vi.fn().mockResolvedValue(filmstripIndexFixture())
     store.clipTiles(overlay(), r, queryCtx({ getFilmstrip, viewport: zoomedIn }))
     settle()
     store.clipTiles(overlay(), r, queryCtx({ getFilmstrip, viewport: zoomedIn }))
+    await flush()
     expect(getFilmstrip.mock.calls[0][0].overlay).toMatchObject({ width: 1080, height: 1920 })
     store.clipTiles(overlay(), r, queryCtx({ getFilmstrip, viewport: zoomedIn, resolution: [1080, 1080] }))
     settle()
@@ -885,6 +904,7 @@ describe('FilmstripStore overlay strips', () => {
     store.clipTiles(overlay(), r, ctx('pB'))
     settle()
     store.clipTiles(overlay(), r, ctx('pA'))
+    await flush()
     store.clipTiles(overlay(), r, ctx('pB'))
     const revs = Object.fromEntries(getFilmstrip.mock.calls.map(c => [c[0].projectId, c[0].overlay.revision]))
     expect(revs).toEqual({ pA: 1, pB: 0 })
@@ -997,7 +1017,7 @@ describe('FilmstripStore overlay strips', () => {
     expect(tiles[0].rect.height).toBe(r.height)
   })
 
-  it('a saved 3D bumps its item\'s revision and asks again', () => {
+  it('a saved 3D bumps its item\'s revision and asks again', async () => {
     const store = new FilmstripStore()
     const getFilmstrip = vi.fn().mockResolvedValue(filmstripIndexFixture())
     let fire = () => {}
@@ -1006,13 +1026,14 @@ describe('FilmstripStore overlay strips', () => {
     const ctx = () => queryCtx({ getFilmstrip, watchFile, viewport: zoomedIn })
     store.clipTiles(item, r, ctx()); settle(); store.clipTiles(item, r, ctx())
     expect(watchFile.mock.calls[0][0]).toBe('models/active.json') // the project's own 3D
+    await flush()
     fire()
     store.clipTiles(item, r, ctx()); settle(); store.clipTiles(item, r, ctx())
     expect(getFilmstrip.mock.calls.map(c => c[0].overlay.revision)).toEqual([0, 1])
     expect(scene3dWatchPath({ scene: '../x' })).toBeNull()
   })
 
-  it('a 3D item asks for its scene\'s strip: src stays engine:scene3d, watches its saved 3D, derived props left out', () => {
+  it('a 3D item asks for its scene\'s strip: src stays engine:scene3d, watches its saved 3D, derived props left out', async () => {
     const store = new FilmstripStore()
     const getFilmstrip = vi.fn().mockResolvedValue(filmstripIndexFixture())
     const watchFile = vi.fn(() => () => {})
@@ -1027,6 +1048,7 @@ describe('FilmstripStore overlay strips', () => {
     expect(getFilmstrip).toHaveBeenCalledTimes(1)
     expect(getFilmstrip.mock.calls[0][0]).toMatchObject({ src: 'engine:scene3d', overlay: { props: { scene: 'hands', inPoint: 2 }, revision: 0 } })
     expect(getFilmstrip.mock.calls[0][0].overlay.props).not.toHaveProperty('sceneJson')
+    await flush()
     // Another 3D is another key.
     store.clipTiles(scene({ scene: 'walk', inPoint: 0 }, 's1'), r, ctx())
     settle()
