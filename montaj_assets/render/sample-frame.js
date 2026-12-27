@@ -2532,7 +2532,7 @@ function resolveVideoSource(src, { sdrOrigin = false } = {}) {
     for (const name of readdirSync(srcDir)) {
       if (!name.startsWith(srcBase + '_normalized_') || !name.endsWith('.mp4')) continue
       // One still being written (`<out>.tmp.<pid>.mp4`, lib.normalize._tmp_for) can't be read yet.
-      if (/\.tmp\.\d+\.mp4$/.test(name)) continue
+      if (/\.tmp\.[\d.]+\.mp4$/.test(name)) continue
       const normPath = join(srcDir, name)
       try {
         const srcStat = statSync(src)
