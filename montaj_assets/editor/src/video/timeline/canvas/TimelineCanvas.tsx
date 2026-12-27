@@ -708,6 +708,14 @@ export default function TimelineCanvas({
       paintRef.current()
     })
   }, [])
+  // A lost graphics process takes what the canvases showed with it, and nothing above asks for them again: the browser gives the
+  // contexts back (`contextrestored`) empty, and the timeline stayed without thumbnails and waveform until something else redrew it.
+  useEffect(() => {
+    const canvases = [contentCanvasRef.current, overlayCanvasRef.current]
+    const again = () => requestRedraw('all')
+    canvases.forEach(c => c?.addEventListener('contextrestored', again))
+    return () => canvases.forEach(c => c?.removeEventListener('contextrestored', again))
+  }, [requestRedraw])
   // A pause asks again for the filmstrips held back while the preview played.
   useEffect(() => { if (!playing) requestRedraw('all') }, [playing, requestRedraw])
 
