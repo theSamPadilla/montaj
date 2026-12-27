@@ -39,6 +39,7 @@ import { createInterface } from 'readline'
 
 import { bundleComponent, cleanupBundle, resolveFilePath } from './bundle.js'
 import { lacksLibrary, openPage, wholePage } from './overlay-page.js'
+import { createPlaybackWatcher } from './playback.js'
 import { overlayPageLaunchOptions, installPageGuard, prefetchPropsUrls } from './page-guard.js'
 import { installFxRead, keyProps } from './fx-read.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
@@ -1562,18 +1563,39 @@ export async function withDeadline(work, ms) {
   }
 }
 
-export async function sampleOverlayStrip({ componentPath, props = {}, times, fps = 30, durationFrames, width = 1080, height = 1920, googleFonts = [], tileWidth, outDir, projectDir = null, deadlineMs = null }) {
+/**
+ * `work`, given up with `preview_playing` once the editor's preview plays: the strip's browser and the preview draw on one
+ * graphics chip, and the preview can lose its picture to it. The editor asks for the strip again (its montajAdapter).
+ */
+export async function untilPreviewPlays(work, playback, pollMs = 100) {
+  let timer
+  const plays = new Promise((_, reject) => {
+    timer = setInterval(() => { if (playback.isPlaying()) reject(previewPlaying()) }, pollMs)
+  })
+  try {
+    return await Promise.race([work, plays])
+  } finally {
+    clearInterval(timer)
+    work.catch(() => {})
+  }
+}
+const previewPlaying = () => Object.assign(new Error('The preview is playing: this strip can be made once it pauses'), { sampleError: 'preview_playing' })
+
+export async function sampleOverlayStrip({ playback = createPlaybackWatcher({ url: process.env.MONTAJ_PLAYBACK_URL ?? '', intervalMs: 250 }), componentPath, props = {}, times, fps = 30, durationFrames, width = 1080, height = 1920, googleFonts = [], tileWidth, outDir, projectDir = null, deadlineMs = null }) {
   if (!componentPath) throw Object.assign(new Error('componentPath is required'), { sampleError: 'missing_argument' })
   const scale = tileWidth / width
   const frames = stripFrames(times, fps, durationFrames)
   mkdirSync(outDir, { recursive: true })
   const key = JSON.stringify([componentPath, props, fps, durationFrames, width, height, googleFonts, projectDir, 'strip'])
+  await playback.refresh()
+  if (playback.isPlaying()) throw previewPlaying()
+  playback.start()
   const session = createSampleSession()
   const pngs = []
   let inputs = []
   try {
     const open = () => openOverlayPage({ componentPath, props, fps, effectiveDuration: Math.max(1, durationFrames), width, height, googleFonts, projectDir, session, deviceScaleFactor: scale })
-    await withDeadline((async () => {
+    await untilPreviewPlays(withDeadline((async () => {
       for (let k = 0; k < frames.length; k++) {
         const outPath = join(outDir, `t_${String(k).padStart(4, '0')}.png`)
         try {
@@ -1586,8 +1608,9 @@ export async function sampleOverlayStrip({ componentPath, props = {}, times, fps
         }
         pngs.push(outPath)
       }
-    })(), deadlineMs)
+    })(), deadlineMs), playback)
   } finally {
+    playback.stop()
     await session.close()
   }
   return { pngs, tileWidth, tileHeight: Math.round(height * scale), inputs }
