@@ -36,6 +36,22 @@ test('resolveVideoSource: no siblings — returns src unchanged', () => {
   }
 })
 
+test('resolveVideoSource: a conversion still being written is not read; the clip itself is until it is done', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'montaj-rvs-'))
+  try {
+    const src = join(dir, 'clip.mov')
+    const done = join(dir, `clip_normalized_sdr_bt709_${MASTER_LOOK}.mp4`)
+    writeAt(src, 1000)
+    writeAt(`${done}.tmp.50416.mp4`, 3000)
+    writeAt(`${done}.tmp.50416.7.mp4`, 3000)
+    assert.equal(resolveVideoSource(src), src)
+    writeAt(done, 2000)
+    assert.equal(resolveVideoSource(src), done)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('resolveVideoSource: only an untagged normalized sibling — prefers it when fresh', () => {
   const dir = mkdtempSync(join(tmpdir(), 'montaj-rvs-'))
   try {
