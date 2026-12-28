@@ -8,7 +8,8 @@
 import { existsSync, statfsSync } from 'fs'
 import { isDiskFull } from './disk-space.js'
 
-const BANNER = /^(ffmpeg version|ffprobe version|\s*built with|\s*configuration:|\s*lib\w+\s+\d+\.\s*\d+\.\s*\d+)/
+// Last: a chunk's ffmpeg says of each frame where it is drawn on (drawn-area.js).
+const BANNER = /^(ffmpeg version|ffprobe version|\s*built with|\s*configuration:|\s*lib\w+\s+\d+\.\s*\d+\.\s*\d+|\[Parsed_bbox_\d+ @ \w+\] n:)/
 
 /** What an encoder says about its work when it is closed, also after the error that ended it (x264 with B-frames: 17
  * lines). Never an error itself. Twin of FFMPEG_STATISTICS in lib/disk_space.py. */

@@ -180,8 +180,9 @@ export function slicingLine({ sliced, slices = 1, budgetBytes, peakBytes = 0, wa
  * (renderAllSegments; its result entries carry each window's start and end),
  * then, for every plan in order, `encode(plan, indices, { overlaysFor })`
  * (encodeComposeGroups) with the plan's groups inside the slice, where
- * overlaysFor gives each overlay a copy pointing at its slice file and
- * starting at its window, then the slice folder is removed unless `keep`.
+ * overlaysFor gives each overlay a copy pointing at its slice file, starting at
+ * its window and with the area drawn on in it (drawn-area.js), then the slice
+ * folder is removed unless `keep`.
  * After the last slice, `finish(plan, encoded, i)` for each plan. A failure
  * anywhere stops the loop and rejects; the caller's cleanup owns what is left
  * (render/segments, slice folders included).
@@ -238,7 +239,7 @@ export async function runSlices({
     const overlaysFor = (ov) => {
       const r = byId.get(ov.id)
       if (!r) throw new Error(`${label}: overlay ${ov.id} is in a group of this slice but was not captured in it`)
-      return { ...ov, webmPath: r.webmPath, startSeconds: r.startSeconds }
+      return { ...ov, webmPath: r.webmPath, startSeconds: r.startSeconds, ...(r.drawn ? { drawn: r.drawn } : {}) }
     }
     log(`${label}: encoding`)
     for (let i = 0; i < plans.length; i++) {

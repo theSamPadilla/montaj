@@ -104,6 +104,15 @@ test('the specs are never mutated; overlaysFor gives a copy at the slice file an
   assert.throws(() => e1.overlaysFor({ id: 'zzz' }), /zzz/)
 })
 
+test('overlaysFor says where the overlay is drawn on in its own slice, and nothing for a slice that does not know', async () => {
+  const w = world(), drawn = { width: 1080, height: 1920, x0: 10, y0: 20, x1: 30, y1: 40 }
+  const capture = async (specs, config) => (await w.capture(specs, config)).map((s) => (s.startSeconds < 5 ? { ...s, drawn } : s))
+  await runSlices({ plans: [planOf('main', [0, 5, 10])], slices: [{ start: 0, end: 5 }, { start: 5, end: 10 }], specs: [spec('a', 2, 7)], segDir: SEG, fps: FPS, ...w, capture })
+  const [first, second] = w.calls.filter((c) => c.op === 'encode').map((e) => e.overlaysFor({ id: 'a' }))
+  assert.equal(first.drawn, drawn)
+  assert.equal('drawn' in second, false)
+})
+
 test('--export both: both passes encode their groups in each slice before it is deleted, then each finishes', async () => {
   const w = world()
   const main = planOf('main', [0, 2, 5, 10])

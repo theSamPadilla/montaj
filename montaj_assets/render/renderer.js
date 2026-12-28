@@ -37,6 +37,8 @@ import { externalizeFilterGraph } from './filter-script.js'
 import { createBakeTally, addJob } from './bake-tally.js'
 import { scene3dHost, CinematicUnavailableError, reportCinematicFrame, segmentFilterOf, usableExposure } from './scene3d-host.js'
 import { keepingWrite } from './cinematic-stills.js'
+import { whyNotSheets, captureSheets, sheetFilter } from './caption-sheet.js'
+import { DRAWN_FILTER, drawnIn, drawnOnSheet, bothDrawn } from './drawn-area.js'
 
 // A stream copy of chunks already on disk cannot stall for long, and spawnSync
 // cannot watch progress, so this is a generous wall clock (the callers are sync).
@@ -378,9 +380,11 @@ export async function renderAllSegments(segments, config = {}) {
 
   // chunkResults[segId][chunkIndex] = webmPath
   const chunkResults = new Map()
-  const keepChunk = (job, webmPath) => {
+  const drawnAreas = new Map() // where each segment is drawn on in any of its chunks (drawn-area.js), null once one cannot say
+  const keepChunk = (job, webmPath, drawn = null) => {
     if (!chunkResults.has(job.id)) chunkResults.set(job.id, [])
     chunkResults.get(job.id)[job.chunkIndex] = webmPath
+    drawnAreas.set(job.id, drawnAreas.has(job.id) ? bothDrawn(drawnAreas.get(job.id), drawn) : drawn)
   }
   // A cinematic segment's camera cuts (segment frames), from its chunks: each chunk's page reports the scene's whole
   // list, and a reused chunk the list it was stored with. assemble keeps the host's segment filter to each shot.
@@ -610,11 +614,11 @@ export async function renderAllSegments(segments, config = {}) {
         const label = chunkLabel(job)
         log(`rendering ${label} (${job.frameEnd - job.frameStart} frames)...`)
         // `reads` (§737): what a 3D chunk's page read (read-set.js); a renderJob that gives none read nothing.
-        let webmPath, reads, cuts, chunkNotes, unkept
+        let webmPath, reads, cuts, chunkNotes, unkept, drawn
         let lanesNow = 1
         if (is3d) lanes3dActive.add(workerIdx)
         try {
-          ({ webmPath, reads, cuts, notes: chunkNotes, unkept } = await renderJob(current, job, { onFrame: noteFrame, threads: encoderThreads }))
+          ({ webmPath, reads, cuts, notes: chunkNotes, unkept, drawn } = await renderJob(current, job, { onFrame: noteFrame, threads: encoderThreads }))
           lanesNow = Math.max(1, running3d)
           const took = now() - jobStart
           const frames = job.frameEnd - job.frameStart
@@ -638,7 +642,7 @@ export async function renderAllSegments(segments, config = {}) {
         if (unkept) unkeptIds.add(job.id)
         else if (cache && is3d) cache.store(job, webmPath, reads, { cuts, notes: chunkNotes })
         noteScene(job, chunkNotes)
-        keepChunk(job, webmPath)
+        keepChunk(job, webmPath, drawn)
         noteCuts(job, cuts)
 
         // Recycle browser to flush memory after RECYCLE_AFTER jobs, or after any 3D job
@@ -711,7 +715,8 @@ export async function renderAllSegments(segments, config = {}) {
       const { from, to } = windowOf(seg)
       const startSeconds = windowed ? seg.startSeconds + from / seg.fps : seg.startSeconds
       const endSeconds   = windowed ? seg.startSeconds + to / seg.fps : seg.endSeconds
-      results.push({ id: seg.id, webmPath, startSeconds, endSeconds, opaque: seg.opaque ?? false, ...(unkeptIds.has(seg.id) ? { unkept: true } : {}) })
+      const drawn = drawnAreas.get(seg.id)
+      results.push({ id: seg.id, webmPath, startSeconds, endSeconds, opaque: seg.opaque ?? false, ...(unkeptIds.has(seg.id) ? { unkept: true } : {}), ...(drawn ? { drawn } : {}) })
     }
     return results
   }
@@ -1118,6 +1123,17 @@ export async function renderChunk(worker, job, { onFrame, threads } = {}) {
   }
 }
 
+/** How the error of a chunk's own ffmpeg starts. */
+const ENCODE_FAILED = 'ffmpeg PNG→ffv1 failed'
+
+/**
+ * Whether the chunk's ffmpeg finds out where its pictures are drawn on (drawn-area.js). Not when they have nothing transparent, not for
+ * 3D, whose chunks the segment cache keeps without it, and not for a caller that lays them on whole (`findDrawn: false` on the segment).
+ * Never again in this process once an ffmpeg failed at it.
+ */
+const findsDrawn = (job) => !cannotFindDrawn && job.findDrawn !== false && captureOptionsFor(job).omitBackground && !isScene3dSegment(job)
+let cannotFindDrawn = false
+
 /**
  * One chunk on one worker (launchWorkerBrowser): its frames, captured straight
  * into the ffmpeg that encodes them.
@@ -1130,50 +1146,66 @@ export async function renderChunk(worker, job, { onFrame, threads } = {}) {
  * Any failure (the capture, Chrome, ffmpeg, a props image not served) stops
  * the chunk's ffmpeg and removes its partial MKV before the chunk fails.
  *
- * Resolves `{ webmPath }`, and for a 3D chunk `reads` too (§737): what its
- * page read (read-set.js), which the segment cache stores and checks.
+ * Resolves `{ webmPath }`, `drawn` when it is known where the chunk is drawn on
+ * (drawn-area.js), and for a 3D chunk `reads` too (§737): what its page read
+ * (read-set.js), which the segment cache stores and checks.
  */
 async function renderPageChunk(worker, job, { onFrame, threads } = {}) {
   // §737: decided on the job as planned: the retry below renders it with scene3d off, and its reads still count.
   const recorder = () => (isScene3dSegment(job) ? createReadRecorder({ skipDir: job.htmlPath ? dirname(job.htmlPath) : null }) : null)
   // §377: a 3D page that averaged its chunk's first frame but cannot average a later one has the chunk
   // captured again from the start, every sub-frame: its encode then reads n captures per frame.
+  // Captions go many frames to a picture (caption-sheet.js); when that fails, the chunk is captured again one by one.
+  const why = job.isCaption === true ? whyNotSheets(job) : null
+  const sheets = job.isCaption === true && why === null
+  if (why) noteOneByOne(job, why)
+  const findDrawn = findsDrawn(job)
   let reported = 0
   try {
-    return await renderChunkOnce(worker, job, { threads, onFrame: () => { reported++; onFrame?.() }, recorder: recorder() })
+    return await renderChunkOnce(worker, job, { threads, sheets, findDrawn, onFrame: () => { reported++; onFrame?.() }, recorder: recorder() })
   } catch (err) {
-    if (!isThreeBlurUnsupported(err) || !blursInPage(job)) throw err
-    noteBlurFallback(job, err.reason)
+    const blurFailed = isThreeBlurUnsupported(err) && blursInPage(job)
+    // When its ffmpeg fails, the chunk is captured again and not looked at: finding out where it is drawn on never fails an export.
+    const findFailed = findDrawn && String(err?.message).startsWith(ENCODE_FAILED)
+    // A page that lacks a library is no reason to leave the sheets: renderChunk takes them from the page with every one.
+    if (!blurFailed && (!(sheets || findFailed) || isChildKilled(err) || worker.closing || err instanceof LacksLibraryError)) throw err
+    if (findFailed) cannotFindDrawn = true
+    if (blurFailed) noteBlurFallback(job, err.reason)
+    else if (sheets) noteOneByOne(job, String(err?.message ?? err).split('\n')[0])
+    else log(`${chunkLabel(job)}: captured again, without finding out where it is drawn on (${err.message.split('\n').at(-1)})`)
     // The frames already reported are not reported twice.
     let skip = reported
-    return renderChunkOnce(worker, { ...job, scene3d: false, shutter: shutterOf(job) }, { threads, onFrame: () => { if (skip > 0) skip--; else onFrame?.() }, recorder: recorder() })
+    return renderChunkOnce(worker, blurFailed ? { ...job, scene3d: false, shutter: shutterOf(job) } : job, { threads, onFrame: () => { if (skip > 0) skip--; else onFrame?.() }, recorder: recorder() })
   }
 }
 
-async function renderChunkOnce(worker, job, { onFrame, threads, recorder = null } = {}) {
+async function renderChunkOnce(worker, job, { onFrame, threads, sheets = false, findDrawn = false, recorder = null } = {}) {
   const { id, chunkIndex, outputPath } = job
   // Unique per slice of one overlay (§434): callers give each slice its own outputPath, and chunkIndex restarts per call.
   const chunkMkv = outputPath.replace(/\.\w+$/, '') + `-chunk-${chunkIndex}.mkv`
   mkdirSync(dirname(chunkMkv), { recursive: true })
 
-  const what = `ffmpeg PNG→ffv1 failed (segment ${id} chunk ${chunkIndex})`
+  const what = `${ENCODE_FAILED} (segment ${id} chunk ${chunkIndex})`
   // §377: the chunk's ffmpeg reads one capture per frame when the page averages
   // a 3D overlay's sub-frames, and every sub-frame when it cannot, which its
   // first frame tells (captureChunkFrames). So such a chunk starts its ffmpeg
   // at its first frame; every other chunk starts it first, as before.
   let sink = null
   let sinkBlursInPage = null
-  const sinkFor = (inPage) => {
+  let sheetOf = null
+  const sinkFor = (inPage, sheet) => {
     if (sink) {
       if (inPage !== sinkBlursInPage) throw new Error(`segment ${id} chunk ${chunkIndex}: its encode reads ${sinkBlursInPage ? 'one capture' : 'every sub-frame'} per frame`)
       return sink
     }
     sinkBlursInPage = inPage
-    sink = frameSink(spawnAsync(FFMPEG, chunkEncodeArgs(job, chunkMkv, { blurInPage: inPage, threads }), what, 'overlay-encode'), what)
+    sheetOf = sheet
+    sink = frameSink(spawnAsync(FFMPEG, chunkEncodeArgs(job, chunkMkv, { blurInPage: inPage, threads, sheet, findDrawn: findDrawn && !sheet }), what, 'overlay-encode'), what)
     return sink
   }
   // 3D36: a cinematic chunk's host writes one frame per output frame, as a page that averages its own blur.
-  if (!blursInPage(job) && job.cinematic !== true) {
+  // Captions captured many frames to a picture start it once their page has said where they are drawn.
+  if (!blursInPage(job) && job.cinematic !== true && !sheets) {
     sinkFor(false)
     if (job.scene3d === true && (job.subframes ?? 1) > 1) noteKeyframesMove(job)
   }
@@ -1181,13 +1213,14 @@ async function renderChunkOnce(worker, job, { onFrame, threads, recorder = null 
     // PL83: a Chrome the system kills mid-capture, or a page whose renderer
     // dies, fails the chunk at once as child_killed, naming the phase.
     const at = { phase: 'overlay-load' }
-    const guard = await unlessChromeDies(worker, captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder),
+    const guard = await unlessChromeDies(worker, captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder, sheets),
       () => at.phase, `segment ${id} chunk ${chunkIndex}`)
     // A props image the page asked for and could not get fails the render,
     // naming it, rather than exporting without it (page-guard.js).
     guard.assertPropsServed()
-    await sinkFor(sinkBlursInPage ?? (job.cinematic === true || blursInPage(job))).end()
-    return { webmPath: chunkMkv, ...(recorder ? { reads: recorder.reads(guard.blocked) } : {}), ...(at.cuts ? { cuts: at.cuts } : {}), ...(at.notes ? { notes: at.notes } : {}), ...(at.unkept ? { unkept: true } : {}) }
+    const said = await sinkFor(sinkBlursInPage ?? (job.cinematic === true || blursInPage(job))).end()
+    const drawn = sheetOf ? drawnOnSheet(sheetOf) : findDrawn ? drawnIn(said, job.frameEnd - job.frameStart) : null
+    return { webmPath: chunkMkv, ...(drawn ? { drawn } : {}), ...(recorder ? { reads: recorder.reads(guard.blocked) } : {}), ...(at.cuts ? { cuts: at.cuts } : {}), ...(at.notes ? { notes: at.notes } : {}), ...(at.unkept ? { unkept: true } : {}) }
   } catch (err) {
     await sink?.abort()
     rmSync(chunkMkv, { force: true })
@@ -1309,7 +1342,7 @@ export function frameSink(encode, what) {
   // exited first: a failed spawn (EMFILE/ENFILE) rejects `encode` and leaves
   // child.stdin null, and that rejection must be handled before anything else.
   let outcome = null
-  const exited = encode.then(() => { outcome = { ok: true } }, err => { outcome = { err } })
+  const exited = encode.then(said => { outcome = { said } }, err => { outcome = { err } })
   const { stdin } = encode.child ?? {}
   let stdinError = null
   stdin?.on('error', err => { stdinError ??= err })
@@ -1334,12 +1367,13 @@ export function frameSink(encode, what) {
       await once(stdin, 'drain', { signal: gone.signal }).catch(() => {})
       if (stopped()) throw await exitError()
     },
-    /** The last frame was written: ffmpeg finishes the MKV. */
+    /** The last frame was written: ffmpeg finishes the MKV. Resolves what it said. */
     async end() {
       if (stopped()) throw await exitError()
       stdin.end()
       await exited
       if (outcome.err || stdinError) throw await exitError()
+      return outcome.said
     },
     /** The chunk failed: stop its ffmpeg and wait for it to be gone. */
     async abort() {
@@ -1376,14 +1410,18 @@ export function frameSink(encode, what) {
  * fps with no blur graph: exactly the args of the same chunk unblurred. False
  * for a 3D overlay whose page could not, which captures every sub-frame.
  *
+ * `sheet` (caption-sheet.js): each picture holds `sheet.rows` frames, which a filter cuts apart.
+ * `findDrawn` (drawn-area.js): ffmpeg also says where each frame is drawn on. What it writes to the file is the same.
+ *
  * Exported for tests.
  */
-export function chunkEncodeArgs(job, chunkMkv, { blurInPage = blursInPage(job), threads } = {}) {
+export function chunkEncodeArgs(job, chunkMkv, { blurInPage = blursInPage(job), threads, sheet, findDrawn = false } = {}) {
   const { fps, subframes = 1 } = job
   const { pixFmt, omitBackground, format } = captureOptionsFor(job)
   // Motion blur off: args are exactly as before (render goldens depend on it).
   const blurVf = blurInPage ? null : motionBlurFilter(subframes, { alpha: omitBackground })
-  const inputRate = blurVf ? String(fps * subframes) : String(fps)
+  const vf = [blurVf, sheet && sheetFilter(sheet), findDrawn && DRAWN_FILTER].filter(Boolean).join(',')
+  const inputRate = sheet ? `${fps}/${sheet.rows}` : blurVf ? String(fps * subframes) : String(fps)
   // Chrome writes a transparent capture's fully opaque frames as RGB PNG, the
   // rest as RGBA. ffmpeg rebuilds the filter graph at each flip by default,
   // and the blur graph is stateful: setpts=PTS-STARTPTS restarts at 0, so -r
@@ -1406,7 +1444,8 @@ export function chunkEncodeArgs(job, chunkMkv, { blurInPage = blursInPage(job), 
     '-c:v',                 format === 'jpeg' ? 'mjpeg' : 'png',
     '-framerate',           inputRate,
     '-i',                   'pipe:0',
-    ...(blurVf ? ['-vf', blurVf, '-r', String(fps)] : []),
+    ...(vf ? ['-vf', vf] : []),
+    ...(blurVf ? ['-r', String(fps)] : []),
     ...(threads ? ['-threads', String(threads)] : []),
     '-c:v',                 'ffv1',
     '-g',                   '1',           // all-keyframe → MKV places cluster/cue at every frame
@@ -1471,9 +1510,9 @@ async function measureExposure(worker, of) {
  * Loads the chunk's page and streams its frames into the chunk's ffmpeg
  * (`sinkFor(blurInPage)`, frameSink: renderChunk); returns its page guard.
  * `recorder` (§737, a 3D chunk's: read-set.js) sees every request the guard
- * lets through and every props URL it serves.
+ * lets through and every props URL it serves. `sheets`: many frames to a picture (caption-sheet.js).
  */
-async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = null) {
+async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = null, sheets = false) {
   if (job.cinematic === true && job.exposureSpec && !job.exposureOnly) {
     job = { ...job, exposure: await exposureOf(worker, job) }
     if (!job.exposure) at.unkept = true
@@ -1634,6 +1673,13 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
     const totalFrames = frameEnd - frameStart
     const reportEvery = Math.max(1, Math.floor(totalFrames / 20))
     const renderStartMs = Date.now()
+    const frameDone = (localIdx) => {
+      onFrame?.()
+      if ((localIdx + 1) % reportEvery === 0 || localIdx + 1 === totalFrames) log(progressBar(id, localIdx + 1, totalFrames, renderStartMs))
+    }
+    if (sheets && await captureSheets(page, job, {
+      screenshot: screenshotOptionsFor(job), sinkFor: (sheet) => sinkFor(false, sheet), frameDone, log: (msg) => log(`${chunkLabel(job)}: ${msg}`),
+    })) return guard
     // §392(c): a transparent capture of a frame where the overlay drew
     // nothing (bundle.js stamps data-rendered-empty) is taken once per chunk
     // and written for every later such frame: each screenshot of an empty
@@ -1707,8 +1753,7 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
       const hidden = hiddenAt?.(times) ?? false
       if (hidden && blank) {
         for (let k = 0; k < (inPage ? 1 : times.length); k++) await sinkFor(inPage).write(blank)
-        onFrame?.()
-        if ((localIdx + 1) % reportEvery === 0 || localIdx + 1 === totalFrames) log(progressBar(id, localIdx + 1, totalFrames, renderStartMs))
+        frameDone(localIdx)
         continue
       }
       // A capture of this frame, written once per sub-frame (or once, in page).
@@ -1753,10 +1798,7 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
         }
       }
       if (hidden) blank = png
-      onFrame?.()
-      if ((localIdx + 1) % reportEvery === 0 || localIdx + 1 === totalFrames) {
-        log(progressBar(id, localIdx + 1, totalFrames, renderStartMs))
-      }
+      frameDone(localIdx)
     }
     return guard
   } finally {
@@ -1792,6 +1834,11 @@ function noteBlurFallback(job, reason) {
   log(`${overlayName(job)}: its page cannot average motion blur (${reason}); capturing each sub-frame instead`)
 }
 
+/** Why a chunk of captions is captured one frame to a picture (caption-sheet.js). */
+function noteOneByOne(job, why) {
+  log(`${chunkLabel(job)}: one frame to a picture (${why})`)
+}
+
 const TTY = process.stderr.isTTY
 const C = { cyan: TTY ? '\x1b[96m' : '', reset: TTY ? '\x1b[0m' : '' }
 
@@ -1817,8 +1864,9 @@ function progressBar(label, done, total, startMs) {
 }
 
 /**
- * Runs ffmpeg; a death by signal rejects child_killed with `phase`, which is
- * required and one of CHILD_KILLED_PHASES (the app reads it).
+ * Runs ffmpeg and resolves what it said (its stderr); a death by signal rejects
+ * child_killed with `phase`, which is required and one of CHILD_KILLED_PHASES
+ * (the app reads it).
  *
  * The returned promise carries the process as `.child`, for a caller that
  * writes to its stdin (renderChunk streams a chunk's frames into it, §131).
@@ -1837,7 +1885,7 @@ export function spawnAsync(cmd, args, errorPrefix, phase) {
       const message = `${errorPrefix}:\n${ffmpegErrorTail(stderr)}`
       if (signal) reject(childKilledError({ child: 'ffmpeg', signal, phase, message }))
       else if (code !== 0) reject(new Error(message))
-      else resolve()
+      else resolve(stderr)
     })
     proc.on('error', reject)
   })
