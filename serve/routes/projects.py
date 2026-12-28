@@ -4380,6 +4380,7 @@ async def _keep_and_remove(project_id: str, project_dir: Path, preserve_assets: 
     """`delete_project`'s work once nothing uses the folder: keep what is to be kept, then remove the rest."""
     from fastapi.responses import Response
     preserved: dict[str, str] = {}
+    moved: dict[Path, str] = {}         # each file taken out of the folder, and where it lies now
     if preserve_assets:
         project_path = project_dir / "project.json"
         if project_path.is_file():
@@ -4414,12 +4415,11 @@ async def _keep_and_remove(project_id: str, project_dir: Path, preserve_assets: 
                             # must not be touched.
                             if not _is_under(src.resolve(), project_dir_resolved):
                                 continue
-                            preserved[raw] = str(_move_into_uploads(src, uploads_dir))
+                            preserved[raw] = moved[Path(os.path.abspath(src))] = str(_move_into_uploads(src, uploads_dir))
                         except Exception:
                             # Best-effort: a single bad file must not block the delete.
                             pass
 
-                moved: dict[Path, str] = {}
                 _preserve_clips(proj, project_dir.resolve(),
                                 resolve_workspace() / "_uploads", preserved, moved)
                 _preserve_audio(proj, project_dir.resolve(),
@@ -4439,12 +4439,12 @@ async def _keep_and_remove(project_id: str, project_dir: Path, preserve_assets: 
         try:
             await _retire_project_dir(project_dir, project_id)
         except ProjectInUse as e:
-            await asyncio.to_thread(_put_back, preserved)
+            await asyncio.to_thread(_put_back, moved)
             print(f"[montaj] delete_project {project_id}: in use, left as it is: {e}")
             raise server_error("delete_failed", "This project's files are in use. Try again in a moment.")
         except OSError as e:
             if (project_dir / "project.json").is_file():        # else it is half gone: what was kept stays in _uploads
-                await asyncio.to_thread(_put_back, preserved)
+                await asyncio.to_thread(_put_back, moved)
             print(f"[montaj] delete_project {project_id}: {type(e).__name__} {e}")
             raise server_error("delete_failed", "Couldn't delete this project. Try again.")
 
@@ -4575,16 +4575,15 @@ class ProjectInUse(OSError):
     """Another program holds a file of the project, so its folder can't be moved. Nothing was removed."""
 
 
-def _put_back(preserved: dict[str, str]) -> None:
-    """Undo what a refused delete had moved to `_uploads/`: the project stays, and its files with it. What was never
-    moved (a clip elsewhere, a link's target) is left alone."""
-    uploads = (resolve_workspace() / "_uploads").resolve()
-    for old, new in preserved.items():
-        if os.path.lexists(old) or not os.path.isfile(new) or not _is_under(Path(new).resolve(), uploads):
+def _put_back(moved: dict[Path, str]) -> None:
+    """Undo what a refused delete had moved to `_uploads/`: the project stays, and its files with it. A file that has
+    come to lie at the old place meanwhile is never overwritten."""
+    for old, new in moved.items():
+        if os.path.lexists(old):
             continue
         try:
-            os.makedirs(os.path.dirname(old), exist_ok=True)
-            shutil.move(new, old)
+            os.makedirs(old.parent, exist_ok=True)
+            shutil.move(new, str(old))
         except OSError as e:
             print(f"[montaj] {os.path.basename(new)} stays in _uploads: {type(e).__name__} {e}")
 

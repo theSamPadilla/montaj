@@ -276,3 +276,26 @@ def test_a_workspace_without_room_for_the_move_is_not_called_in_use(workspace, m
     assert "in use" not in e.value.detail["message"]
     assert (workspace / "project.json").is_file()
     assert clip.read_bytes() == b"clip"
+
+
+def test_back_to_setup_refused_keeps_originals_and_reference_pictures(workspace, monkeypatch):
+    """A converted clip is named by its converted file, while the original beside it is what was moved."""
+    from fastapi import HTTPException
+    converted = workspace / "clip_normalized_sdr_bt709.mp4"
+    converted.write_bytes(b"converted")
+    (workspace / "ref.png").write_bytes(b"picture")
+    (workspace / "style.mp4").write_bytes(b"style")
+    doc = json.loads((workspace / "project.json").read_text())
+    doc["tracks"][0]["items"] = [{"id": "c", "type": "video", "src": str(converted), "start": 0, "end": 1}]
+    doc["storyboard"] = {"imageRefs": [{"refImages": [str(workspace / "ref.png")]}],
+                         "styleRefs": [{"path": str(workspace / "style.mp4")}]}
+    (workspace / "project.json").write_text(json.dumps(doc))
+    before = {p.name: p.read_bytes() for p in workspace.iterdir() if p.is_file()}
+    real = projects_mod.os.rename
+    monkeypatch.setattr(projects_mod, "_IN_USE_WAIT_S", 0)
+    monkeypatch.setattr(projects_mod.os, "rename",
+                        lambda src, dst, *a, **k: _busy() if str(src) == str(workspace) else real(src, dst, *a, **k))
+    with pytest.raises(HTTPException):
+        asyncio.run(projects_mod.delete_project(PID, preserve_assets=True))
+    assert {p.name: p.read_bytes() for p in workspace.iterdir() if p.is_file()} == before
+    assert not [p for p in (workspace.parent / "_uploads").iterdir() if p.is_file()]
