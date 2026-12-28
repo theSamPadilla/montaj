@@ -867,7 +867,7 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
 
     def written():
         if _is_stopped(stop):
-            raise EncodeStopped(os.path.basename(out_path))
+            raise EncodeStopped(f"{os.path.basename(out_path)} was not made: its project is being deleted")
         try:
             st = os.stat(tmp_path)
             return st.st_size, st.st_mtime_ns     # +faststart writes the finished file once more, at the same size

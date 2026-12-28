@@ -239,3 +239,40 @@ def test_a_mark_that_a_killed_serve_left_stops_nothing(tmp_path):
         os.utime(mark, (time.time() - 3600,) * 2)
         assert not normalize._is_stopped(mark)
     assert not normalize._is_stopped(mark)
+
+
+def test_back_to_setup_refused_puts_the_clips_back(workspace, monkeypatch):
+    from fastapi import HTTPException
+    clip = workspace / "clip.mov"
+    doc = json.loads((workspace / "project.json").read_text())
+    doc["tracks"][0]["items"] = [{"id": "c", "type": "video", "src": str(clip), "start": 0, "end": 1}]
+    (workspace / "project.json").write_text(json.dumps(doc))
+    seen = []
+
+    def rename(src, dst, *a, **k):
+        if str(src) == str(workspace):
+            seen.append(clip.exists())
+            _busy()
+        return real(src, dst, *a, **k)
+    real = projects_mod.os.rename
+    monkeypatch.setattr(projects_mod, "_IN_USE_WAIT_S", 0)
+    monkeypatch.setattr(projects_mod.os, "rename", rename)
+    with pytest.raises(HTTPException):
+        asyncio.run(projects_mod.delete_project(PID, preserve_assets=True))
+    assert seen == [False], "the clip had been moved out by then"
+    assert clip.read_bytes() == b"clip"
+    assert not list((workspace.parent / "_uploads").glob("*.mov"))
+
+
+def test_a_workspace_without_room_for_the_move_is_not_called_in_use(workspace, monkeypatch):
+    from fastapi import HTTPException
+    clip = workspace / "clip.mov"
+    doc = json.loads((workspace / "project.json").read_text())
+    doc["tracks"][0]["items"] = [{"id": "c", "type": "video", "src": str(clip), "start": 0, "end": 1}]
+    (workspace / "project.json").write_text(json.dumps(doc))
+    (workspace.parent / projects_mod.DELETING_DIR).write_text("a file in its place")
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(projects_mod.delete_project(PID, preserve_assets=True))
+    assert "in use" not in e.value.detail["message"]
+    assert (workspace / "project.json").is_file()
+    assert clip.read_bytes() == b"clip"

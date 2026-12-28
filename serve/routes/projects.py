@@ -4439,9 +4439,12 @@ async def _keep_and_remove(project_id: str, project_dir: Path, preserve_assets: 
         try:
             await _retire_project_dir(project_dir, project_id)
         except ProjectInUse as e:
+            await asyncio.to_thread(_put_back, preserved)
             print(f"[montaj] delete_project {project_id}: in use, left as it is: {e}")
             raise server_error("delete_failed", "This project's files are in use. Try again in a moment.")
         except OSError as e:
+            if (project_dir / "project.json").is_file():        # else it is half gone: what was kept stays in _uploads
+                await asyncio.to_thread(_put_back, preserved)
             print(f"[montaj] delete_project {project_id}: {type(e).__name__} {e}")
             raise server_error("delete_failed", "Couldn't delete this project. Try again.")
 
@@ -4572,6 +4575,20 @@ class ProjectInUse(OSError):
     """Another program holds a file of the project, so its folder can't be moved. Nothing was removed."""
 
 
+def _put_back(preserved: dict[str, str]) -> None:
+    """Undo what a refused delete had moved to `_uploads/`: the project stays, and its files with it. What was never
+    moved (a clip elsewhere, a link's target) is left alone."""
+    uploads = (resolve_workspace() / "_uploads").resolve()
+    for old, new in preserved.items():
+        if os.path.lexists(old) or not os.path.isfile(new) or not _is_under(Path(new).resolve(), uploads):
+            continue
+        try:
+            os.makedirs(os.path.dirname(old), exist_ok=True)
+            shutil.move(new, old)
+        except OSError as e:
+            print(f"[montaj] {os.path.basename(new)} stays in _uploads: {type(e).__name__} {e}")
+
+
 async def _retire_project_dir(project_dir: Path, project_id: str) -> None:
     """§682: take the project out of the workspace in one step, then remove it in the background. The folder is renamed
     to `<workspace>/.montaj-deleting/<id>-<hex>`, so a writer racing the removal can no longer fail the delete and
@@ -4582,10 +4599,10 @@ async def _retire_project_dir(project_dir: Path, project_id: str) -> None:
     workspace = resolve_workspace()
     trash = workspace / DELETING_DIR
     dest = trash / f"{project_id}-{secrets.token_hex(4)}"
+    trash.mkdir(parents=True, exist_ok=True)
     until = time.monotonic() + _IN_USE_WAIT_S
     while True:
         try:
-            trash.mkdir(parents=True, exist_ok=True)
             os.rename(project_dir, dest)
             break
         except OSError as e:
