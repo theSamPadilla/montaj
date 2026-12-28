@@ -444,6 +444,7 @@ const HIDDEN = {
   'a promise': `get('create', 'ImageBitmap')(new ImageData(1, 1))['then'](() => {})`,
   'a canvas made a file': `document.createElement('canvas')[['to', 'Blob'].join('')](() => {})`,
   'a video that is not in the page': `document.createElement(['Vid', 'eo'].join(''))`,
+  'a video by its full name': `document.createElementNS(document.documentElement.namespaceURI, ['any:vid', 'eo'].join(''))`,
   'a sound': `new (get('Aud', 'io'))()`,
   'a sound that is made': `new (get('Audio', 'Context'))()`,
   'a video being decoded': `new (get('Video', 'Decoder'))({ output() {}, error() {} })`,
@@ -523,7 +524,9 @@ describe('a page that is opened', () => {
           window.setInterval = (f, ms) => every(() => { window.ran = (window.ran ?? 0) + 1; f() }, ms)
           window.own = { setTimeout: window.setTimeout, then: Promise.prototype.then }
         })
+        const listening = page.listenerCount('request')
         await openPage(page, htmlPath, () => page.goto(toFileHref(htmlPath), { waitUntil: 'networkidle0' }))
+        assert.equal(page.listenerCount('request'), listening, 'nobody listens on after it is open')
         const now = () => page.evaluate(() => ({
           ran: window.ran, left: '__montajTicks' in window, own: setTimeout === window.own.setTimeout && Promise.prototype.then === window.own.then,
           ms: performance.now() - performance.getEntriesByType('navigation')[0].domContentLoadedEventEnd,
@@ -625,6 +628,7 @@ describe('a page that is opened', () => {
       `<svg><defs><linearGradient id="g"></linearGradient></defs><rect style="fill: url(#g)" width="9" height="9"></rect></svg>`,
       `<style>@font-face { font-family: X; src: url(data:font/woff2;base64,AAAA) }</style><p style="font-family: X">x</p>`,
     ]) assert.equal(await withPage({ 'o.jsx': FROM_PROPS }, ticks, { html }), true, html)
+    assert.equal(await withPage({ 'o.jsx': draws('<svg><path d="M0 0h9" /></svg>') }, ticks), true)
     assert.equal(await withPage({ 'o.jsx': `export default () => { React.useEffect(() => { document.fonts.ready.then(() => {}) }, []); return null }\n` }, ticks), true)
   })
 

@@ -43,7 +43,8 @@ def _read_secret_line(fd, timeout) -> "str | None":
     """One line from fd, at most 65 bytes and never past its newline, read on a thread so a
     closed, silent or terminal stdin cannot hang startup. The secret when the line is 64
     lowercase hex then a newline, else None. fd is then pointed at the null device, so
-    nothing serve starts can read the rest of the shell's pipe."""
+    nothing serve starts can read the rest of the shell's pipe. Not while the read still
+    waits on Windows: there it holds the fd, and this would wait with it."""
     box = {}
 
     def read():
@@ -64,6 +65,8 @@ def _read_secret_line(fd, timeout) -> "str | None":
     reader.start()
     reader.join(timeout)
     line = box.get("line")
+    if line is None and os.name == "nt":
+        return None
     try:
         null = os.open(os.devnull, os.O_RDONLY)
         try:
