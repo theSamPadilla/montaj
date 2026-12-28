@@ -3939,6 +3939,72 @@ async def get_project_revisions(project_id: str, response: Response,
     return {"revisions": revs}
 
 
+# How long an open waits for its own housekeeping before it answers with the project as it is on disk.
+OPEN_HEAL_WAIT_S = 2.0
+# The housekeeping in flight, by project folder: opens that overlap share one pass.
+_open_heals: dict[str, asyncio.Task] = {}
+
+
+async def _heal_within(seconds: float, project_id: str, project_dir: Path, project: dict,
+                       broadcaster: "SSEBroadcaster | None") -> dict:
+    """The project with what an open puts right (`_heal_open_project`), when that is done within `seconds`; else the
+    project as it is on disk by then, and the pass goes on by itself: each of its writes goes out over SSE. A caller
+    that goes away does not stop it. A project that is opened again while its pass runs joins it."""
+    key = str(project_dir)
+    task = _open_heals.get(key)
+    joined = task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop()
+    if not joined:
+        task = asyncio.create_task(_heal_open_project(project_id, project_dir, project, broadcaster))
+        _open_heals[key] = task
+
+        def _gone(done: asyncio.Task) -> None:
+            if _open_heals.get(key) is done:
+                del _open_heals[key]
+            if not done.cancelled():
+                done.exception()    # looked at, so asyncio does not complain about it
+
+        task.add_done_callback(_gone)
+    finished, _ = await asyncio.wait({task}, timeout=seconds)
+    if finished and not joined and not task.cancelled() and task.exception() is None:
+        return task.result()
+    # Still going, or begun for an earlier open, whose project may be older than a save since: what is on disk counts.
+    try:
+        latest = json.loads((project_dir / "project.json").read_text())
+    except (OSError, ValueError):
+        return project
+    return converge(latest) if isinstance(latest, dict) else project
+
+
+async def _heal_open_project(project_id: str, project_dir: Path, project: dict,
+                             broadcaster: "SSEBroadcaster | None") -> dict:
+    """The passes an open runs, in this order. None of them waits for an encode."""
+    # Heal look-stale artifact pointers before handing the project over. The
+    # response is the MIGRATED body — the pass only ever does name/stat work
+    # plus a bounded ffprobe pass; every re-encode is queued, never awaited.
+    project = await migrate_project_look(project_id, project_dir, project, broadcaster)
+
+    # An HDR project whose SDR clips were converted in place before PV42: put
+    # each back on its original. Before the block below, which then converts
+    # the originals it switched to. Best-effort, never raises.
+    project = await ensure_project_color_provenance(project_id, project_dir, project, broadcaster)
+
+    # Clips written without source dims (agents, PUT) get them probed and saved,
+    # so the export dialog can offer the resolutions the footage supports.
+    project = await ensure_source_dims(project_id, project_dir, project, broadcaster)
+
+    # A project still owed background colour conversions (see
+    # `_ensure_background_normalize`): join what is queued, restart what a serve
+    # restart dropped. Best-effort — a project must always open.
+    if _owes_conversions(project):
+        try:
+            project = await _ensure_background_normalize(
+                project_id, project_dir, project, broadcaster,
+            ) or project
+        except Exception:
+            pass
+    return project
+
+
 async def _open_project(project_id: str, request, project_dir: Path, seen: dict):
     """GET /projects/{id}'s work. Records in `seen` the last text read or written
     with the object parsed from it, so the revisions are hashed once per file version."""
@@ -4004,30 +4070,9 @@ async def _open_project(project_id: str, request, project_dir: Path, seen: dict)
     if text is not None and broadcaster is not None:
         broadcaster.publish(project_id, _sse_data_frame(text))
 
-    # Heal look-stale artifact pointers before handing the project over. The
-    # response is the MIGRATED body — the pass only ever does name/stat work
-    # plus a bounded ffprobe pass; every re-encode is queued, never awaited.
-    project = await migrate_project_look(project_id, project_dir, project, broadcaster)
-
-    # An HDR project whose SDR clips were converted in place before PV42: put
-    # each back on its original. Before the block below, which then converts
-    # the originals it switched to. Best-effort, never raises.
-    project = await ensure_project_color_provenance(project_id, project_dir, project, broadcaster)
-
-    # Clips written without source dims (agents, PUT) get them probed and saved,
-    # so the export dialog can offer the resolutions the footage supports.
-    project = await ensure_source_dims(project_id, project_dir, project, broadcaster)
-
-    # A project still owed background colour conversions (see
-    # `_ensure_background_normalize`): join what is queued, restart what a serve
-    # restart dropped. Best-effort — a project must always open.
-    if _owes_conversions(project):
-        try:
-            project = await _ensure_background_normalize(
-                project_id, project_dir, project, broadcaster,
-            ) or project
-        except Exception:
-            pass
+    # What an open puts right measures the footage. That may take minutes on a busy PC with many 4K clips, so the
+    # answer waits for it only a moment (`_heal_within`).
+    project = await _heal_within(OPEN_HEAL_WAIT_S, project_id, project_dir, project, broadcaster)
 
     # A YouTube source still `downloading` with no live task: restart it under
     # a new jobId (PL28). Best-effort, never raises. Only a project that is
