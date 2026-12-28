@@ -100,3 +100,130 @@ def test_a_quick_pass_is_in_the_answer_and_the_next_open_runs_its_own(project_di
 
     assert [b["healed"] for b in asyncio.run(run())] == [True, True]
     assert calls == [PID, PID]
+
+
+def _busy(*_a, **_k):
+    e = PermissionError(13, "in use")
+    e.winerror = 32
+    raise e
+
+
+def test_a_read_that_windows_refuses_is_asked_again(project_dir, monkeypatch):
+    from pathlib import Path
+    box, calls = {}, []
+    _slow_pass(monkeypatch, box, calls)
+    real, reads = Path.read_text, []
+
+    def read(self, *a, **k):
+        if self.name == "project.json":
+            reads.append(1)
+            if len(reads) == 2:
+                _busy()
+        return real(self, *a, **k)
+
+    async def run():
+        monkeypatch.setattr(projects_mod, "OPEN_HEAL_WAIT_S", 0.3)
+        monkeypatch.setattr(Path, "read_text", read)
+        first = asyncio.create_task(projects_mod._open_project(PID, None, project_dir, {}))
+        while not calls:
+            await asyncio.sleep(0)
+        doc = json.loads((project_dir / "project.json").read_bytes())
+        (project_dir / "project.json").write_text(json.dumps({**doc, "name": "saved since"}))
+        body, asked = await first, len(reads)
+        box["gate"].set()
+        return body, asked
+
+    body, asked = asyncio.run(run())
+    assert body["name"] == "saved since"
+    assert asked == 3       # at the start, the refused one, and once more
+
+
+@pytest.fixture
+def workspace(project_dir, tmp_path_factory, monkeypatch):
+    """The project in a workspace of its own, with a clip in it."""
+    root = tmp_path_factory.mktemp("workspace")
+    folder = root / "film"
+    project_dir.rename(folder)
+    (folder / "clip.mov").write_bytes(b"clip")
+    monkeypatch.setattr(projects_mod, "resolve_workspace", lambda: root)
+    monkeypatch.setattr(projects_mod, "get_project_dir", lambda _id: folder)
+    projects_mod._look_migration_queue.clear()
+    yield folder
+    projects_mod._look_migration_queue.clear()
+    project_dir.mkdir(exist_ok=True)
+
+
+def test_a_project_in_use_stays_whole_and_the_answer_says_so(workspace, monkeypatch):
+    from fastapi import HTTPException
+    monkeypatch.setattr(projects_mod, "_IN_USE_WAIT_S", 0.6)
+    monkeypatch.setattr(projects_mod.os, "rename", _busy)
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(projects_mod.delete_project(PID))
+    assert e.value.status_code == 500 and e.value.detail["error"] == "delete_failed"
+    assert "in use" in e.value.detail["message"]
+    assert sorted(p.name for p in workspace.iterdir()) == ["clip.mov", "project.json"]
+
+
+def test_a_file_that_is_let_go_in_time_does_not_fail_the_delete(workspace, monkeypatch):
+    real, tries = projects_mod.os.rename, []
+
+    def rename(*a, **k):
+        tries.append(1)
+        return _busy() if len(tries) < 3 else real(*a, **k)
+    monkeypatch.setattr(projects_mod.os, "rename", rename)
+    assert asyncio.run(projects_mod.delete_project(PID)).status_code == 204
+    assert not workspace.exists() and len(tries) == 3
+
+
+def test_a_delete_ends_the_pass_and_the_encodes_of_its_clips_only(workspace, monkeypatch, tmp_path_factory):
+    import sys
+    from lib import common, normalize
+    monkeypatch.setattr(common, "LOOK_S", 0.1)
+    box, calls, ended = {}, [], []
+    _slow_pass(monkeypatch, box, calls)
+    clip, out = str(workspace / "clip.mov"), str(workspace / "clip_out.mp4")
+    elsewhere = str(tmp_path_factory.mktemp("elsewhere") / "shared.mov")
+
+    async def encode(unit):
+        def work():
+            cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
+            try:
+                normalize._run_atomic_encode(cmd, normalize._tmp_for(unit.out), unit.out, label="test")
+            except BaseException as e:
+                ended.append((unit.out, type(e).__name__))
+                raise
+        await asyncio.to_thread(work)
+    monkeypatch.setattr(projects_mod, "_run_look_migration_unit", encode)
+
+    def unit(src, dest, *targets):
+        u = projects_mod._LookMigrationUnit("proxy", src, dest, "sdr_bt709")
+        u.targets.extend((pid, folder, "proxySrc", "c", src, None) for pid, folder in targets)
+        return u
+
+    async def run():
+        await projects_mod._open_project(PID, None, workspace, {})
+        heal = projects_mod._open_heals[str(workspace)]
+        projects_mod._look_migration_enqueue(unit(clip, out, (PID, str(workspace))))
+        while projects_mod._look_migration_current is None:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.3)
+        mine = unit(elsewhere, elsewhere + ".1.mp4", (PID, str(workspace)))
+        shared = unit(elsewhere, elsewhere + ".2.mp4", (PID, str(workspace)), ("other", "/other"))
+        projects_mod._look_migration_queue.extend([mine, shared])
+        started = []
+
+        async def noted(u):
+            started.append(u)
+        monkeypatch.setattr(projects_mod, "_run_look_migration_unit", noted)
+        answer = await projects_mod.delete_project(PID)
+        worker = projects_mod._look_migration_worker
+        if worker is not None:
+            await worker
+        return answer, heal, started, shared
+
+    answer, heal, started, shared = asyncio.run(run())
+    assert answer.status_code == 204 and not workspace.exists()
+    assert heal.cancelled()
+    assert ended == [(out, "EncodeStopped")]
+    assert started == [shared] and [t[0] for t in shared.targets] == ["other"]
+    assert not normalize.os.path.exists(normalize._stop_mark(out))

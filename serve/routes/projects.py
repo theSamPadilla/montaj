@@ -85,7 +85,7 @@ from lib.types.kling import ASPECT_RATIOS, is_valid_aspect_ratio
 from lib.types.carousel import CAROUSEL_ASPECTS
 from lib.converted import original_of, source_stem
 from lib.workflow import read_workflow
-from lib.normalize import SEEK_PREROLL_S
+from lib.normalize import SEEK_PREROLL_S, stopped_encodes
 from cli.deps import render_runtime_dir
 from lib.speech_set import write_speech_set
 from project.carousel_normalize import normalize_carousel_assets
@@ -3120,7 +3120,13 @@ async def _ensure_background_normalize(
         and converted_tag not in os.path.basename(item["src"])
         and not _cached(item)
     })
-    plans = await asyncio.gather(*(asyncio.to_thread(_conversion_owed, s, color_space) for s in srcs))
+    few = asyncio.Semaphore(_SOURCE_DIMS_PROBE_CONCURRENCY)     # other requests need the threads too
+
+    async def _plan(src: str):
+        async with few:
+            return await asyncio.to_thread(_conversion_owed, src, color_space)
+
+    plans = await asyncio.gather(*(_plan(s) for s in srcs))
 
     project_path = project_dir / "project.json"
     latest: tuple[dict, str] | None = None
@@ -3950,6 +3956,8 @@ async def _heal_within(seconds: float, project_id: str, project_dir: Path, proje
     """The project with what an open puts right (`_heal_open_project`), when that is done within `seconds`; else the
     project as it is on disk by then, and the pass goes on by itself: each of its writes goes out over SSE. A caller
     that goes away does not stop it. A project that is opened again while its pass runs joins it."""
+    if project_gone(project_dir):
+        return project
     key = str(project_dir)
     task = _open_heals.get(key)
     joined = task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop()
@@ -3968,11 +3976,16 @@ async def _heal_within(seconds: float, project_id: str, project_dir: Path, proje
     if finished and not joined and not task.cancelled() and task.exception() is None:
         return task.result()
     # Still going, or begun for an earlier open, whose project may be older than a save since: what is on disk counts.
-    try:
-        latest = json.loads((project_dir / "project.json").read_text())
-    except (OSError, ValueError):
-        return project
-    return converge(latest) if isinstance(latest, dict) else project
+    for pause in (0.05, 0.05, 0.1, 0.2, None):
+        try:
+            latest = json.loads((project_dir / "project.json").read_text())
+            return converge(latest) if isinstance(latest, dict) else project
+        except FileNotFoundError:
+            return project
+        except (OSError, ValueError):
+            if pause is None:
+                return project
+            await asyncio.sleep(pause)      # Windows refuses a file that is being replaced at that moment
 
 
 async def _heal_open_project(project_id: str, project_dir: Path, project: dict,
@@ -4322,7 +4335,6 @@ async def delete_project(
     §126 (b), first of all: another project using files in this one keeps
     them (`_rescue_dependents`), or nothing is deleted (409).
     """
-    from fastapi.responses import Response
     # §682: with `?folder=` (a top-level folder claiming the id) the folder picked is the one deleted.
     try:
         project_dir = get_project_dir(project_id)
@@ -4336,6 +4348,37 @@ async def delete_project(
     broadcaster = getattr(getattr(getattr(request, "app", None), "state", None), "broadcaster", None)
     dependents = await asyncio.to_thread(_dependents_of, project_id, project_dir)  # §688: off the loop
     await _rescue_dependents(project_id, project_dir, broadcaster, dependents=dependents)
+    with project_deleting(project_dir):     # from here on no open starts anything for it
+        await _stop_open_work(project_id, project_dir)
+        return await _keep_and_remove(project_id, project_dir, preserve_assets)
+
+
+async def _stop_open_work(project_id: str, project_dir: Path) -> None:
+    """Before a delete: end what an open has going for this project, its housekeeping and the encodes of its clips. On
+    Windows a folder can't be moved or removed while one of its files is being read. An encode of a file elsewhere holds
+    nothing here: it goes on, and only loses this project."""
+    heal = _open_heals.get(str(project_dir))
+    if heal is not None:
+        heal.cancel()
+    folder = project_dir.resolve()
+
+    def _inside(unit: _LookMigrationUnit) -> bool:
+        return any(_is_under(Path(os.path.realpath(f)), folder) for f in (unit.src, unit.out))
+
+    for unit in _look_migration_units():
+        unit.targets[:] = [t for t in unit.targets if t[0] != project_id or t[1] != str(project_dir)]
+    _look_migration_queue[:] = [u for u in _look_migration_queue if not _inside(u) and (u.targets or u.wanted)]
+    running = [u for u in _look_migration_units() if _inside(u)]
+    with stopped_encodes(u.out for u in running):
+        for _ in range(60):
+            if not any(u in (_look_migration_current, _look_migration_converting) for u in running):
+                break
+            await asyncio.sleep(0.1)
+
+
+async def _keep_and_remove(project_id: str, project_dir: Path, preserve_assets: bool):
+    """`delete_project`'s work once nothing uses the folder: keep what is to be kept, then remove the rest."""
+    from fastapi.responses import Response
     preserved: dict[str, str] = {}
     if preserve_assets:
         project_path = project_dir / "project.json"
@@ -4395,6 +4438,9 @@ async def delete_project(
         await _stop_project_writers(project_id, project_dir)
         try:
             await _retire_project_dir(project_dir, project_id)
+        except ProjectInUse as e:
+            print(f"[montaj] delete_project {project_id}: in use, left as it is: {e}")
+            raise server_error("delete_failed", "This project's files are in use. Try again in a moment.")
         except OSError as e:
             print(f"[montaj] delete_project {project_id}: {type(e).__name__} {e}")
             raise server_error("delete_failed", "Couldn't delete this project. Try again.")
@@ -4518,22 +4564,37 @@ async def _stop_project_writers(project_id: str, project_dir: Path) -> None:
 
 
 _deleting_tasks: set = set()
+_IN_USE = (5, 32)               # WinError: access denied (a folder with an open file in it), sharing violation
+_IN_USE_WAIT_S = 11.0           # an ffprobe that has started ends within ten seconds
+
+
+class ProjectInUse(OSError):
+    """Another program holds a file of the project, so its folder can't be moved. Nothing was removed."""
 
 
 async def _retire_project_dir(project_dir: Path, project_id: str) -> None:
     """§682: take the project out of the workspace in one step, then remove it in the background. The folder is renamed
     to `<workspace>/.montaj-deleting/<id>-<hex>`, so a writer racing the removal can no longer fail the delete and
     the project is gone from the first moment (project.json is not at its old place). What the removal leaves is swept at
-    start-up (`sweep_deleting`). A folder that cannot be renamed is removed in place, as before."""
+    start-up (`sweep_deleting`). A folder that cannot be renamed is removed in place, as before, but never one that
+    Windows says is in use: removed in place it loses its project.json and keeps the file in use. That is tried again
+    for a while and then raises ProjectInUse, with the project whole."""
     workspace = resolve_workspace()
     trash = workspace / DELETING_DIR
     dest = trash / f"{project_id}-{secrets.token_hex(4)}"
-    try:
-        trash.mkdir(parents=True, exist_ok=True)
-        os.rename(project_dir, dest)
-    except OSError:
-        await _remove_project_dir(project_dir)
-        return
+    until = time.monotonic() + _IN_USE_WAIT_S
+    while True:
+        try:
+            trash.mkdir(parents=True, exist_ok=True)
+            os.rename(project_dir, dest)
+            break
+        except OSError as e:
+            if getattr(e, "winerror", None) not in _IN_USE:
+                await _remove_project_dir(project_dir)
+                return
+            if time.monotonic() >= until:
+                raise ProjectInUse(e.errno, str(e)) from e
+        await asyncio.sleep(0.25)
     task = asyncio.ensure_future(asyncio.to_thread(rmtree_force, dest, True))
     _deleting_tasks.add(task)
     task.add_done_callback(_deleting_tasks.discard)

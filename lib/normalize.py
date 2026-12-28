@@ -791,6 +791,37 @@ def as_new_as(out_path: str, input_path: str) -> bool:
         return False
 
 
+def _stop_mark(out_path: str) -> str:
+    key = hashlib.sha1(os.path.normcase(os.path.realpath(out_path)).encode("utf-8", "surrogatepass")).hexdigest()
+    return os.path.join(tempfile.gettempdir(), "montaj-conversions", f"{key}.stop")
+
+
+@contextlib.contextmanager
+def stopped_encodes(out_paths):
+    """For as long as the block runs, an encode that makes one of these files stops at its next look (two seconds at
+    most), whichever process runs it. A mark in the temporary folder tells it, as with `_only_conversion`."""
+    marks = [_stop_mark(out) for out in out_paths]
+    for mark in marks:
+        try:
+            os.makedirs(os.path.dirname(mark), exist_ok=True)
+            with open(mark, "w"):
+                pass
+        except OSError:
+            pass
+    try:
+        yield
+    finally:
+        for mark in marks:
+            try:
+                os.unlink(mark)
+            except OSError:
+                pass
+
+
+class EncodeStopped(Exception):
+    """The project the file was for is being deleted (`stopped_encodes`)."""
+
+
 BEHIND_STILL_S = 4 * 3600    # as long as a render lets one conversion take (render.js normalizeCapMs)
 
 
@@ -822,8 +853,11 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
     if priority and sys.platform == "win32":
         timeout = max(timeout, BEHIND_STILL_S)
     folder = os.path.dirname(os.path.abspath(tmp_path))
+    stop = _stop_mark(out_path)
 
     def written():
+        if os.path.exists(stop):
+            raise EncodeStopped(os.path.basename(out_path))
         try:
             st = os.stat(tmp_path)
             return st.st_size, st.st_mtime_ns     # +faststart writes the finished file once more, at the same size
