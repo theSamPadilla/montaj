@@ -818,6 +818,16 @@ def stopped_encodes(out_paths):
                 pass
 
 
+_STOP_MARK_LASTS_S = 60     # a serve that was killed meanwhile leaves its marks behind: those say nothing any more
+
+
+def _is_stopped(mark: str) -> bool:
+    try:
+        return abs(time.time() - os.path.getmtime(mark)) < _STOP_MARK_LASTS_S
+    except OSError:
+        return False
+
+
 class EncodeStopped(Exception):
     """The project the file was for is being deleted (`stopped_encodes`)."""
 
@@ -856,7 +866,7 @@ def _run_atomic_encode(cmd, tmp_path: str, out_path: str, *, label: str, timeout
     stop = _stop_mark(out_path)
 
     def written():
-        if os.path.exists(stop):
+        if _is_stopped(stop):
             raise EncodeStopped(os.path.basename(out_path))
         try:
             st = os.stat(tmp_path)

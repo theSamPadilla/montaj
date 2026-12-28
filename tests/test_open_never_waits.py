@@ -227,3 +227,15 @@ def test_a_delete_ends_the_pass_and_the_encodes_of_its_clips_only(workspace, mon
     assert ended == [(out, "EncodeStopped")]
     assert started == [shared] and [t[0] for t in shared.targets] == ["other"]
     assert not normalize.os.path.exists(normalize._stop_mark(out))
+
+
+def test_a_mark_that_a_killed_serve_left_stops_nothing(tmp_path):
+    import os
+    from lib import normalize
+    out = str(tmp_path / "out.mp4")
+    with normalize.stopped_encodes([out]):
+        mark = normalize._stop_mark(out)
+        assert normalize._is_stopped(mark)
+        os.utime(mark, (time.time() - 3600,) * 2)
+        assert not normalize._is_stopped(mark)
+    assert not normalize._is_stopped(mark)
