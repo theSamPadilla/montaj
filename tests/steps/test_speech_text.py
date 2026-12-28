@@ -18,7 +18,7 @@ SCHEMA = json.loads((Path(STEPS_DIR) / "speech" / "speech_text.json").read_text(
 def fixture_copy(tmp_path):
     d = tmp_path / "fx"
     shutil.copytree(FIX, d)
-    (d / "project.json").write_text((d / "project.json").read_text().replace("/FIXTURE", str(d)))
+    (d / "project.json").write_text((d / "project.json").read_text().replace("/FIXTURE", json.dumps(str(d))[1:-1]))
     return d
 
 

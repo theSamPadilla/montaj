@@ -29,7 +29,7 @@ EPS = 1e-6
 
 def _load(dst):
     shutil.copytree(FIX, dst)
-    return json.loads((dst / "project.json").read_text().replace("/FIXTURE", str(dst))), str(dst)
+    return json.loads((dst / "project.json").read_text().replace("/FIXTURE", json.dumps(str(dst))[1:-1])), str(dst)
 
 
 @pytest.fixture(scope="module")

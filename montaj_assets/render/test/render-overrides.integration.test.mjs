@@ -27,7 +27,8 @@ const reason = capabilityReason()
 if (reason && process.env.MONTAJ_TEST_ALLOW_MISSING_CAPS !== '1') throw new Error(`${reason}, or set MONTAJ_TEST_ALLOW_MISSING_CAPS=1 to skip.`)
 const SKIP = reason
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), 'montaj-render-overrides-it-')))
+// A short name: the renders' temp folder lies in it, Chrome keeps a socket in there, and Linux ends a socket's path at 107 characters.
+const base = realpathSync(mkdtempSync(join(tmpdir(), 'overrides-')))
 after(() => rmSync(base, { recursive: true, force: true }))
 
 /** A final, overlay-only project at 60 fps with motion blur 2: one opaque card, 1 s. */

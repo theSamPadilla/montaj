@@ -4,6 +4,7 @@ one the converted file gives: here the filters are compared with the conversion'
 from the converted file.
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ import lib.normalize as nm
 from tests.conftest import HAS_FFMPEG  # the ffmpeg the code runs (PV52)
 
 ENCODER = Path(__file__).resolve().parent.parent / "montaj_assets" / "render" / "encode-segment.js"
+RENDER = ENCODER.with_name("render.js")
 WIDTH, HEIGHT, RATE = 128, 96, 30
 
 # the clip's tags (transfer, primaries, matrix) and pixel format, the project's color space
@@ -68,11 +70,13 @@ def test_its_filters_are_the_conversions(monkeypatch, tags, pix_fmt, space):
         assert re.sub(r"^trim=start=[^,]*,", "", chain[times.end():]).startswith(conversion + ","), chain
 
 
-def _clip(path, tags, pix_fmt, rate=RATE, seconds=3):
+def _clip(path, tags, pix_fmt, rate=RATE, seconds=3, times=None):
+    """`times`: when picture N is shown, in 1/600 s, as a phone counts."""
     tag = f",setparams=color_trc={tags[0]}:color_primaries={tags[1]}:colorspace={tags[2]}:range=tv" if tags else ""
+    own = [f",settb=1/600,setpts='{times}'", "-fps_mode", "passthrough", "-enc_time_base", "1/600", "-video_track_timescale", "600"] if times else [""]
     subprocess.run([
         nm.ffmpeg_bin(), "-y", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={WIDTH}x{HEIGHT}:rate={rate}:duration={seconds}",
-        "-vf", f"noise=alls=3:allf=t,format={pix_fmt}{tag}", "-c:v", "libx265", "-preset", "ultrafast", "-crf", "10",
+        "-vf", f"noise=alls=3:allf=t,format={pix_fmt}{tag}{own[0]}", *own[1:], "-c:v", "libx265", "-preset", "ultrafast", "-crf", "10",
         "-x265-params", "log-level=error:keyint=30", str(path),
     ], check=True, capture_output=True, timeout=60)
     assert nm.probe_video(str(path))["color_transfer"] == (tags[0] if tags else "unknown")
@@ -89,9 +93,13 @@ def _apart(a: bytes, b: bytes) -> float:
     return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
 
 
-def _compare(tmp_path, tags, pix_fmt, space, starts, **clip):
+def _needs_filters():
     if not (nm._has_zscale() and nm._has_lut3d()):
         pytest.skip("this ffmpeg has no zscale or lut3d: an export converts the clip first")
+
+
+def _compare(tmp_path, tags, pix_fmt, space, starts, **clip):
+    _needs_filters()
     src, converted = tmp_path / "clip.mov", tmp_path / "clip_converted.mp4"
     _clip(src, tags, pix_fmt, **clip)
     assert nm.normalize(str(src), str(converted), space) == str(converted)
@@ -127,3 +135,58 @@ def test_a_cut_far_into_a_clip_shows_the_same_pictures(tmp_path):
     # The encoder seeks to a whole second first, here to 19 s, which are 455.54 pictures of this rate. Counted from
     # there and not from the clip's start, every picture would come half a picture early.
     _compare(tmp_path, *KINDS["phone HDR, SDR project"], (21.3,), rate="24000/1001", seconds=23)
+
+
+@needs_tools
+def test_a_picture_a_little_early_or_late_goes_where_the_conversion_puts_it(tmp_path):
+    # A phone's pictures come a tick early or late. An encoder writes each on the nearest step of the clip's rate.
+    _compare(tmp_path, *KINDS["phone HDR, SDR project"], (0, 1.31), times="20*N+eq(mod(N,3),2)-eq(mod(N,3),1)")
+
+
+def _export(folder, src, space, *options, marked=True, size=(WIDTH, HEIGHT)) -> tuple[list[Path], str]:
+    """The films an export makes of 0.8 s of a clip, and its log. Node stands in for the Python that converts clips: an
+    export that wants to convert one says in its log that it failed."""
+    folder.mkdir()
+    project = folder / "project.json"
+    project.write_text(json.dumps({
+        "version": "0.2", "id": folder.name, "name": folder.name, "status": "final",
+        "settings": {"fps": RATE, "colorSpace": space, **({"resolution": size} if size else {})},
+        "sources": [{"id": "s", "type": "video", "src": str(src), "normalizeInBackground": marked}],
+        "tracks": [{"id": "main", "items": [{"id": "a", "type": "video", "src": str(src), "start": 0, "end": 0.8, "inPoint": 0.5, "outPoint": 1.3}]}],
+    }))
+    node = shutil.which("node")
+    r = subprocess.run([node, str(RENDER), str(project), "--out", str(folder / "film.mp4"), *options],
+                       env={**os.environ, "MONTAJ_PYTHON": node}, capture_output=True, text=True, encoding="utf-8", timeout=120)
+    assert r.returncode == 0, r.stderr[-3000:]
+    return [Path(line) for line in r.stdout.splitlines()], r.stderr
+
+
+@needs_tools
+def test_the_sdr_copy_of_an_hdr_film_reads_the_clip_too_and_looks_the_same(tmp_path):
+    _needs_filters()
+    tags, pix_fmt, space = KINDS["HDR10, HLG project"]
+    src = tmp_path / "clip.mov"
+    _clip(src, tags, pix_fmt)
+    (_, read), log = _export(tmp_path / "read", src, space, "--export", "both")
+    assert "normalize of" not in log, log
+    converted = nm.normalized_output_path(str(src), space, tonemapped=False)
+    nm.normalize(str(src), converted, space)
+    (_, same), log = _export(tmp_path / "converted", src, space, "--export", "both", marked=False)
+    assert "normalize of" not in log, log
+    for i, (picture, other) in enumerate(zip(_pictures(read), _pictures(same), strict=True)):
+        assert _apart(picture, other) < 3, f"picture {i}"
+
+
+@needs_tools
+def test_a_clip_that_lies_on_its_side_makes_an_upright_film(tmp_path):
+    # A project without a size of its own takes its first clip's.
+    _needs_filters()
+    tags, pix_fmt, space = KINDS["phone HDR, SDR project"]
+    lying, src = tmp_path / "lying.mov", tmp_path / "clip.mov"
+    _clip(lying, tags, pix_fmt)
+    subprocess.run([nm.ffmpeg_bin(), "-y", "-v", "error", "-display_rotation", "90", "-i", str(lying), "-c", "copy", str(src)], check=True, timeout=60)
+    (film,), log = _export(tmp_path / "film", src, space, size=None)
+    assert "this export reads the original" in log
+    size = subprocess.run([nm.ffprobe_bin(), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(film)],
+                          capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+    assert size == f"{HEIGHT},{WIDTH}"

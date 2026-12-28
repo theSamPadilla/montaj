@@ -46,7 +46,7 @@ def _copy(dst):
     shutil.copytree(FIX, dst)
     pj = os.path.join(dst, "project.json")
     with open(pj) as f:
-        raw = f.read().replace("/FIXTURE", str(dst))
+        raw = f.read().replace("/FIXTURE", json.dumps(str(dst))[1:-1])
     with open(pj, "w") as f:
         f.write(raw)
     return json.loads(raw), str(dst)

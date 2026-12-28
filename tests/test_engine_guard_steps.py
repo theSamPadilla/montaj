@@ -184,7 +184,7 @@ def senv(tmp_path):
     pdir = tmp_path / "proj"
     shutil.copytree(FIX, pdir)
     pj = pdir / "project.json"
-    pj.write_text(pj.read_text().replace("/FIXTURE", str(pdir)))
+    pj.write_text(pj.read_text().replace("/FIXTURE", json.dumps(str(pdir))[1:-1]))
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@local"]
     for args in (["init", "-q"], ["add", "project.json"], ["commit", "-q", "-m", "init"]):
         subprocess.run([*git, *args], cwd=pdir, capture_output=True, check=True)
