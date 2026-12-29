@@ -41,7 +41,7 @@ export function overlayInWords({ componentPath, props, scene3d, cinematic, start
 /** The chunk's failure. `message` is written for the person; `details` (the page's own errors) is for the log. */
 export class OverlayGoneError extends Error {
   constructor(job, pageErrors) {
-    super(`${overlayInWords(job)} stopped drawing, so the export stopped too. Open it in the editor and fix or replace it, then export again.`)
+    super(`${overlayInWords(job)} couldn't be drawn, so the export stopped. Fix or replace it in the editor, then export again.`)
     this.code = 'overlay_gone'
     this.details = pageErrors.join(' | ')
   }

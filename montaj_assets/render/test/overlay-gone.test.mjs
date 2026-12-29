@@ -95,7 +95,7 @@ const gone = (r, what) => {
 
 test('an overlay that throws at once stops the chunk, on the second try', { timeout: 120_000 }, async () => {
   const r = await draw('AtOnce'); gone(r, /no such mesh/)
-  assert.equal(r.err.message, 'The overlay "AtOnce" at 1:12 stopped drawing, so the export stopped too. Open it in the editor and fix or replace it, then export again.')
+  assert.equal(r.err.message, 'The overlay "AtOnce" at 1:12 couldn\'t be drawn, so the export stopped. Fix or replace it in the editor, then export again.')
 })
 
 test('one that throws half way through stops it too: the first half is not handed over', { timeout: 120_000 }, async () => {
@@ -170,7 +170,7 @@ test('render.js ends with the sentence and no file', { timeout: 180_000 }, async
   let all = '', stderr = ''
   child.stdout.on('data', (d) => { all += d }); child.stderr.on('data', (d) => { all += d; stderr += d })
   const code = await new Promise((res) => child.on('exit', res)), line = JSON.parse(stderr.trim().split('\n').pop())
-  assert.equal(code, 1, all.slice(-800)); assert.equal(line.error, 'overlay_gone'); assert.match(line.message, /^The overlay "title card" at 0:00 stopped drawing/)
+  assert.equal(code, 1, all.slice(-800)); assert.equal(line.error, 'overlay_gone'); assert.match(line.message, /^The overlay "title card" at 0:00 couldn't be drawn, so the export stopped\./)
   assert.match(all, /drawn once more on a fresh page/); assert.match(all, /lost at 3/, 'the reason is in the log')
   assert.equal(existsSync(join(dir, 'out.mp4')), false)
 })
