@@ -66,6 +66,7 @@ import { openSegmentCache, SEGMENT_CACHE_DIR } from './segment-cache.js'
 import { readMemoryPressure } from './memory.js'
 import { isChildKilled }              from './child-killed.js'
 import { isThreeFrameBlank }          from './three-frame.js'
+import { isOverlayGone }              from './overlay-gone.js'
 import { isNo3dGraphics }             from './gpu-3d.js'
 import {
   estimateRenderDisk, checkDiskSpace, diskFailure, isDiskFull, dirBytes,
@@ -442,8 +443,12 @@ if (isMain) {
     if (isThreeFrameBlank(err)) {
       fail('three_frame_blank', err.message, { overlay: err.overlay, frame: err.frame, reason: err.reason })
     }
+    // An overlay that threw while it drew, twice: its sentence is written for the user.
+    if (isOverlayGone(err)) fail('overlay_gone', err.message)
     // 3D36: a path-traced chunk whose host found no renderer: its sentence is written for the user.
     if (err.code === 'cinematic_unavailable') fail('cinematic_unavailable', err.message)
+    // Its host drew a picture without some of the scene's objects, twice: its sentence is written for the user.
+    if (err.code === 'cinematic_objects_missing') fail('cinematic_objects_missing', err.message, { frame: err.frame, objects: err.objects })
     // A file deleted after validateProjectFiles ran: same code, same message.
     fail(err.code === 'missing_files' ? 'missing_files' : 'render_error', err.message)
   })

@@ -27,6 +27,7 @@ import { geometryAt } from '@bycrux/timeline-core'
 import { overlayPageLaunchOptions, installPageGuard } from './page-guard.js'
 import { installFxRead } from './fx-read.js'
 import { lacksLibrary, LacksLibraryError, openPage, pageToOpen, wholePage } from './overlay-page.js'
+import { isOverlayGone, overlayGone, OverlayGoneError } from './overlay-gone.js'
 import { fontLoadFailure, fontFailureWarning } from './google-fonts.js'
 import { stageWarningOf, STAGE_WARNING_PREFIX } from './stage-warnings.js'
 import { cleanHostNotes, hostNoteLines } from './stage-warnings.js'
@@ -1100,11 +1101,32 @@ export function screenshotOptionsFor(job) {
 }
 
 /**
- * One chunk on one worker (renderPageChunk). A chunk whose overlay asks for a library its page was built without
- * (overlay-page.js) is captured again from the page with every library, and so are the overlay's chunks still to come.
- * Exported for tests.
+ * One chunk on one worker. A chunk whose overlay threw and left the page (overlay-gone.js) is drawn once more, on a fresh
+ * page; the same again fails it, and with it the export. Exported for tests.
  */
 export async function renderChunk(worker, job, { onFrame, threads } = {}) {
+  let reported = 0
+  try {
+    return await renderLibraryChunk(worker, job, { threads, onFrame: () => { reported++; onFrame?.() } })
+  } catch (err) {
+    if (!isOverlayGone(err)) throw err
+    log(`${overlayName(job)}: left the page while it was drawn (${err.details}); drawn once more on a fresh page`)
+    // The frames already reported are not reported twice.
+    let skip = reported
+    try {
+      return await renderLibraryChunk(worker, job, { threads, onFrame: () => { if (skip > 0) skip--; else onFrame?.() } })
+    } catch (again) {
+      if (isOverlayGone(again)) log(`${overlayName(job)}: left the page again (${again.details})`)
+      throw again
+    }
+  }
+}
+
+/**
+ * renderPageChunk. A chunk whose overlay asks for a library its page was built without (overlay-page.js) is captured again
+ * from the page with every library, and so are the overlay's chunks still to come.
+ */
+async function renderLibraryChunk(worker, job, { onFrame, threads } = {}) {
   let reported = 0
   try {
     const htmlPath = await pageToOpen(job.htmlPath)
@@ -1506,7 +1528,7 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
     await page.setViewport({ width, height, deviceScaleFactor: captureScale ?? 2 })
 
     // Capture page-level JS errors so we can surface them in the render log
-    const pageErrors = []
+    const pageErrors = at.pageErrors = []
     page.on('pageerror', err => pageErrors.push(err.message))
     // A request the page guard aborted is logged by the guard; Chromium's own
     // console line for it is not a page error.
@@ -1613,6 +1635,7 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
       const host = await scene3dHost()
       if (!host) throw new CinematicUnavailableError('The path-traced renderer is not available on this machine.')
       at.phase = 'cinematic'
+      if (await overlayGone(page, pageErrors, { startMs: 3000 })) throw new OverlayGoneError(job, pageErrors)
       if (job.exposureOnly) {
         at.exposure = await host.shotExposure({ page, job, frameTimes: (frame) => frameTimes(job, frame, cuts), log })
         return guard
@@ -1624,6 +1647,7 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
         write: keepingWrite(job, (png) => sinkFor(true).write(png)),
         onFrame: (info) => { reportCinematicFrame(job.id, info); onFrame?.() },
       })
+      if (await overlayGone(page, pageErrors)) throw new OverlayGoneError(job, pageErrors)
       // What the host left out or drew differently (optional `{ notes }`; nothing from an older host).
       const hostNotes = cleanHostNotes(hosted?.notes)
       if (hostNotes.length) at.notes = hostNotes
@@ -1752,6 +1776,8 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
           png ??= shot
         }
       }
+      // An overlay that threw is off the page, and this capture is an empty picture.
+      if (await overlayGone(page, pageErrors)) throw new OverlayGoneError(job, pageErrors)
       if (hidden) blank = png
       onFrame?.()
       if ((localIdx + 1) % reportEvery === 0 || localIdx + 1 === totalFrames) {
@@ -1759,6 +1785,10 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
       }
     }
     return guard
+  } catch (err) {
+    // A wait or a draw that failed because the overlay is gone says that, not what it waited for.
+    if (!isOverlayGone(err) && await overlayGone(page, at.pageErrors)) throw new OverlayGoneError(job, at.pageErrors)
+    throw err
   } finally {
     // However it went: a page that was asked for a library it was built without (overlay-page.js) has no frames to use.
     const lacks = await lacksLibrary(page)
