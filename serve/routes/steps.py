@@ -28,7 +28,7 @@ from serve.common import (
 from serve.jobs import create_job, set_done, set_error, set_note, get_job
 from serve.out_guard import check_route_out, check_step_out
 from serve import provenance, save_guard
-from serve.playback_gate import heavy_slot, low_priority
+from serve.playback_gate import heavy_slot, low_priority, playback_env
 
 router = APIRouter(prefix="/api")
 
@@ -708,6 +708,9 @@ async def _execute_step(name: str, schema: dict, py_path: Path, body: dict, *, t
             break
     # §683: a heavy step waits out the preview's playback (capped), and every
     # step runs niced, so the preview's decoder always gets the CPU first.
+    # An overlay's strip that is being drawn also stops when the preview starts to play (sample-frame.js untilPreviewPlays).
+    if name == "filmstrip" and (seen := playback_env()):
+        env = {**(env or os.environ), **seen}
     try:
         async with heavy_slot(name):
             stdout_text, stderr_text, returncode = await run_subprocess(

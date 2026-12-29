@@ -11,6 +11,7 @@
  *
  * No monolithic filter_complex. No chunking threshold. Each ffmpeg call is simple.
  */
+import { windowSegments } from './draft.js'
 import { spawnSync } from 'child_process'
 import { mkdirSync, writeFileSync, rmSync, renameSync } from 'fs'
 import { dirname, join, resolve } from 'path'
@@ -79,6 +80,8 @@ export async function planCompose({
   // mix-loudness.js `exportMasterGain`, on the speech when there is speech).
   // null: mixAudioIntoVideo measures the whole mix it is handed for it.
   masterGainDb = null,
+  // A Cinematic draft (draft.js): only the timeline's { from, to } seconds, on the frame grid, as a film of its own.
+  window = null,
   // Test hook: the fewest frames one encode is given (segment-plan.js
   // MIN_SEGMENT_FRAMES). 1 turns grouping off, i.e. the pre-5.20.5 path.
   _minSegmentFrames = MIN_SEGMENT_FRAMES,
@@ -103,7 +106,7 @@ export async function planCompose({
 
   // 1. Plan segments — merge video + image items
   const allItems = [...imageItems, ...videoItems]
-  const segments = planSegments(allItems, puppeteerSegments, vw, vh, fps)
+  let segments = planSegments(allItems, puppeteerSegments, vw, vh, fps)
 
   if (segments.length === 0) {
     clog('no segments to render')
@@ -149,7 +152,7 @@ export async function planCompose({
   // a leading gap shifted the picture earlier while overlays, captions and
   // the independently-mixed audio tracks stayed on absolute timeline time —
   // so they drifted by exactly the gap.
-  const leadingGap = Math.max(0, segments[0].start)
+  let leadingGap = Math.max(0, segments[0].start)
   if (leadingGap > 0) {
     segments.unshift({
       start: 0,
@@ -162,6 +165,11 @@ export async function planCompose({
       fps,
     })
     clog(`leading gap of ${leadingGap.toFixed(2)}s — prepending a black segment`)
+  }
+
+  if (window) {
+    segments = windowSegments(segments, window)
+    leadingGap = 0
   }
 
   const lastEnd = segments[segments.length - 1].end
@@ -185,7 +193,7 @@ export async function planCompose({
   return {
     empty: false, groups, segments, leadingGap, vw, vh, fps, projectColorSpace,
     audioTracks, loudness, masterGainDb, hasAudio, outputPath, sdrCurve,
-    segDir: outputPath + '.segments',
+    segDir: outputPath + '.segments', ...(window ? { window } : {}),
   }
 }
 
@@ -266,7 +274,7 @@ export function withOverlaysFor(part, overlaysFor) {
  * Phase 3: concat, mix audio, poster, remove the segments.
  */
 export function finishCompose(plan, encoded) {
-  const { outputPath, segDir, hasAudio, audioTracks, loudness, masterGainDb, projectColorSpace, sdrCurve, leadingGap } = plan
+  const { outputPath, segDir, hasAudio, audioTracks, loudness, masterGainDb, projectColorSpace, sdrCurve, leadingGap, window = null } = plan
   const sorted = [...encoded].sort((x, y) => x.index - y.index)
   // 3. Concat all segments
   const preMixPath = hasAudio ? outputPath.replace(/(\.\w+)$/, '_premix$1') : outputPath
@@ -275,7 +283,7 @@ export function finishCompose(plan, encoded) {
   // 4. Mix independent audio tracks (concat output guaranteed to have audio
   //    because every segment produces AAC 48kHz — either from source or anullsrc)
   if (hasAudio) {
-    mixAudioIntoVideo(preMixPath, audioTracks, outputPath, { loudness, gainDb: masterGainDb })
+    mixAudioIntoVideo(preMixPath, audioTracks, outputPath, { loudness, gainDb: masterGainDb, ...(window ? { window } : {}) })
     rmSync(preMixPath, { force: true })
   }
 

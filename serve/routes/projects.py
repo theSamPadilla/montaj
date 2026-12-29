@@ -6866,7 +6866,11 @@ async def render_cinematic_estimate(project_id: str, request: Request, project_d
         cmd += ["--look3d-quality", quality]
     cmd += still_args
     proc = None
+    global _cinematic_tests
+    _cinematic_tests += 1
     try:
+        if _end_drafts("yielded"):  # a still waits for no draft
+            await asyncio.gather(*list(_render_stops), return_exceptions=True)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -6885,6 +6889,8 @@ async def render_cinematic_estimate(project_id: str, request: Request, project_d
         return _no_cinematic_estimate(f"the 2-frame test took longer than {_CINEMATIC_TEST_TIMEOUT_S}s")
     except Exception as e:
         return _no_cinematic_estimate(f"render.js --cinematic-test could not run: {e}")
+    finally:
+        _cinematic_tests -= 1
 
     err_text = stderr.decode(errors="replace") if stderr else ""
     if proc.returncode != 0:
@@ -6904,6 +6910,162 @@ async def render_cinematic_estimate(project_id: str, request: Request, project_d
     except Exception:
         return _no_cinematic_estimate("render.js --cinematic-test printed no estimate")
     return {"cinematic": cinematic, "stills": stills} if still_args else {"cinematic": cinematic}
+
+
+# A Cinematic draft (render.js --draft): a stretch of the timeline as a small film, one running at a time in the app. It gives way: an
+# export, a Cinematic still or the 2-frame test stops it, its state is then "yielded", and asking for it again goes on from the
+# pictures it has. It is never in _active_renders, marks nothing final and is not the project's last render.
+_DRAFT_MAX_SECONDS = 30
+_drafts: "dict[str, _CinematicDraft]" = {}
+_cinematic_tests = 0  # stills and 2-frame tests drawing now
+
+
+class _CinematicDraft:
+    """A draft's live state, read by GET. `pictures`: its last progress line (done, total, seconds left, when)."""
+    __slots__ = ("span", "lines", "pictures", "state", "proc", "path", "error", "code", "task")
+
+    def __init__(self, span: tuple[float, float]) -> None:
+        self.span = span
+        self.lines: list[str] = []
+        self.pictures = None
+        self.state = "running"  # running | done | yielded | stopped | error
+        self.proc = None
+        self.path = self.error = self.code = self.task = None
+
+    def view(self) -> dict:
+        out = {"state": self.state, "from": self.span[0], "to": self.span[1]}
+        if self.pictures:
+            done, total, left, at = self.pictures
+            out |= {"done": done, "total": total}
+            if self.state == "running" and left is not None:
+                out["leftS"] = max(0, round(left - (time.time() - at)))
+        notes = list(dict.fromkeys(m.group(1) for line in self.lines if (m := _DRAFT_NOTE_RE.search(line))))
+        if notes:
+            out["notes"] = notes[:8]
+        return out | {k: v for k in ("path", "error", "code") if (v := getattr(self, k)) is not None}
+
+
+_DRAFT_PICTURES_RE = re.compile(r"\bdraft: (\d+)/(\d+) pictures(?:, about (\d+) s left)?")
+_DRAFT_NOTE_RE = re.compile(r"page warning: model3d: (.+)$")
+
+
+def _end_drafts(state: str, project_id: str | None = None) -> bool:
+    """Stop the running drafts (or one project's) as `state`. Whether there was one."""
+    ended = False
+    for pid, draft in list(_drafts.items()):
+        if draft.state != "running" or (project_id is not None and pid != project_id):
+            continue
+        draft.state = state
+        if draft.proc is not None and draft.proc.returncode is None:
+            _kill_render_proc(draft.proc)
+        ended = True
+    return ended
+
+
+def kill_cinematic_drafts() -> None:
+    """Serve shutdown: a draft's renderer leads a process group of its own, so it does not go with serve."""
+    for draft in _drafts.values():
+        if draft.proc is not None and draft.proc.returncode is None:
+            draft.state = "stopped"
+            _kill_tree(draft.proc)
+            _finish_kill(draft.proc, 2.0)
+
+
+async def _run_cinematic_draft(draft: "_CinematicDraft", cmd: list[str], env: dict, temps: list[Path]) -> None:
+    try:
+        if _render_stops:
+            await asyncio.gather(*list(_render_stops), return_exceptions=True)
+        if draft.state != "running":
+            return
+        draft.proc = proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(MONTAJ_ROOT), env=env,
+            limit=10 * 1024 * 1024, **_detached_kwargs())
+        if draft.state != "running":  # ended while it started
+            _kill_render_proc(proc)
+        while line := await proc.stderr.readline():
+            text = line.decode(errors="replace").rstrip()
+            if text:
+                draft.lines.append(text)
+                if m := _DRAFT_PICTURES_RE.search(text):
+                    draft.pictures = (int(m[1]), int(m[2]), int(m[3]) if m[3] else None, time.time())
+        written = (await proc.stdout.read()).decode(errors="replace").strip()
+        await proc.wait()
+        if draft.state != "running":
+            return
+        if proc.returncode == 0 and _outputs_exist(written):
+            draft.path, draft.state = written, "done"
+            return
+        err = "\n".join(draft.lines)
+        draft.error, draft.code, draft.state = _estimate_error_from(err, proc.returncode), _render_error_code(err), "error"
+    except Exception as e:  # noqa: BLE001 - told by GET
+        if draft.state == "running":
+            draft.error, draft.state = str(e), "error"
+    finally:
+        for f in temps:
+            f.unlink(missing_ok=True)
+
+
+@router.get("/projects/{project_id}/render/cinematic-draft")
+async def cinematic_draft_status(project_id: str):
+    """The project's last draft in this serve: `{"state", "from", "to", "done"?, "total"?, "leftS"?, "path"?, "error"?, "code"?}`."""
+    draft = _drafts.get(project_id)
+    return draft.view() if draft else {"state": "none"}
+
+
+@router.delete("/projects/{project_id}/render/cinematic-draft")
+async def stop_cinematic_draft(project_id: str):
+    """Stop the project's draft. The pictures it has drawn stay for the next time it is asked for."""
+    stopped = _end_drafts("stopped", project_id)
+    if _render_stops:
+        await asyncio.gather(*list(_render_stops), return_exceptions=True)
+    return {"stopped": stopped}
+
+
+@router.post("/projects/{project_id}/render/cinematic-draft")
+async def start_cinematic_draft(project_id: str, request: Request, project_dir: Path = Depends(get_project_dir)):
+    """Draw `{"from", "to"}` (timeline seconds, at most 30 apart) as a Cinematic draft. Answers at once with GET's shape; the same
+    stretch again while it runs is the same draft. `{"state": "busy"}` while an export, a still or another draft draws: the graphics
+    chip is theirs."""
+    body = await _render_body(request)
+    span = []
+    for k in ("from", "to"):
+        v = body.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            raise HTTPException(422, detail={"error": "invalid_argument", "message": f"{k} must be seconds, 0 or more (got {v!r})"})
+        span.append(float(v))
+    if not 0 < span[1] - span[0] <= _DRAFT_MAX_SECONDS + 1e-6:
+        raise HTTPException(422, detail={"error": "invalid_argument", "message": f"to must be after from, by at most {_DRAFT_MAX_SECONDS} s"})
+    project_path = project_dir / "project.json"
+    try:
+        project = json.loads(project_path.read_text())
+    except Exception as e:
+        return {"state": "error", "error": f"project.json unreadable: {e}"}
+    if isinstance(project, dict) and project.get("projectType") == "carousel":
+        return {"state": "error", "code": "no_cinematic_shot", "error": "A carousel has no Cinematic look."}
+    render_script, node_bin = Path(render_runtime_dir()) / "render.js", shutil.which("node")
+    if not render_script.is_file() or not node_bin:
+        return {"state": "error", "error": "the renderer was not found"}
+    temps = []
+    source = _converged_render_input(project_dir, project)
+    if source is not None:
+        temps.append(Path(source))
+    args = await asyncio.to_thread(_with_speech_set, [str(source or project_path), "--draft", f"{span[0]!r},{span[1]!r}"], project_dir, Path(source or project_path))
+    if "--speech-set" in args:
+        temps.append(Path(args[args.index("--speech-set") + 1]))
+    # No await from here to the add, so two requests never both start one.
+    running = next(((pid, d) for pid, d in _drafts.items() if d.state == "running"), None)
+    if running or _active_renders or _cinematic_tests:
+        for f in temps:
+            f.unlink(missing_ok=True)
+        if running and running[0] == project_id and running[1].span == tuple(span) and not _active_renders:
+            return running[1].view()
+        return {"state": "busy"}
+    draft = _drafts[project_id] = _CinematicDraft(tuple(span))
+    env = node_child_env()
+    env["MONTAJ_ROOT"] = str(MONTAJ_ROOT)
+    draft.task = asyncio.create_task(_run_cinematic_draft(
+        draft, [node_bin, *_render_heap_args(total_memory_bytes()), str(render_script), *args], env, temps))
+    return draft.view()
 
 
 async def mark_final_for_render(project_id: str, project_dir: Path, broadcaster=None) -> bool:
@@ -7055,6 +7217,7 @@ async def render_project(project_id: str, request: Request, project_dir: Path = 
             "message": f"A render for project {project_id} is already in progress.",
         })
     _active_renders.add(project_id)
+    _end_drafts("yielded")  # an export goes first; the draft is asked for again after it
     speech_set_file = None
     if project_type != "carousel":
         try:

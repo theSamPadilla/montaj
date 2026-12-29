@@ -83,17 +83,30 @@ def test_headless_api_routes_still_work():
     assert resp.status_code == 200
 
 
+def _route_paths(routes):
+    """Every route's path, those of included routers too. A newer FastAPI (0.168
+    has it, 0.136 does not) keeps an included router as one entry of `app.routes`,
+    which has no `path` of its own."""
+    paths = []
+    for r in routes:
+        if hasattr(r, "path"):
+            paths.append(r.path)
+        else:
+            paths += _route_paths(r.original_router.routes)
+    return paths
+
+
 def test_default_mode_spa_route_registered():
     app = _reload_server_with_headless(False)
     # Don't actually GET (would try to read dist/ or proxy to Vite).
     # Instead, inspect the route table.
-    paths = [r.path for r in app.routes]
+    paths = _route_paths(app.routes)
     assert "/{full_path:path}" in paths
 
 
 def test_headless_mode_spa_route_not_registered():
     app = _reload_server_with_headless(True)
-    paths = [r.path for r in app.routes]
+    paths = _route_paths(app.routes)
     assert "/{full_path:path}" not in paths
 
 

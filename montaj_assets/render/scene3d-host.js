@@ -31,6 +31,8 @@
  *       the 2-frame test (render.js --cinematic-test) multiplies out. A job marked
  *       `cinematicTest` is such a test: the host keeps nothing of it but the shot's own
  *       one-off state (a metered exposure, say), so a later render reuses that and nothing else.
+ *       A job marked `draft` (render.js --draft) is a small, quick picture of the shot: the host draws it at few samples and
+ *       keeps its frames apart from an export's, under render/drafts/cinematic, whose size draft.js limits. No project sets it.
  *   export function estimateKey(job): string | null   (optional, §845)
  *       What changes how long the host takes to draw a frame of this shot, and not which of its frames are drawn: the
  *       scene, its bake, the samples, the renderer and this computer. The 2-frame test remembers the frames it timed

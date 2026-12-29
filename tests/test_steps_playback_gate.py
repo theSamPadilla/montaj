@@ -128,3 +128,24 @@ def test_a_background_normalize_waits_for_the_pause(env, monkeypatch):
 
     held, after = aio.run(run())
     assert held == [] and len(after) == 1
+
+
+def test_only_a_strip_is_told_where_to_read_the_play_state(env, monkeypatch):
+    """An overlay's strip stops when the preview starts to play; every other step runs as before."""
+    pid, pdir, ran = env
+    seen = {}
+
+    async def fake_run(cmd, **kw):
+        seen[len(seen)] = kw.get("env")
+        return json.dumps({"ok": True}) + "\n", "", 0
+
+    monkeypatch.setattr(steps_mod, "run_subprocess", fake_run)
+    monkeypatch.setenv("MONTAJ_SERVE_PORT", "4321")
+    strip = {**SCHEMAS["look"], "name": "filmstrip"}
+    monkeypatch.setattr(steps_mod, "scan_steps", lambda: {"filmstrip": (strip, Path("x.py")), "look": (SCHEMAS["look"], Path("x.py"))})
+    client = TestClient(app)
+    for name in ("filmstrip", "look"):
+        assert client.post(f"/api/steps/{name}", json={"project": str(pdir / "project.json")}).status_code == 200
+    assert seen[0]["MONTAJ_PLAYBACK_URL"] == "http://127.0.0.1:4321/api/playback"
+    assert seen[0]["PATH"]
+    assert seen[1] is None
