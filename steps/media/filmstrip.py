@@ -22,7 +22,7 @@ full cols*rows grid of input frames and stalls waiting for frames that will
 never arrive if the last chunk is partial (fewer tiles than cols*rows), so
 nb_frames is always set explicitly to the actual chunk size.
 """
-import bisect, json, math, os, re, sys, argparse, shutil, tempfile, hashlib, subprocess, time
+import bisect, json, math, os, re, stat, sys, argparse, shutil, tempfile, hashlib, subprocess, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "lib"))
 from common import ffmpeg_error_tail, fail, require_file, run, check_output, get_duration, ffmpeg_bin, ffprobe_bin, ff_path
@@ -578,10 +578,11 @@ def _props_object(props) -> dict:
 
 def build_overlay(jsx, duration, out_dir, max_tiles, min_interval, cols, tile_width, tiles_per_sheet, timeout,
                   props="{}", google_fonts=None, fps=30, width=1080, height=1920,
-                  component=None, key_extra=None, extra_cmd=(), hold=()):
+                  component=None, key_extra=None, extra_cmd=(), hold=(), moved=None):
     """An overlay's strip. `component` is what the node sampler is handed (the jsx by default; a 3D item passes
-    engine:scene3d and the jsx is then the host stage, which keys the strip); `key_extra`, `extra_cmd` and `hold`
-    (path, sha pairs that must not change during the render) are build_scene3d's."""
+    engine:scene3d and the jsx is then the host stage, which keys the strip); `key_extra`, `extra_cmd`, `hold`
+    (path, sha pairs that must not change during the render) and `moved` (whether anything else in the key did) are
+    build_scene3d's."""
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     props_obj = props if isinstance(props, dict) else _props_object(props)
@@ -612,7 +613,7 @@ def build_overlay(jsx, duration, out_dir, max_tiles, min_interval, cols, tile_wi
         imports = sorted({p for p, _ in inputs} | {jsx})
         # An edit landed while the strip rendered: it is a fine picture of the old file, but no entry for the new
         # key. Checked before anything moves into a key folder; its sheets go to a stale_ folder instead.
-        changed = _inputs_changed(jsx, jsx_sha, inputs, hold)
+        changed = _inputs_changed(jsx, jsx_sha, inputs, hold) or (moved is not None and moved())
         key_dir = tempfile.mkdtemp(prefix=STALE_PREFIX, dir=out_dir) if changed else os.path.join(out_dir, overlay_key(base, imports))
         os.makedirs(key_dir, exist_ok=True)
 
@@ -653,12 +654,34 @@ def scene3d_scene_file(project_dir: str, scene) -> str:
     return os.path.join(project_dir, "models", "scenes", scene, "active.json")
 
 
+def scene3d_recording(scene_file: str, scene_sha: str) -> dict:
+    """What the host recorded for the saved scene as it is now, as render/scene3d.js finds it: `bake/<key>.mjbk` (its
+    motion) and `bake/<key>.fx` (its fire, smoke or water), the key being the first 32 hex of the scene's sha. The
+    motion by its content; the effects, which can be hundreds of MB, by size and time. {} when there is none; a link
+    is not read, there or here."""
+    folder = os.path.join(os.path.dirname(scene_file), "bake")
+    out = {}
+    if os.path.islink(folder):
+        return out
+    motion, effects = (os.path.join(folder, f"{scene_sha[:32]}{ext}") for ext in (".mjbk", ".fx"))
+    if os.path.isfile(motion) and not os.path.islink(motion):
+        out["motion"] = _file_sha(motion)
+    try:
+        st = os.lstat(effects)
+        if stat.S_ISREG(st.st_mode):
+            out["effects"] = [st.st_size, st.st_mtime_ns]
+    except OSError:
+        pass
+    return out
+
+
 def build_scene3d(project, duration, out_dir, max_tiles, min_interval, cols, tile_width, tiles_per_sheet, timeout,
                   props="{}", fps=30, width=1080, height=1920):
     """A 3D item's strip (src engine:scene3d, props {scene, inPoint}). The node sampler materializes the item as an
     export does (the host stage from MONTAJ_SCENE3D_STAGE, the scene read from the project) and renders it in the same
-    one-Chromium overlay strip session. Keyed like an overlay, on the stage's content, plus the saved scene's content;
-    the stage or scene being absent is the sampler's to report."""
+    one-Chromium overlay strip session. Keyed like an overlay, on the stage's content, plus the saved scene's content
+    and what was recorded for it (scene3d_recording): a strip drawn before the fire was ready is drawn again once it is.
+    A scene with nothing recorded keeps the key it had. The stage or scene being absent is the sampler's to report."""
     if not project:
         fail("invalid_param", "--project (the project's folder or its project.json) is required for a 3D item")
     project_dir = os.path.abspath(project)
@@ -671,10 +694,12 @@ def build_scene3d(project, duration, out_dir, max_tiles, min_interval, cols, til
     stage = os.environ.get(SCENE3D_STAGE_ENV) or ""
     scene_file = scene3d_scene_file(project_dir, scene)
     scene_sha = _file_sha(scene_file)
+    recording = scene3d_recording(scene_file, scene_sha)
     return build_overlay(stage, duration, out_dir, max_tiles, min_interval, cols, tile_width, tiles_per_sheet, timeout,
                          props=props_obj, fps=fps, width=width, height=height,
-                         component=SCENE3D_SRC, key_extra={"scene3d": scene_sha},
-                         extra_cmd=("--project-dir", project_dir), hold=((scene_file, scene_sha),))
+                         component=SCENE3D_SRC, key_extra={"scene3d": scene_sha, **({"recording": recording} if recording else {})},
+                         extra_cmd=("--project-dir", project_dir), hold=((scene_file, scene_sha),),
+                         moved=lambda: scene3d_recording(scene_file, scene_sha) != recording)
 
 
 def _render_dir() -> str:

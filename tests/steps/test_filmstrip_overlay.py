@@ -1,5 +1,6 @@
 import os
 """Tests for the overlay (.jsx) path of steps/media/filmstrip.py"""
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -502,6 +503,71 @@ def test_3d_strip_key_follows_scene_props_stage_and_length(fake_node3d, project3
         kw = {"scene": dict(props='{"scene":"walk","inPoint":2}'), "inPoint": dict(props='{"scene":"hands","inPoint":3}'),
               "duration": dict(duration=4.0)}[change]
         build3d(project3d, tmp_path / "out", **kw)
+    assert len(fake_node3d) == 2
+
+
+def recorded(project, ext, data, scene="hands"):
+    """What the host keeps beside a saved scene: bake/<first 32 hex of its sha><ext>."""
+    active = project / "models" / "scenes" / scene / "active.json"
+    f = active.parent / "bake" / f"{hashlib.sha256(active.read_bytes()).hexdigest()[:32]}{ext}"
+    f.parent.mkdir(exist_ok=True)
+    f.write_bytes(data)
+    return f
+
+
+@pytest.mark.parametrize("ext", [".fx", ".mjbk"])
+def test_3d_strip_is_drawn_again_once_when_its_recording_is_ready(fake_node3d, project3d, tmp_path, ext):
+    build3d(project3d, tmp_path / "out")
+    f = recorded(project3d, ext, b"first")
+    first = build3d(project3d, tmp_path / "out")
+    assert len(fake_node3d) == 2
+    assert build3d(project3d, tmp_path / "out") == first
+    assert len(fake_node3d) == 2, "drawn once, then kept"
+    f.write_bytes(b"second, made anew")
+    build3d(project3d, tmp_path / "out")
+    assert len(fake_node3d) == 3
+
+
+def test_3d_strip_key_ignores_what_is_not_this_scenes_recording(fake_node3d, project3d, tmp_path):
+    build3d(project3d, tmp_path / "out")
+    fx = recorded(project3d, ".fx", b"walk's fire", scene="walk")
+    bake = project3d / "models" / "scenes" / "hands" / "bake"
+    bake.mkdir()
+    (bake / f"{'0' * 32}.fx").write_bytes(b"an older version of the scene")
+    (bake / ".progress.g1.2.tmp").write_bytes(b"being made")
+    recorded(project3d, ".json", b"{}")
+    recorded(project3d, ".fx.inactive", b"put away")
+    (bake / recorded(project3d, ".x", b"").name.replace(".x", ".fx")).symlink_to(fx)
+    build3d(project3d, tmp_path / "out")
+    assert len(fake_node3d) == 1
+
+
+def test_3d_strip_without_a_recording_keeps_its_old_key(fake_node3d, project3d, tmp_path, monkeypatch):
+    keys, real = [], fs.overlay_base_key
+    monkeypatch.setattr(fs, "overlay_base_key", lambda *a, **kw: keys.append(kw["extra"]) or real(*a, **kw))
+    build3d(project3d, tmp_path / "out")
+    sha = fs._file_sha(str(project3d / "models" / "scenes" / "hands" / "active.json"))
+    assert keys == [{"scene3d": sha}]
+
+
+@pytest.mark.parametrize("before", [None, b"old fire"], ids=["became ready", "was replaced"])
+def test_3d_strip_drawn_while_its_fire_changed_is_not_kept(fake_node3d, project3d, tmp_path, monkeypatch, before):
+    drawn = fs.run_overlay_strip_node
+    if before:
+        recorded(project3d, ".fx", before)
+
+    def lands(cmd, timeout):
+        got = drawn(cmd, timeout)
+        if len(fake_node3d) == 1:
+            recorded(project3d, ".fx", b"fire")
+        return got
+
+    monkeypatch.setattr(fs, "run_overlay_strip_node", lands)
+    first = build3d(project3d, tmp_path / "out")
+    assert first["sheets"] and fs.STALE_PREFIX in first["sheets"][0]["path"], "the old picture, under no key"
+    second = build3d(project3d, tmp_path / "out")
+    assert len(fake_node3d) == 2 and fs.STALE_PREFIX not in second["sheets"][0]["path"]
+    build3d(project3d, tmp_path / "out")
     assert len(fake_node3d) == 2
 
 
