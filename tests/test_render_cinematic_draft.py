@@ -89,6 +89,7 @@ def test_a_still_and_an_export_stop_it_first_and_it_waits_while_they_draw(tmp_pa
         assert await P.stop_cinematic_draft(PID) == {"stopped": True}
         assert P._drafts[PID].state == "stopped"
         assert await P.stop_cinematic_draft(PID) == {"stopped": False}
+        await asyncio.wait_for(P._drafts[PID].task, 10)  # else the loop closes while its process is still starting, and waits for good
 
     asyncio.run(go())
 
