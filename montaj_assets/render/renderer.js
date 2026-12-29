@@ -366,7 +366,7 @@ export async function renderAllSegments(segments, config = {}) {
   // §434: a render cut in time slices passes one counter that spans every call.
   const bakeCounter = config.bakeProgress
     ?? createBakeProgress({ total: jobs.reduce((n, j) => n + (j.frameEnd - j.frameStart), 0), log })
-  const noteFrame = () => { if (bakeCounter() === true) logBakeLeft() }
+  const noteFrame = (job) => { config.onFrameDone?.(job); if (bakeCounter() === true) logBakeLeft() }
   log(`workers=${workerCount} chunk=${chunkSize}`)
   for (const line of memoryPlanLines(memory)) log(line)
   // Test seams: the browser a worker runs and how it renders a chunk.
@@ -418,7 +418,7 @@ export async function renderAllSegments(segments, config = {}) {
     const hit = cache && isScene3dSegment(job) ? cache.lookup(job) : null
     if (!hit) { queue.push(job); continue }
     addJob(timing, job, -1)
-    for (let f = job.frameStart; f < job.frameEnd; f++) noteFrame()
+    for (let f = job.frameStart; f < job.frameEnd; f++) noteFrame(job)
     jobsDone++
     reusedPaths.add(hit)
     keepChunk(job, hit)
@@ -615,7 +615,7 @@ export async function renderAllSegments(segments, config = {}) {
         let lanesNow = 1
         if (is3d) lanes3dActive.add(workerIdx)
         try {
-          ({ webmPath, reads, cuts, notes: chunkNotes, unkept } = await renderJob(current, job, { onFrame: noteFrame, threads: encoderThreads }))
+          ({ webmPath, reads, cuts, notes: chunkNotes, unkept } = await renderJob(current, job, { onFrame: () => noteFrame(job), threads: encoderThreads }))
           lanesNow = Math.max(1, running3d)
           const took = now() - jobStart
           const frames = job.frameEnd - job.frameStart

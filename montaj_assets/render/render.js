@@ -72,7 +72,7 @@ import {
   estimateRenderDisk, checkDiskSpace, diskFailure, isDiskFull, dirBytes,
   FFV1_CAPTION_BYTES_PER_PIXEL, FFV1_DENSE_BYTES_PER_PIXEL,
 } from './disk-space.js'
-import { planSlices, fitBudget, parseSliceBudget, SLICE_BUDGET_BYTES } from './slice-plan.js'
+import { planSlices, sliceBytes, fitBudget, parseSliceBudget, SLICE_BUDGET_BYTES } from './slice-plan.js'
 import {
   runSlices, overlayDescriptor, plannedDescriptors, previewGroups, commonEdges,
   sliceDiskTerms, slicingLine, sliceSpecs,
@@ -103,6 +103,7 @@ import {
   CINEMATIC_STILLS_DIR, planCinematicStills, cinematicStillKey, stillFiles, keptStill, keepStillMeta, pruneStills,
 } from './cinematic-stills.js'
 import { createHash } from 'crypto'
+import { DRAFTS_DIR, parseDraft, draftWindow, draftSize, inWindow, pruneDrafts, limitDraftFrames, draftProgress } from './draft.js'
 import { resolveProjectSrc, resolveDerivedSrc, resolveFilePath } from './project-paths.js'
 
 const __dirname  = dirname(fileURLToPath(import.meta.url))
@@ -306,7 +307,7 @@ if (isMain) {
     process.stderr.write('Usage: render.js <project.json> [--out <path>] [--workers <n>] [--clean] '
       + '[--export <auto|sdr|both>] [--sdr-curve <id>] [--fps <n>] [--motion-blur <n>] '
       + '[--speech-set <file>] [--estimate-rates <ms3dPerChunk>,<ms2dPerFrame>] [--estimate [--resolution <W>x<H>]] '
-      + '[--cinematic-test [--look3d-quality <q>] [--keep-frames [--at <s>]...]]\n')
+      + '[--cinematic-test [--look3d-quality <q>] [--keep-frames [--at <s>]...]] [--draft <from>,<to>]\n')
     process.exit(1)
   }
 
@@ -325,6 +326,7 @@ if (isMain) {
   let cinematicTestArg = false
   let look3dQualityArg = null
   let keepFramesArg = false
+  let draftArg = null
   const atArgs = []
 
   for (let i = 0; i < argv.length; i++) {
@@ -347,6 +349,8 @@ if (isMain) {
     // PL92: the test's frames kept as Cinematic stills, at the test's own frames or at these seconds.
     if (argv[i] === '--keep-frames') { keepFramesArg = true; continue }
     if (argv[i] === '--at')         { atArgs.push(argv[++i]); continue }
+    // A small, quick Cinematic film of a stretch (draft.js).
+    if (argv[i] === '--draft')      { draftArg = argv[++i] ?? ''; continue }
     if (!projectArg) projectArg = argv[i]
   }
 
@@ -385,7 +389,19 @@ if (isMain) {
     fail('invalid_argument', `--at must be seconds, 0 or more (got ${atArgs.map((a) => JSON.stringify(a)).join(', ')})`)
   }
 
-  if (cinematicTestArg && keepFramesArg) {
+  let draft = null
+  if (draftArg != null) {
+    try { draft = parseDraft(draftArg) } catch (err) { fail('invalid_argument', err.message) }
+    if (cinematicTestArg || estimateArg || cleanArg || exportArg != null || overrides) {
+      fail('invalid_argument', '--draft takes only --out, --workers, --speech-set and --estimate-rates')
+    }
+  }
+
+  if (draft) {
+    draftMain(projectArg, { out: outArg, workers: workersArg, draft, speechSetPath: speechSetArg, estimateRates })
+      .then((path) => { process.stdout.write(path + '\n'); process.exit(0) })
+      .catch((err) => fail(err.code && /^[a-z_0-9]+$/.test(err.code) ? err.code : isDiskFull(err) ? 'insufficient_disk' : 'render_error', err.message))
+  } else if (cinematicTestArg && keepFramesArg) {
     // PL92: the test's frames kept as stills; the same one line on stdout, with `stills`.
     cinematicStillsMain(projectArg, { out: outArg, quality: look3dQualityArg, at: atSeconds.length ? atSeconds : null })
       .then((result) => { process.stdout.write(JSON.stringify(result) + '\n'); process.exit(0) })
@@ -1526,6 +1542,130 @@ async function cinematicStillsMain(projectPath, opts = {}) {
     },
     stills,
   }
+}
+
+/** Takes `lockPath` for this process, over one whose owner is gone. False while another holds it. */
+function takeLock(lockPath) {
+  for (let n = 0; n < 2; n++) {
+    try {
+      const fd = openSync(lockPath, 'wx')
+      writeSync(fd, String(process.pid))
+      closeSync(fd)
+      process.on('exit', () => { try { rmSync(lockPath, { force: true }) } catch {} })
+      return true
+    } catch (e) { if (e.code !== 'EEXIST') throw e }
+    let owner = 0
+    try { owner = parseInt(readFileSync(lockPath, 'utf8').trim(), 10) } catch {}
+    try { if (owner > 0) { process.kill(owner, 0); return false } } catch (e) { if (e.code === 'EPERM') return false }
+    rmSync(lockPath, { force: true })
+  }
+  return false
+}
+
+/**
+ * --draft: a stretch of the timeline as a small Cinematic film (draft.js says what it is and is not). main()'s steps for that
+ * stretch: the same specs, sources, plan, capture and compose, each cut to it as a sliced render cuts them (slice-run.js). Its
+ * files are under render/drafts, with a lock and a segment cache of their own, and project.json is only read. Answers the
+ * film's path. Its progress is draft.js's own line (`draft: n/total pictures, about <s> s left`).
+ */
+async function draftMain(projectPath, { out = null, workers = null, draft, speechSetPath = null, estimateRates = null }) {
+  const startedAt = Date.now()
+  const loaded = loadRenderProject(projectPath, { out, overrides: { look3d: LOOK3D_CINEMATIC } })
+  const { absProjectPath, projectJson, settings, fps, motionBlur, renderWidth, renderHeight, projectDir, workspaceDir } = loaded
+  const prio = lowerPriority({ log })
+  if (prio.applied) log(`render: priority lowered (nice ${prio.level}); MONTAJ_RENDER_NICE=0 keeps it normal`)
+
+  const window = draftWindow(draft, { fps, total: getTotalDurationSeconds(projectJson) })
+  const dir = join(loaded.renderDir, DRAFTS_DIR)
+  const segDir = join(dir, 'segments')
+  const all = collectPuppeteerSegments(projectJson, fps, renderWidth, renderHeight, segDir)
+  const specs = all.filter((s) => sliceSpecs([s], { start: window.from, end: window.to }, fps, segDir).length > 0)
+  if (!specs.some((s) => s.cinematic === true)) {
+    const shots = all.filter((s) => s.cinematic === true)
+    if (!shots.length) fail('no_cinematic_shot', 'The project has no full-frame 3D shot for the Cinematic look to draw.')
+    const at = shots.slice(0, 6).map((s) => `${+s.startSeconds.toFixed(2)}-${+s.endSeconds.toFixed(2)} s`).join(', ')
+    fail('no_cinematic_at', `No full-frame 3D between ${draft.from} and ${draft.to} s. Cinematic draws only: ${at}${shots.length > 6 ? ` and ${shots.length - 6} more` : ''}.`)
+  }
+
+  mkdirSync(dir, { recursive: true })
+  if (!takeLock(join(dir, '.render.lock'))) fail('concurrent_render', 'another Cinematic draft of this project is being drawn')
+  rmSync(segDir, { recursive: true, force: true })
+  mkdirSync(segDir, { recursive: true })
+
+  for (const s of all) if (s.cinematic === true) s.draft = true // before the host makes their keys
+  logExposureNotes(await linkHostExposures(all, exposureItemId))
+  await stampCinematic(specs)
+  let { imageItems, videoItems } = collectAllItems(projectJson)
+  const background = backgroundClips(projectJson, projectDir, segDir)
+  await prefetchPropsUrls(specs.flatMap((s) => namedPropsUrls(s.props)))
+
+  const transferCache = new Map()
+  stampSourceProbes(videoItems, transferCache)
+  stampCutoutMatrices(videoItems, transferCache)
+  const { colorSpace, downgraded } = resolvePictureColorSpace(projectJson, settings, videoItems)
+  if (downgraded) ({ imageItems, videoItems } = sdrClipsAsTheyCame(projectJson, transferCache))
+
+  // The draft's size is the export's, made small. 2D is captured as for the export and scaled at compose; the 3D is drawn small.
+  const [width, height] = draftSize(outputSize(settings, videoItems, renderWidth, renderHeight))
+  const captureScale = captureScaleFor([width, height])
+  const small = Math.min(width, height) / SHORT_EDGE_TARGET
+  // A shot drawn at another's exposure needs that shot's page too, to measure it from.
+  const sources = specs.map((s) => s.exposureSpec).filter((s) => s && !specs.includes(s))
+  const pages = [...new Set([...specs, ...sources])]
+  for (const s of pages) {
+    s.captureScale = s.cinematic === true ? small : captureScale
+    s.sdrMaster = !isHdr(colorSpace)
+  }
+  imageItems = inWindow(imageItems, window)
+  videoItems = inWindow(videoItems, window)
+
+  const captures = sliceBytes(specs.map((s) => ({ ...s, sparse: s.isCaption === true })), window.from, window.to, fps, renderWidth * renderHeight)
+  const room = checkDiskSpace({ tmpDir: tmpdir(), projectDir: dir, estimate: { tmpBytes: 5e8, projectBytes: captures + 5e8 } })
+  if (room?.short) {
+    const gb = (n) => (n / 1e9).toFixed(1)
+    fail('insufficient_disk', `Not enough disk space for this Cinematic draft: it needs about ${gb(room.short.needBytes)} GB and ${gb(room.short.freeBytes)} GB is free. A shorter stretch needs less.`)
+  }
+
+  const gain = await measureMasterGain(absProjectPath, settings, speechSetPath, dir)
+  await prepareVideoItems(videoItems, () => colorSpace, { settings, workspaceDir, transferCache, background })
+
+  const outputPath = out ? loaded.outputPath : join(dir, `draft-${window.from.toFixed(2)}-${window.to.toFixed(2)}-${Date.now().toString(36)}.mp4`)
+  const segmentCache = openSegmentCache({ dir: join(dir, SEGMENT_CACHE_DIR), context: { colorSpace }, log, minFreeBytes: captures + 5e8 })
+  const workDirs = []
+  let unhear = null
+  try {
+    log(`cinematic draft: ${window.from.toFixed(2)}-${window.to.toFixed(2)} s, ${window.b - window.a} frames at ${width}x${height}`)
+    for (const s of pages) workDirs.push(await bundleSegmentSpec(s, { fps, width: renderWidth, height: renderHeight, projectDir }))
+    const plan = await planCompose({
+      projectJson, puppeteerSegments: plannedDescriptors(specs), imageItems, videoItems, outputPath,
+      videoWidth: width, videoHeight: height, colorSpace, masterGainDb: gain, window,
+    })
+    const slice = { start: window.from, end: window.to }
+    const config = { workers, motionBlur, swapUsedAtStart: readMemoryPressure().swapUsedBytes, segmentCache, ...(estimateRates ? { estimateRates } : {}) }
+    const inSlice = sliceSpecs(specs, slice, fps, segDir)
+    const pictures = draftProgress({ total: inSlice.reduce((n, s) => n + (s.cinematic === true ? s.frameTo - s.frameFrom : 0), 0), log })
+    config.onFrameDone = (job) => { if (job.cinematic === true) pictures.done() }
+    unhear = onCinematicFrame(({ ms }) => pictures.drew(ms))
+    segmentCache.begin(chunkJobs(inSlice, { workers, motionBlur }).jobs)
+    startCompose(plan)
+    await runSlices({
+      plans: [plan], slices: [slice], specs, segDir, fps, capture: renderAllSegments, encode: encodeComposeGroups,
+      finish: (p, encoded) => { log('composing final video...'); return finishCompose(p, encoded) },
+      log, captureConfig: config, bakeTotal, chunkJobs, createBakeProgress: ({ total }) => createBakeProgress({ total, log }),
+    })
+  } catch (err) {
+    rmSync(outputPath, { force: true })
+    throw err
+  } finally {
+    unhear?.()
+    try { segmentCache.end() } catch {}
+    for (const d of workDirs) { try { cleanupBundle(d) } catch {} }
+    rmSync(segDir, { recursive: true, force: true })
+    rmSync(`${outputPath}.segments`, { recursive: true, force: true })
+  }
+  if (!out) pruneDrafts(dir, { keep: outputPath })
+  limitDraftFrames(join(dir, 'cinematic'), { since: startedAt })
+  return outputPath
 }
 
 /**

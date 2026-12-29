@@ -338,11 +338,22 @@ function measuredGainDb(inputs, lufs, graph = null) {
  * before the master gain. mixAudioIntoVideo builds its graph here, and so does
  * mix-loudness.js's measurement (§660), so the two cannot drift.
  */
-export function buildMixGraph(audioTracks, canvasInputArgs) {
+export function buildMixGraph(audioTracks, canvasInputArgs, window = null) {
   const unmuted = (audioTracks ?? []).filter(t => !t.muted)
   const inputs = [...canvasInputArgs, ...buildAudioTrackInputs(unmuted)]
-  const { filterParts, audioLabel } = buildAudioTrackFilters(unmuted, 1, '[0:a]')
-  return { inputs, parts: filterParts, label: audioLabel }
+  if (!window) {
+    const { filterParts, audioLabel } = buildAudioTrackFilters(unmuted, 1, '[0:a]')
+    return { inputs, parts: filterParts, label: audioLabel }
+  }
+  // A stretch of the timeline (draft.js): its own sound is put where it plays, the lanes stay at their timeline times, and the
+  // mix is cut to the stretch. Nothing after its end is mixed.
+  const { filterParts, audioLabel } = buildAudioTrackFilters(unmuted, 1, '[atline]')
+  return {
+    inputs,
+    parts: [`[0:a]adelay=${Math.round(window.from * 1000)}:all=1[atline]`, ...filterParts,
+      `${audioLabel}atrim=start=${window.from}:end=${window.to},asetpts=PTS-STARTPTS[awindow]`],
+    label: '[awindow]',
+  }
 }
 
 /**
@@ -356,8 +367,9 @@ export function buildMixGraph(audioTracks, canvasInputArgs) {
  * @param {number} [opts.loudness] — project settings.loudness (integrated LUFS target)
  * @param {number} [opts.gainDb]   — the static master gain (§697, mix-loudness.js
  *   `exportMasterGain`); absent, the whole mix given here is measured for it
+ * @param {{from: number, to: number}} [opts.window] — `videoPath` holds only these timeline seconds (a draft)
  */
-export function mixAudioIntoVideo(videoPath, audioTracks, outputPath, { loudness, gainDb = null } = {}) {
+export function mixAudioIntoVideo(videoPath, audioTracks, outputPath, { loudness, gainDb = null, window = null } = {}) {
   // Pre-filter: helpers also skip muted tracks internally, but we need the
   // count here for the early-exit branch and to avoid an empty filter graph.
   const unmuted = (audioTracks ?? []).filter(t => !t.muted)
@@ -403,7 +415,7 @@ export function mixAudioIntoVideo(videoPath, audioTracks, outputPath, { loudness
 
   // [0:a] = audio stream from the input video (assumed present; chunked path
   // always produces a silent audio stream via anullsrc in compose.js)
-  const { inputs, parts: filterParts, label: audioLabel } = buildMixGraph(unmuted, ['-i', videoPath])
+  const { inputs, parts: filterParts, label: audioLabel } = buildMixGraph(unmuted, ['-i', videoPath], window)
 
   // Validated before anything is measured (throws on a bad target).
   const level = loudnessFilter(audioLabel, loudness) !== null
