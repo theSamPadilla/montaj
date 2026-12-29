@@ -124,10 +124,19 @@ test('a 3D scene that throws inside its canvas stops it, with motion blur and wi
   assert.equal(seen(await draw('Scene', { frames: 2 })), 'GG', 'the scene does draw before that')
 })
 
+test('one that crashes in the very last picture of its chunk stops it too', { timeout: 180_000 }, async () => {
+  gone(await draw('Scene', { frames: 3 }), /scene lost/)
+  gone(await draw('Scene', { frames: 3, scene3d: true, subframes: 4, props: { scene: 'kitchen' } }), /scene lost/)
+  gone(await draw('HalfWay', { frames: 4 }), /lost at 3/)
+})
+
 test('overlayGone wants both: an error, and an empty root', async () => {
   const page = (answer) => ({ evaluate: async () => { if (answer instanceof Error) throw answer; return answer } })
   assert.equal(await overlayGone(page(true), []), false); assert.equal(await overlayGone(page(true), ['x']), true)
   assert.equal(await overlayGone(page(false), ['x']), false); assert.equal(await overlayGone(page(new Error('closed')), ['x']), false)
+  const late = []
+  assert.equal(await overlayGone({ evaluate: async () => { late.push('x'); return true } }, late, { settle: true }), true, 'an error that arrives while the page is asked')
+  assert.equal(await overlayGone(page(true), [], { settle: true }), false)
 })
 
 test('before the first draw the root is empty too: it is given time to fill', { timeout: 60_000 }, async () => {

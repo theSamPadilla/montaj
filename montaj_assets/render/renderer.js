@@ -1637,11 +1637,13 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
       at.phase = 'cinematic'
       if (await overlayGone(page, pageErrors, { startMs: 3000 })) throw new OverlayGoneError(job, pageErrors)
       if (job.exposureOnly) {
-        at.exposure = await host.shotExposure({ page, job, frameTimes: (frame) => frameTimes(job, frame, cuts), log })
+        at.exposure = await host.shotExposure({ page, job, pageErrors, frameTimes: (frame) => frameTimes(job, frame, cuts), log })
         return guard
       }
       const hosted = await host.captureChunk({
         page, job, cuts, log,
+        // What the page reported so far, live: a host that keeps files asks before it keeps any whether the overlay crashed.
+        pageErrors,
         frameTimes: (frame) => frameTimes(job, frame, cuts),
         // A test frame kept as a Cinematic still (render.js --keep-frames) is the host's PNG, kept before the encode.
         write: keepingWrite(job, (png) => sinkFor(true).write(png)),
@@ -1784,6 +1786,8 @@ async function captureChunkFrames(worker, job, sinkFor, at, onFrame, recorder = 
         log(progressBar(id, localIdx + 1, totalFrames, renderStartMs))
       }
     }
+    // The chunk's last picture has no next one to show that its overlay was already leaving.
+    if (await overlayGone(page, pageErrors, { settle: true })) throw new OverlayGoneError(job, pageErrors)
     return guard
   } catch (err) {
     // A wait or a draw that failed because the overlay is gone says that, not what it waited for.

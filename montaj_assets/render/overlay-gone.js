@@ -5,7 +5,8 @@
  * Two things together say so, and neither alone: the page reported an error (a harmless console error does that too), and
  * React's root holds nothing. The page keeps its own element around the overlay in the root (bundle.js App), so an overlay that
  * draws nothing for a while still has a root that holds something. Before React's first draw the root is empty too: a caller that
- * has not set a frame yet gives it `startMs` to fill.
+ * has not set a frame yet gives it `startMs` to fill. A 3D scene that crashes empties the root a moment after its draw returned:
+ * `settle` gives the page two frames first (250 ms at most), for a caller that asks once and not again on a next frame.
  *
  * renderer.js draws such a chunk once more on a fresh page, and stops the export when it happens again.
  */
@@ -14,16 +15,17 @@ import { basename } from 'node:path'
 const ASK_LIMIT_MS = 5000
 
 /** Whether `page` reported an error and its overlay is off the page. False when the page cannot be asked. */
-export async function overlayGone(page, pageErrors = [], { startMs = 0 } = {}) {
-  if (!pageErrors.length) return false
+export async function overlayGone(page, pageErrors = [], { startMs = 0, settle = false } = {}) {
+  if (!pageErrors.length && !settle) return false // settle: the error can arrive while the page is asked
   let timer
-  const asked = page.evaluate(async (ms) => {
+  const asked = page.evaluate(async (ms, settle) => {
+    if (settle) await new Promise((r) => { const t = setTimeout(r, 250); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r() })) })
     const root = document.getElementById('root'), empty = () => !!root && root.childElementCount === 0
     for (const until = Date.now() + ms; empty() && Date.now() < until;) await new Promise((r) => setTimeout(r, 50))
     return empty()
-  }, startMs).catch(() => false)
+  }, startMs, settle).catch(() => false)
   const late = new Promise((resolve) => { timer = setTimeout(() => resolve(false), startMs + ASK_LIMIT_MS) })
-  try { return await Promise.race([asked, late]) } finally { clearTimeout(timer) }
+  try { return await Promise.race([asked, late]) && pageErrors.length > 0 } finally { clearTimeout(timer) }
 }
 
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
